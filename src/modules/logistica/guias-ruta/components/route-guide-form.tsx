@@ -4,7 +4,7 @@ import { CatalogOptions, RouteGuide, RouteGuideItem } from '../types';
 import { RouteGuideGrid, type RoutePaymentTypeOption } from './route-guide-grid';
 import { useRouteGuideGrid } from '../hooks/use-route-guide-grid';
 import { RouteGuideCombobox } from './route-guide-combobox';
-import { Save, Send, AlertTriangle, XCircle, CheckCircle2, ShieldCheck } from 'lucide-react';
+import { Save, Send, AlertTriangle, XCircle, CheckCircle2, ShieldCheck, GripVertical } from 'lucide-react';
 import { createDeliveryRouteInline, createRouteVehicleInline, createRoutePersonInline, getRouteDriverUserOptions, getRouteGuideById, getRouteGuidePaymentTypes, linkRouteDriverUser, type RouteDriverUserOption } from '@/app/actions/logistica/guias-ruta';
 import { getActiveCompanyId } from '@/app/actions/companies';
 import type { RouteSaveDuplicateWarning, RouteDuplicateInvoice, SaveRouteGuideDraftResult } from '@/app/actions/logistica/guias-ruta';
@@ -86,19 +86,26 @@ export function RouteGuideForm({
   const [showInvoiceConfirmation, setShowInvoiceConfirmation] = useState(false);
   const [identityRecoveryBlocked, setIdentityRecoveryBlocked] = useState(false);
 
-  const grid = useRouteGuideGrid(initialData?.items || initialItems || []);
-  const readOnly = status === 'DISPATCHED' || status === 'CANCELLED';
   const isInvoiceSelection = !initialData && Boolean(initialItems?.some(item => Number.isSafeInteger(Number(item.invoice_bsale_id))));
+  const allowMissingAddressForAutomatic =
+    isInvoiceSelection || Boolean(initialData?.items?.some(item => Number.isSafeInteger(Number(item.invoice_bsale_id))));
+  const grid = useRouteGuideGrid(initialData?.items || initialItems || [], {
+    allowMissingAddressForAutomatic,
+  });
+  const readOnly = status === 'DISPATCHED' || status === 'CANCELLED';
   const invoiceNumbers = React.useMemo(() => [...new Set(
     grid.items
       .filter(item => !isEmptyRouteGuideRow(item))
       .map(item => String(item.invoice_number || '').trim())
       .filter(Boolean)
   )], [grid.items]);
-  const invoiceSelectionItems = React.useMemo(
-    () => (initialItems ?? []).filter(selected => grid.items.some(item => item.invoice_bsale_id === selected.invoice_bsale_id)),
-    [grid.items, initialItems],
-  );
+  const invoiceSelectionItems = React.useMemo(() => {
+    if (!initialItems || initialItems.length === 0) return [];
+    const initialIds = new Set(initialItems.map(item => item.invoice_bsale_id));
+    return grid.items.filter(item => item.invoice_bsale_id != null && initialIds.has(item.invoice_bsale_id));
+  }, [grid.items, initialItems]);
+  const [draggedSelectionIndex, setDraggedSelectionIndex] = useState<number | null>(null);
+  const [dropSelectionIndex, setDropSelectionIndex] = useState<number | null>(null);
   const invoiceSetKey = invoiceNumbers.join('|');
 
   const [paymentTypes, setPaymentTypes] = useState<RoutePaymentTypeOption[]>([]);
@@ -550,18 +557,73 @@ export function RouteGuideForm({
                 </tr>
               </thead>
               <tbody>
-                {invoiceSelectionItems.map(item => (
-                  <tr key={item.invoice_bsale_id ?? item.invoice_number} className="border-b border-theme-border last:border-0">
-                    <td className="px-3 py-2 font-mono font-semibold text-theme-accent">#{item.invoice_number}</td>
-                    <td className="px-3 py-2 font-medium text-theme-text">{item.customer_name || 'Cliente sin nombre'}</td>
-                    <td className="px-3 py-2 text-right font-semibold tabular-nums text-theme-text">{formatCurrency(item.amount)}</td>
-                    <td className="px-3 py-2 text-right">
-                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-1 text-[10px] font-bold text-emerald-700">
-                        <CheckCircle2 className="h-3 w-3" aria-hidden="true" /> {item.validation_status === 'VALID' ? 'Elegible' : item.validation_status}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
+                {invoiceSelectionItems.map((item, selIdx) => {
+                  const missingFields: string[] = [];
+                  if (!item.customer_address?.trim()) missingFields.push('dirección');
+                  if (!item.commune?.trim()) missingFields.push('comuna');
+                  const gridIndex = grid.items.findIndex(g => g.invoice_bsale_id === item.invoice_bsale_id);
+                  const isDragging = draggedSelectionIndex === selIdx;
+                  const isDropBefore = dropSelectionIndex === selIdx && draggedSelectionIndex !== null && draggedSelectionIndex > selIdx;
+                  const isDropAfter = dropSelectionIndex === selIdx && draggedSelectionIndex !== null && draggedSelectionIndex < selIdx;
+                  return (
+                    <tr
+                      key={item.invoice_bsale_id ?? item.invoice_number}
+                      draggable={!readOnly}
+                      onDragStart={(e) => {
+                        setDraggedSelectionIndex(selIdx);
+                        setDropSelectionIndex(selIdx);
+                        e.dataTransfer.effectAllowed = 'move';
+                        e.dataTransfer.setData('text/plain', String(selIdx));
+                      }}
+                      onDragOver={(e) => {
+                        if (draggedSelectionIndex === null) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (dropSelectionIndex !== selIdx) setDropSelectionIndex(selIdx);
+                      }}
+                      onDrop={(e) => {
+                        if (draggedSelectionIndex === null) return;
+                        e.preventDefault();
+                        const fromItem = invoiceSelectionItems[draggedSelectionIndex];
+                        const fromGridIndex = fromItem
+                          ? grid.items.findIndex(g => g.invoice_bsale_id === fromItem.invoice_bsale_id)
+                          : -1;
+                        if (fromGridIndex !== -1 && gridIndex !== -1) {
+                          grid.reorderRows(fromGridIndex, gridIndex);
+                        }
+                        setDraggedSelectionIndex(null);
+                        setDropSelectionIndex(null);
+                      }}
+                      onDragEnd={() => {
+                        setDraggedSelectionIndex(null);
+                        setDropSelectionIndex(null);
+                      }}
+                      className={`border-b border-theme-border last:border-0 transition-colors ${isDragging ? 'opacity-50' : ''} ${isDropBefore ? 'border-t-2 border-t-theme-accent bg-theme-accent/5' : ''} ${isDropAfter ? 'border-b-2 border-b-theme-accent bg-theme-accent/5' : ''}`}
+                    >
+                      <td className="px-3 py-2 font-mono font-semibold text-theme-accent">
+                        <div className="inline-flex items-center gap-1.5">
+                          <GripVertical className="h-3.5 w-3.5 text-theme-text-muted/60 cursor-grab active:cursor-grabbing" aria-hidden="true" />
+                          <span>#{item.invoice_number}</span>
+                        </div>
+                      </td>
+                      <td className="px-3 py-2 font-medium text-theme-text">
+                        <div>{item.customer_name || 'Cliente sin nombre'}</div>
+                        {missingFields.length > 0 && (
+                          <div className="mt-1 inline-flex items-center gap-1 rounded-md border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                            <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span>Falta {missingFields.join(' y ')} en la factura</span>
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-right font-semibold tabular-nums text-theme-text">{formatCurrency(item.amount)}</td>
+                      <td className="px-3 py-2 text-right">
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-1 text-[10px] font-bold text-emerald-700">
+                          <CheckCircle2 className="h-3 w-3" aria-hidden="true" /> {item.validation_status === 'VALID' ? 'Elegible' : item.validation_status}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -775,6 +837,7 @@ export function RouteGuideForm({
           onPaste={grid.handlePaste}
           onRemoveRow={grid.removeRow}
           onClearGrid={grid.clearGrid}
+          onReorderRows={!readOnly ? grid.reorderRows : undefined}
           readOnly={readOnly}
           paymentTypes={paymentTypes}
         />

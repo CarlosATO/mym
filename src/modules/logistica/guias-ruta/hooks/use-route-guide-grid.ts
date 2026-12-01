@@ -1,6 +1,6 @@
 import { useState, useCallback, useMemo, useRef } from 'react';
 import { RouteGuideItem } from '../types';
-import { validateRouteGuideGrid, parseChileanMoney, ensureTrailingEmptyRow } from '../utils/route-guide-validation';
+import { validateRouteGuideGrid, parseChileanMoney, ensureTrailingEmptyRow, reorderRouteGuideItems, type ValidateRouteGuideGridOptions } from '../utils/route-guide-validation';
 
 // Columnas en el orden exacto en que se presentan en la UI/Grilla para poder mapear el pegado
 const GRID_COLUMNS = [
@@ -15,11 +15,15 @@ const GRID_COLUMNS = [
 
 type GridColumnKey = typeof GRID_COLUMNS[number];
 
-export function useRouteGuideGrid(initialItems: RouteGuideItem[] = []) {
+export function useRouteGuideGrid(
+  initialItems: RouteGuideItem[] = [],
+  validationOptions?: ValidateRouteGuideGridOptions
+) {
+  const allowMissingAddressForAutomatic = Boolean(validationOptions?.allowMissingAddressForAutomatic);
   const [items, setItems] = useState<RouteGuideItem[]>(() => {
     const initial = initialItems.length > 0 ? initialItems : [];
     // Ensure always trailing row
-    return ensureTrailingEmptyRow(validateRouteGuideGrid(initial));
+    return ensureTrailingEmptyRow(validateRouteGuideGrid(initial, { allowMissingAddressForAutomatic }));
   });
   const [itemsRevision, setItemsRevision] = useState(0);
   const itemsRevisionRef = useRef(0);
@@ -50,9 +54,9 @@ export function useRouteGuideGrid(initialItems: RouteGuideItem[] = []) {
         [columnId]: value
       };
       
-      return ensureTrailingEmptyRow(validateRouteGuideGrid(newItems));
+      return ensureTrailingEmptyRow(validateRouteGuideGrid(newItems, { allowMissingAddressForAutomatic }));
     });
-  }, [markItemsChanged]);
+  }, [allowMissingAddressForAutomatic, markItemsChanged]);
 
   const handlePaste = useCallback((e: React.ClipboardEvent, startRow: number, startColKey: GridColumnKey) => {
     e.preventDefault();
@@ -101,38 +105,47 @@ export function useRouteGuideGrid(initialItems: RouteGuideItem[] = []) {
       if (process.env.NODE_ENV === 'development') {
         console.log('pasteRouteGuideGrid', Math.round(performance.now() - start), 'ms');
       }
-      return ensureTrailingEmptyRow(validateRouteGuideGrid(newItems));
+      return ensureTrailingEmptyRow(validateRouteGuideGrid(newItems, { allowMissingAddressForAutomatic }));
     });
-  }, [markItemsChanged]);
+  }, [allowMissingAddressForAutomatic, markItemsChanged]);
 
   const addRow = useCallback(() => {
     markItemsChanged();
     setItems(prev => {
       // Si el botón se presiona y la última ya estaba vacía, el ensureTrailingEmptyRow la borraría.
       // Así que bypass para permitir forzar la adición si el usuario realmente insiste (aunque va contra la regla pura, es UX normal).
-      const validated = validateRouteGuideGrid([...prev, createEmptyItem() as RouteGuideItem]);
+      const validated = validateRouteGuideGrid([...prev, createEmptyItem() as RouteGuideItem], { allowMissingAddressForAutomatic });
       // Pero el usuario pidió estrictamente: "Si hay múltiples filas vacías al final, dejar solo una."
       return ensureTrailingEmptyRow(validated);
     });
-  }, [markItemsChanged]);
+  }, [allowMissingAddressForAutomatic, markItemsChanged]);
 
   const removeRow = useCallback((indexToRemove: number) => {
     markItemsChanged();
     setItems(prev => {
       const newItems = prev.filter((_, idx) => idx !== indexToRemove);
-      return ensureTrailingEmptyRow(validateRouteGuideGrid(newItems));
+      return ensureTrailingEmptyRow(validateRouteGuideGrid(newItems, { allowMissingAddressForAutomatic }));
     });
-  }, [markItemsChanged]);
+  }, [allowMissingAddressForAutomatic, markItemsChanged]);
 
   const clearGrid = useCallback(() => {
     markItemsChanged();
-    setItems(ensureTrailingEmptyRow(validateRouteGuideGrid([])));
-  }, [markItemsChanged]);
+    setItems(ensureTrailingEmptyRow(validateRouteGuideGrid([], { allowMissingAddressForAutomatic })));
+  }, [allowMissingAddressForAutomatic, markItemsChanged]);
 
   const replacePersistedItems = useCallback((persistedItems: RouteGuideItem[]) => {
     markItemsChanged();
     setItems(ensureTrailingEmptyRow(persistedItems));
   }, [markItemsChanged]);
+
+  const reorderRows = useCallback((fromIndex: number, toIndex: number) => {
+    markItemsChanged();
+    setItems(prev => {
+      const reordered = reorderRouteGuideItems(prev, fromIndex, toIndex);
+      if (reordered === prev) return prev;
+      return ensureTrailingEmptyRow(validateRouteGuideGrid(reordered, { allowMissingAddressForAutomatic }));
+    });
+  }, [allowMissingAddressForAutomatic, markItemsChanged]);
 
   // Calcular totales en vivo
   const totals = useMemo(() => {
@@ -199,6 +212,7 @@ export function useRouteGuideGrid(initialItems: RouteGuideItem[] = []) {
     setItems,
     itemsRevision,
     itemsRevisionRef,
-    replacePersistedItems
+    replacePersistedItems,
+    reorderRows
   };
 }

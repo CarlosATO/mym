@@ -50,6 +50,7 @@ export interface RouteGuideItem {
   requires_settlement: boolean;
   validation_status: ValidationStatus;
   validation_errors: string[];
+  validation_warnings?: string[];
   notes: string;
   settlement_status?: SettlementStatus;
 }

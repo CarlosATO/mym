@@ -2,13 +2,14 @@
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useSearchParams } from 'next/navigation';
-import { getRouteGuides, getRouteGuideCatalogOptions, getRouteGuidesProfitabilitySummaryV1, getRouteInvoiceDraftRows, saveRouteGuideDraft, dispatchRouteGuideAction, deleteRouteGuideDraftAction, RouteSaveDuplicateWarning, RouteDuplicateInvoice, RouteGuideProfitabilitySummaryV1 } from '@/app/actions/logistica/guias-ruta';
+import { getRouteGuides, searchRouteGuides, getRouteGuideCatalogOptions, getRouteGuidesProfitabilitySummaryV1, getRouteInvoiceDraftRows, saveRouteGuideDraft, dispatchRouteGuideAction, deleteRouteGuideDraftAction, RouteSaveDuplicateWarning, RouteDuplicateInvoice, RouteGuideProfitabilitySummaryV1 } from '@/app/actions/logistica/guias-ruta';
 import { RouteGuidesTrayTable } from './components/route-guides-tray-table';
 import { RouteGuidesTraySkeleton } from './components/route-guide-skeletons';
 import { RouteGuideForm } from './components/route-guide-form';
 import { RouteGuideDetailPanel } from './components/route-guide-detail-panel';
 import { useRouteGuideDetailCache } from './hooks/use-route-guide-detail-cache';
-import { Plus } from 'lucide-react';
+import { RouteGuideProfitabilityCache } from './utils/route-guide-profitability-cache';
+import { Plus, Search, X } from 'lucide-react';
 import { CatalogOptions, RouteGuide, RouteGuideItem } from './types';
 import { toast } from 'sonner';
 
@@ -36,6 +37,11 @@ export function RouteGuidesPanel() {
   const catalogsPromiseRef = useRef<Promise<CatalogOptions | null> | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [filterStatus, setFilterStatus] = useState<'ALL' | 'DRAFT' | 'DISPATCHED'>('ALL');
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [isSearching, setIsSearching] = useState(false);
+  const [isSearchTruncated, setIsSearchTruncated] = useState(false);
+  const searchRequestIdRef = useRef(0);
   
   const [activeView, setActiveView] = useState<'TRAY' | 'NEW' | 'EDIT' | 'DETAIL'>('TRAY');
   const [selectedGuideId, setSelectedGuideId] = useState<string | null>(null);
@@ -49,6 +55,8 @@ export function RouteGuidesPanel() {
   const [isDispatching, setIsDispatching] = useState(false);
 
   const { cache, loadingIds, error, fetchDetail, invalidateCache } = useRouteGuideDetailCache();
+  const profitabilityCacheRef = useRef<RouteGuideProfitabilityCache>(new RouteGuideProfitabilityCache());
+  const activeCompanyIdRef = useRef<string | null>(null);
   const routeOpenPerformanceRef = useRef<RouteOpenPerformance | null>(null);
 
   const printRouteOpenSummary = useCallback(() => {
@@ -107,41 +115,123 @@ export function RouteGuidesPanel() {
     }
   }, []);
 
+  useEffect(() => {
+    const trimmed = searchInput.trim();
+    if (!trimmed) return;
+    const timer = setTimeout(() => {
+      setDebouncedSearch(trimmed);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  const handleSearchInputChange = useCallback((value: string) => {
+    setSearchInput(value);
+    if (!value.trim()) {
+      setDebouncedSearch('');
+    }
+  }, []);
+
+  const handleClearSearch = useCallback(() => {
+    setSearchInput('');
+    setDebouncedSearch('');
+  }, []);
+
   const loadTray = useCallback(async () => {
     const start = performance.now();
+    const requestId = ++searchRequestIdRef.current;
+    const isActiveSearch = debouncedSearch.length > 0;
+    if (isActiveSearch) {
+      setIsSearching(true);
+    } else {
+      setIsSearching(false);
+      setIsSearchTruncated(false);
+    }
     try {
       const guidesStart = performance.now();
-      const data = await getRouteGuides({ status: filterStatus });
+      let data: any[];
+      let truncated = false;
+      if (isActiveSearch) {
+        const result = await searchRouteGuides({ query: debouncedSearch, status: filterStatus });
+        data = result.guides;
+        truncated = result.isTruncated;
+      } else {
+        data = await getRouteGuides({ status: filterStatus });
+      }
+      if (requestId !== searchRequestIdRef.current) return;
       reportRouteOpenPhase('existingGuides', performance.now() - guidesStart);
-      setGuides(data || []);
+
       const visibleGuides = data || [];
+      const firstCompanyId = visibleGuides.find(g => g.company_id)?.company_id ?? null;
+      if (firstCompanyId && activeCompanyIdRef.current && activeCompanyIdRef.current !== firstCompanyId) {
+        profitabilityCacheRef.current.invalidateCompany(activeCompanyIdRef.current);
+      }
+      if (firstCompanyId) {
+        activeCompanyIdRef.current = firstCompanyId;
+      }
+
+      setGuides(visibleGuides);
+      setIsSearchTruncated(truncated);
+      setIsSearching(false);
+
       if (visibleGuides.length === 0) {
         setProfitabilityByGuide({});
         reportRouteOpenPhase('profitability', 0);
         return;
       }
 
-      const profitabilityStart = performance.now();
-      try {
-        const summaries = await getRouteGuidesProfitabilitySummaryV1(visibleGuides.map(guide => guide.id));
-        const summariesByGuide = new Map(summaries.map(summary => [summary.route_guide_id, summary]));
-        setProfitabilityByGuide(Object.fromEntries(
-          visibleGuides.map(guide => [guide.id, summariesByGuide.get(guide.id) ?? null])
-        ));
-      } catch (error) {
-        console.warn('No se pudo cargar el resumen de rentabilidad V1:', error);
-        setProfitabilityByGuide(Object.fromEntries(visibleGuides.map(guide => [guide.id, null])));
-      } finally {
-        reportRouteOpenPhase('profitability', performance.now() - profitabilityStart);
+      const { cachedByGuideId, guidesToFetch } = profitabilityCacheRef.current.partitionGuides(visibleGuides);
+      setProfitabilityByGuide(cachedByGuideId);
+
+      if (guidesToFetch.length === 0) {
+        reportRouteOpenPhase('profitability', 0);
+        return;
       }
+
+      const profitabilityStart = performance.now();
+      const companyByGuideId = new Map(guidesToFetch.map(item => [item.id, item.companyId]));
+      profitabilityCacheRef.current.markInFlight(guidesToFetch);
+
+      void (async () => {
+        try {
+          const summaries = await getRouteGuidesProfitabilitySummaryV1(guidesToFetch.map(item => item.id));
+          const summariesByGuide = new Map(summaries.map(summary => [summary.route_guide_id, summary]));
+
+          for (const summary of summaries) {
+            const companyId = companyByGuideId.get(summary.route_guide_id);
+            if (companyId) {
+              profitabilityCacheRef.current.set(companyId, summary.route_guide_id, summary);
+            }
+          }
+
+          if (requestId !== searchRequestIdRef.current) return;
+          setProfitabilityByGuide(prev => ({
+            ...prev,
+            ...Object.fromEntries(
+              guidesToFetch.map(item => [item.id, summariesByGuide.get(item.id) ?? null])
+            ),
+          }));
+        } catch (error) {
+          console.warn('No se pudo cargar el resumen de rentabilidad V1:', error);
+          if (requestId !== searchRequestIdRef.current) return;
+          setProfitabilityByGuide(prev => ({
+            ...prev,
+            ...Object.fromEntries(guidesToFetch.map(item => [item.id, null])),
+          }));
+        } finally {
+          profitabilityCacheRef.current.clearInFlight(guidesToFetch);
+          reportRouteOpenPhase('profitability', performance.now() - profitabilityStart);
+        }
+      })();
     } catch (e: any) {
+      if (requestId !== searchRequestIdRef.current) return;
+      setIsSearching(false);
       toast.error('Error cargando guías de ruta: ' + e.message);
     } finally {
       if (process.env.NODE_ENV === 'development') {
         console.log('loadRouteGuides', Math.round(performance.now() - start), 'ms');
       }
     }
-  }, [filterStatus, reportRouteOpenPhase]);
+  }, [debouncedSearch, filterStatus, reportRouteOpenPhase]);
 
   const ensureCatalogs = useCallback(() => {
     if (catalogs) {
@@ -220,6 +310,7 @@ export function RouteGuidesPanel() {
   };
 
   const handleGuideEdited = useCallback(async (guideId: string) => {
+    profitabilityCacheRef.current.invalidateGuide(guideId);
     // Recargar el detalle canónico desde la BD y actualizar la fila del listado.
     let updated: RouteGuide | null = null;
     try {
@@ -273,6 +364,7 @@ export function RouteGuidesPanel() {
         };
         setGuides(prev => [newGuide, ...prev]);
       } else {
+        profitabilityCacheRef.current.invalidateGuide(res.id);
         // Update existing guide in tray
         setGuides(prev => prev.map(g => g.id === res.id ? {
           ...g,
@@ -301,6 +393,7 @@ export function RouteGuidesPanel() {
 
       // Update guide status locally instead of full refetch
       invalidateCache(guideId);
+      profitabilityCacheRef.current.invalidateGuide(guideId);
       setGuides(prev => prev.map(g => g.id === guideId ? { ...g, status: 'DISPATCHED' } : g));
       handleCloseDetail();
     } catch (e: any) {
@@ -324,6 +417,7 @@ export function RouteGuidesPanel() {
       }
       
       // Remove from local state instead of full refetch
+      profitabilityCacheRef.current.invalidateGuide(guideId);
       setGuides(prev => prev.filter(g => g.id !== guideId));
     } catch (e: any) {
       toast.error('Error eliminando borrador: ' + e.message);
@@ -347,12 +441,34 @@ export function RouteGuidesPanel() {
         (activeView === 'NEW' || activeView === 'EDIT') ? 'hidden' : 
          activeView === 'DETAIL' ? 'hidden md:block md:pr-[min(92vw,1200px)] lg:pr-[min(80vw,1500px)]' : ''
       }`}>
-        <div className="flex justify-between items-center mb-6">
+        <div className="flex flex-wrap justify-between items-center gap-4 mb-6">
           <div>
             <h1 className="text-2xl font-bold text-theme-text">Guías de Ruta</h1>
             <p className="text-theme-text-muted">Gestión y control de despachos en ruta.</p>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="relative flex items-center">
+              <Search className="w-4 h-4 text-theme-text-muted pointer-events-none absolute left-3" />
+              <input
+                type="text"
+                value={searchInput}
+                onChange={(e) => handleSearchInputChange(e.target.value)}
+                placeholder="Buscar guía, factura, cliente, RUT, ruta..."
+                aria-label="Buscar guía, factura, cliente, RUT, ruta"
+                className="w-72 sm:w-80 pl-9 pr-8 py-2 rounded-xl border border-theme-border bg-theme-surface text-xs text-theme-text placeholder:text-theme-text-muted/70 focus:outline-none focus:ring-1 focus:ring-theme-accent/30"
+              />
+              {searchInput.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleClearSearch}
+                  aria-label="Limpiar búsqueda"
+                  title="Limpiar búsqueda"
+                  className="absolute right-2 p-1 rounded-md text-theme-text-muted hover:text-theme-text hover:bg-theme-text/5 transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
             <select
               value={filterStatus}
               onChange={(e) => setFilterStatus(e.target.value as any)}
@@ -372,11 +488,25 @@ export function RouteGuidesPanel() {
           </div>
         </div>
 
+        {(debouncedSearch.length > 0 || isSearching) && (
+          <div className="mb-3 flex items-center justify-between text-xs text-theme-text-muted">
+            <span>
+              {isSearching
+                ? 'Buscando en el historial de guías...'
+                : isSearchTruncated
+                  ? `Mostrando ${guides.length} guías (búsqueda amplia con límite de resultados; refina tu término para ver coincidencias más específicas)`
+                  : `${guides.length} ${guides.length === 1 ? 'guía encontrada' : 'guías encontradas'} para "${debouncedSearch}"`}
+            </span>
+          </div>
+        )}
+
         <RouteGuidesTrayTable
           guides={guides} 
           onSelectGuide={handleOpenDetail} 
           onDeleteGuide={handleDeleteDraft}
           profitabilityByGuide={profitabilityByGuide}
+          searchQuery={debouncedSearch}
+          onClearSearch={handleClearSearch}
         />
       </div>
 

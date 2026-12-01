@@ -3,12 +3,15 @@ import { formatCurrency, formatDate } from '../utils/route-guide-formatters';
 import { Trash2 } from 'lucide-react';
 import type { RouteGuideProfitabilitySummaryV1 } from '@/app/actions/logistica/guias-ruta';
 import { formatCoveragePercent } from '../utils/profitability-v1-display';
+import type { RouteGuideSearchMatch } from '../utils/route-guide-search';
 
 interface RouteGuidesTrayTableProps {
   guides: any[];
   onSelectGuide: (id: string) => void;
   onDeleteGuide: (id: string, guideNumber: string) => void;
   profitabilityByGuide: Record<string, RouteGuideProfitabilitySummaryV1 | null>;
+  searchQuery?: string;
+  onClearSearch?: () => void;
 }
 
 function formatPercent(value: number | null | undefined): string {
@@ -16,12 +19,30 @@ function formatPercent(value: number | null | undefined): string {
   return `${new Intl.NumberFormat('es-CL', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value)}%`;
 }
 
-export function RouteGuidesTrayTable({ guides, onSelectGuide, onDeleteGuide, profitabilityByGuide }: RouteGuidesTrayTableProps) {
+export function RouteGuidesTrayTable({ guides, onSelectGuide, onDeleteGuide, profitabilityByGuide, searchQuery, onClearSearch }: RouteGuidesTrayTableProps) {
+  const activeSearch = searchQuery?.trim() ?? '';
   if (guides.length === 0) {
     return (
       <div className="bg-theme-surface border border-theme-border rounded-2xl p-12 text-center shadow-sm">
-        <p className="text-theme-text-muted mb-2">No se encontraron guías de ruta</p>
-        <p className="text-sm text-theme-text-muted/70">Crea una nueva guía para comenzar.</p>
+        <p className="text-theme-text-muted mb-2">
+          {activeSearch
+            ? `No se encontraron guías de ruta para "${activeSearch}"`
+            : 'No se encontraron guías de ruta'}
+        </p>
+        <p className="text-sm text-theme-text-muted/70">
+          {activeSearch
+            ? 'No hay coincidencias por guía, factura, cliente, RUT, ruta, conductor o patente.'
+            : 'Crea una nueva guía para comenzar.'}
+        </p>
+        {activeSearch && onClearSearch && (
+          <button
+            type="button"
+            onClick={onClearSearch}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-xl border border-theme-border px-3 py-1.5 text-xs font-semibold text-theme-text hover:bg-theme-text/5 transition-colors"
+          >
+            Limpiar búsqueda
+          </button>
+        )}
       </div>
     );
   }
@@ -51,7 +72,48 @@ export function RouteGuidesTrayTable({ guides, onSelectGuide, onDeleteGuide, pro
                 className="border-b border-theme-border transition-colors hover:bg-theme-text/5 cursor-pointer text-xs"
               >
                 <td className="py-3 px-4 font-mono font-semibold text-theme-accent whitespace-nowrap">
-                  {guide.guide_number}
+                  <div>{guide.guide_number}</div>
+                  {(() => {
+                    const match = guide.search_match as RouteGuideSearchMatch | undefined;
+                    if (!match) return null;
+                    if (match.matched_invoices.length > 0) {
+                      const topMatches = match.matched_invoices.slice(0, 2);
+                      const remaining = match.matched_invoices.length - topMatches.length;
+                      return (
+                        <div className="mt-1 space-y-0.5 font-sans font-normal text-[10px] leading-tight text-theme-text-muted max-w-[250px]">
+                          {topMatches.map((item, idx) => (
+                            <div key={`${item.invoice_number}-${idx}`} className="truncate" title={`Fac. ${item.invoice_number} · ${item.customer_name}${item.customer_rut ? ` (${item.customer_rut})` : ''}`}>
+                              <span className={item.exact_invoice ? 'font-semibold text-theme-accent' : 'font-medium text-theme-text'}>
+                                Fac. {item.invoice_number}
+                              </span>
+                              <span> · {item.customer_name}</span>
+                              {item.customer_rut && match.matched_fields.includes('customer_rut') && (
+                                <span className="text-theme-text-muted/80"> · {item.customer_rut}</span>
+                              )}
+                            </div>
+                          ))}
+                          {remaining > 0 && (
+                            <div className="text-[9px] text-theme-text-muted/70">+{remaining} coincidencia{remaining === 1 ? '' : 's'} más</div>
+                          )}
+                        </div>
+                      );
+                    }
+                    if (match.matched_plate) {
+                      return (
+                        <div className="mt-1 font-sans font-normal text-[10px] text-theme-text-muted">
+                          Patente {match.matched_plate}
+                        </div>
+                      );
+                    }
+                    if (match.matched_communes.length > 0) {
+                      return (
+                        <div className="mt-1 font-sans font-normal text-[10px] text-theme-text-muted truncate max-w-[220px]">
+                          Localidad: {match.matched_communes.slice(0, 2).join(', ')}
+                        </div>
+                      );
+                    }
+                    return null;
+                  })()}
                 </td>
                 <td className="py-3 px-4 font-medium text-theme-text whitespace-nowrap">
                   {formatDate(guide.guide_date)}

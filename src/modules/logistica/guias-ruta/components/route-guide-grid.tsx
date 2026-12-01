@@ -1,7 +1,7 @@
-import React, { useRef, useEffect } from 'react';
+import React, { useRef, useState } from 'react';
 import { RouteGuideItem } from '../types';
 import { formatCurrency } from '../utils/route-guide-formatters';
-import { Plus, Trash2, AlertTriangle } from 'lucide-react';
+import { Trash2, AlertTriangle, GripVertical } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 export interface RoutePaymentTypeOption {
@@ -19,6 +19,7 @@ interface RouteGuideGridProps {
   onPaste: (e: React.ClipboardEvent, startRow: number, startColKey: any) => void;
   onRemoveRow: (index: number) => void;
   onClearGrid: () => void;
+  onReorderRows?: (fromIndex: number, toIndex: number) => void;
   readOnly?: boolean;
   paymentTypes?: RoutePaymentTypeOption[];
 }
@@ -30,10 +31,14 @@ export function RouteGuideGrid({
   onPaste,
   onRemoveRow,
   onClearGrid,
+  onReorderRows,
   readOnly = false,
   paymentTypes = []
 }: RouteGuideGridProps) {
   const tableRef = useRef<HTMLTableElement>(null);
+  const dragHandleArmedRef = useRef(false);
+  const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
+  const [dropTargetIndex, setDropTargetIndex] = useState<number | null>(null);
 
   // Helper para navegar con flechas — respeta la posición del cursor dentro del texto
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>, rowIndex: number, colIndex: number) => {
@@ -181,10 +186,71 @@ export function RouteGuideGrid({
                 }] : []),
               ];
               const rowClass = isInvalid && hasData ? 'bg-red-500/[0.02] hover:bg-red-500/[0.04]' : 'bg-theme-text/[0.02] hover:bg-theme-text/[0.04]';
-              
+              const canDrag = Boolean(!readOnly && onReorderRows && hasData);
+              const isDragging = draggedIndex === idx;
+              const isDropBefore = dropTargetIndex === idx && draggedIndex !== null && draggedIndex > idx;
+              const isDropAfter = dropTargetIndex === idx && draggedIndex !== null && draggedIndex < idx;
+
               return (
-                <tr key={idx} className={`border-b border-theme-border transition-colors font-medium last:border-b-0 group ${rowClass}`}>
-                  <td className="px-3 py-2 text-center text-theme-text-muted/70 font-bold">{idx + 1}</td>
+                <tr
+                  key={item.id ?? item.invoice_bsale_id ?? `row-${idx}`}
+                  draggable={canDrag}
+                  onDragStart={(e) => {
+                    if (!canDrag || !dragHandleArmedRef.current) {
+                      e.preventDefault();
+                      return;
+                    }
+                    setDraggedIndex(idx);
+                    setDropTargetIndex(idx);
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', String(idx));
+                  }}
+                  onDragOver={(e) => {
+                    if (!canDrag || draggedIndex === null) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dropTargetIndex !== idx) {
+                      setDropTargetIndex(idx);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!canDrag || draggedIndex === null) return;
+                    e.preventDefault();
+                    onReorderRows?.(draggedIndex, idx);
+                    dragHandleArmedRef.current = false;
+                    setDraggedIndex(null);
+                    setDropTargetIndex(null);
+                  }}
+                  onDragEnd={() => {
+                    dragHandleArmedRef.current = false;
+                    setDraggedIndex(null);
+                    setDropTargetIndex(null);
+                  }}
+                  className={cn(
+                    'border-b border-theme-border transition-colors font-medium last:border-b-0 group',
+                    rowClass,
+                    isDragging && 'opacity-50',
+                    isDropBefore && 'border-t-2 border-t-theme-accent bg-theme-accent/5',
+                    isDropAfter && 'border-b-2 border-b-theme-accent bg-theme-accent/5'
+                  )}
+                >
+                  <td className="px-2 py-2 text-center text-theme-text-muted/70 font-bold">
+                    <div className="inline-flex items-center justify-center gap-1">
+                      {canDrag && (
+                        <button
+                          type="button"
+                          onMouseDown={() => { dragHandleArmedRef.current = true; }}
+                          onMouseUp={() => { dragHandleArmedRef.current = false; }}
+                          aria-label={`Reordenar fila ${idx + 1}`}
+                          title="Arrastrar para reordenar"
+                          className="p-0.5 rounded text-theme-text-muted/50 hover:text-theme-text cursor-grab active:cursor-grabbing"
+                        >
+                          <GripVertical className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                      <span>{idx + 1}</span>
+                    </div>
+                  </td>
                   
                   <td className="px-1 py-1">
                     <input
@@ -215,26 +281,40 @@ export function RouteGuideGrid({
                   <td className="px-1 py-1">
                     <input
                       type="text"
-                      className={`w-full h-8 px-2 rounded-lg border border-transparent focus:border-theme-accent/50 focus:ring-1 focus:ring-theme-accent/30 bg-transparent text-xs text-theme-text placeholder:text-theme-text-muted/50 ${isInvalid && !item.customer_address && hasData ? 'border-red-500/50 bg-red-500/5' : ''}`}
+                      className={`w-full h-8 px-2 rounded-lg border border-transparent focus:border-theme-accent/50 focus:ring-1 focus:ring-theme-accent/30 bg-transparent text-xs text-theme-text placeholder:text-theme-text-muted/50 ${
+                        isInvalid && !item.customer_address && hasData
+                          ? 'border-red-500/50 bg-red-500/5'
+                          : hasData && !item.customer_address?.trim() && item.validation_warnings?.includes('Sin dirección')
+                            ? 'border-amber-400/60 bg-amber-500/5'
+                            : ''
+                      }`}
                       value={item.customer_address}
                       onChange={(e) => onCellChange(idx, 'customer_address', e.target.value)}
                       onPaste={(e) => onPaste(e, idx, 'customer_address')}
                       onKeyDown={(e) => handleKeyDown(e, idx, 2)}
                       disabled={readOnly}
                       placeholder="Dirección"
+                      title={hasData && !item.customer_address?.trim() && item.validation_warnings?.includes('Sin dirección') ? 'Advertencia: factura sin dirección en Bsale (no bloquea)' : undefined}
                     />
                   </td>
 
                   <td className="px-1 py-1">
                     <input
                       type="text"
-                      className={`w-full h-8 px-2 rounded-lg border border-transparent focus:border-theme-accent/50 focus:ring-1 focus:ring-theme-accent/30 bg-transparent text-xs text-theme-text placeholder:text-theme-text-muted/50 ${isInvalid && !item.commune && hasData ? 'border-red-500/50 bg-red-500/5' : ''}`}
+                      className={`w-full h-8 px-2 rounded-lg border border-transparent focus:border-theme-accent/50 focus:ring-1 focus:ring-theme-accent/30 bg-transparent text-xs text-theme-text placeholder:text-theme-text-muted/50 ${
+                        isInvalid && !item.commune && hasData
+                          ? 'border-red-500/50 bg-red-500/5'
+                          : hasData && !item.commune?.trim() && item.validation_warnings?.includes('Sin comuna')
+                            ? 'border-amber-400/60 bg-amber-500/5'
+                            : ''
+                      }`}
                       value={item.commune}
                       onChange={(e) => onCellChange(idx, 'commune', e.target.value)}
                       onPaste={(e) => onPaste(e, idx, 'commune')}
                       onKeyDown={(e) => handleKeyDown(e, idx, 3)}
                       disabled={readOnly}
                       placeholder="Comuna"
+                      title={hasData && !item.commune?.trim() && item.validation_warnings?.includes('Sin comuna') ? 'Advertencia: factura sin comuna en Bsale (no bloquea)' : undefined}
                     />
                   </td>
 

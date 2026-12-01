@@ -1,4 +1,4 @@
-import { RouteGuideItem } from '../types';
+import type { RouteGuideItem } from '../types';
 import { normalizePaymentMethod } from './payment-normalizer';
 
 export function parseChileanMoney(raw: string | number | null | undefined): number {
@@ -49,7 +49,53 @@ export function ensureTrailingEmptyRow(items: RouteGuideItem[]): RouteGuideItem[
   return result.map((item, idx) => ({ ...item, line_number: idx + 1 }));
 }
 
-export function validateRouteGuideGrid(items: Partial<RouteGuideItem>[]): RouteGuideItem[] {
+export function reorderRouteGuideItems(
+  items: RouteGuideItem[],
+  fromIndex: number,
+  toIndex: number
+): RouteGuideItem[] {
+  if (
+    fromIndex === toIndex ||
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= items.length ||
+    toIndex >= items.length
+  ) {
+    return items;
+  }
+
+  if (isEmptyRouteGuideRow(items[fromIndex])) {
+    return items;
+  }
+
+  // Clamp target index so data rows never move past the trailing empty row
+  let lastDataIndex = items.length - 1;
+  while (lastDataIndex >= 0 && isEmptyRouteGuideRow(items[lastDataIndex])) {
+    lastDataIndex -= 1;
+  }
+  const boundedToIndex = Math.min(toIndex, Math.max(0, lastDataIndex));
+  if (fromIndex === boundedToIndex) {
+    return items;
+  }
+
+  const next = [...items];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(boundedToIndex, 0, moved);
+
+  return next.map((item, idx) => ({
+    ...item,
+    line_number: idx + 1,
+  }));
+}
+
+export interface ValidateRouteGuideGridOptions {
+  allowMissingAddressForAutomatic?: boolean;
+}
+
+export function validateRouteGuideGrid(
+  items: Partial<RouteGuideItem>[],
+  options?: ValidateRouteGuideGridOptions
+): RouteGuideItem[] {
   const start = performance.now();
   
   const validatedItems: RouteGuideItem[] = [];
@@ -69,12 +115,19 @@ export function validateRouteGuideGrid(items: Partial<RouteGuideItem>[]): RouteG
         requires_settlement: false,
         validation_status: 'VALID',
         validation_errors: [],
+        validation_warnings: [],
         notes: ''
       });
       return;
     }
 
     const errors: string[] = [];
+    const warnings: string[] = [];
+    const isAutomaticInvoiceRow = Boolean(
+      options?.allowMissingAddressForAutomatic &&
+      item.invoice_bsale_id != null &&
+      Number.isSafeInteger(Number(item.invoice_bsale_id))
+    );
     
     // Factura
     if (!item.invoice_number || item.invoice_number.trim() === '') {
@@ -91,14 +144,22 @@ export function validateRouteGuideGrid(items: Partial<RouteGuideItem>[]): RouteG
       errors.push('Cliente obligatorio');
     }
 
-    // Dirección
+    // Dirección (advertencia no bloqueante exclusivamente en flujo automático)
     if (!item.customer_address || item.customer_address.trim() === '') {
-      errors.push('Dirección obligatoria');
+      if (isAutomaticInvoiceRow) {
+        warnings.push('Sin dirección');
+      } else {
+        errors.push('Dirección obligatoria');
+      }
     }
 
-    // Comuna
+    // Comuna (advertencia no bloqueante exclusivamente en flujo automático)
     if (!item.commune || item.commune.trim() === '') {
-      errors.push('Comuna obligatoria');
+      if (isAutomaticInvoiceRow) {
+        warnings.push('Sin comuna');
+      } else {
+        errors.push('Comuna obligatoria');
+      }
     }
 
     // Monto
@@ -133,6 +194,7 @@ export function validateRouteGuideGrid(items: Partial<RouteGuideItem>[]): RouteG
        requires_settlement: normalizedPayment === 'CASH' || normalizedPayment === 'CHECK',
       validation_status: errors.length > 0 ? 'INVALID' : 'VALID',
       validation_errors: errors,
+      validation_warnings: warnings,
       notes: item.notes || '',
       settlement_status: item.settlement_status,
     });

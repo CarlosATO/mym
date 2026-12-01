@@ -7,6 +7,19 @@ import { createAdminClient } from '@/lib/supabase/admin';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 
 import { RouteGuide, RouteGuideItem, CatalogOptions, RoutePersonnelType, RouteGuideProfitabilityV1 } from '@/modules/logistica/guias-ruta/types';
+import {
+  buildAccentInsensitiveIlikePattern,
+  buildSafeIlikePattern,
+  normalizePlateSearch,
+  normalizeRutSearch,
+  normalizeSearchText,
+  rankAndDeduplicateRouteGuideMatches,
+  type RouteGuideSearchResultRow,
+  type SearchableClientRow,
+  type SearchableRouteGuideItemRow,
+  type SearchableRouteGuideRow,
+  type SearchableVehicleRow,
+} from '@/modules/logistica/guias-ruta/utils/route-guide-search';
 import { normalizePaymentMethodAdvanced } from '@/modules/logistica/guias-ruta/utils/payment-normalizer';
 import { requirePortalSystemAdmin } from '@/app/actions/portal/authorization';
 import { getActiveCompanyId } from '@/app/actions/companies';
@@ -117,6 +130,270 @@ export async function getRouteGuides(filters?: { status?: 'ALL' | 'DRAFT' | 'DIS
   const { data, error } = await query.limit(50);
   if (error) throw error;
   return data || [];
+}
+
+export interface SearchRouteGuidesResult {
+  guides: RouteGuideSearchResultRow[];
+  totalCount: number;
+  isTruncated: boolean;
+}
+
+const ROUTE_GUIDE_TRAY_SELECT = `
+  id, company_id, guide_number, guide_date, status, vehicle_id,
+  route_name_snapshot, vehicle_name_snapshot, driver_name_snapshot, seller_name_snapshot, dispatcher_name_snapshot,
+  total_invoices, total_amount, error_count, duplicate_count
+`;
+
+const SEARCH_CLIENTS_LIMIT = 200;
+const SEARCH_ITEM_CLIENT_IN_LIMIT = 150;
+const SEARCH_GUIDES_LIMIT = 200;
+const SEARCH_ITEMS_LIMIT = 500;
+const SEARCH_MISSING_GUIDES_LIMIT = 200;
+
+function escapeExactIlike(value: string): string {
+  return value.replace(/[%_\\]/g, '\\$&');
+}
+
+export async function searchRouteGuides(params: {
+  query: string;
+  status?: 'ALL' | 'DRAFT' | 'DISPATCHED';
+}): Promise<SearchRouteGuidesResult> {
+  const trimmedQuery = params.query.trim();
+  if (!trimmedQuery) {
+    const guides = await getRouteGuides({ status: params.status });
+    return {
+      guides: guides as RouteGuideSearchResultRow[],
+      totalCount: guides.length,
+      isTruncated: false,
+    };
+  }
+
+  const companyId = await getActiveCompanyId();
+  if (!companyId) {
+    return { guides: [], totalCount: 0, isTruncated: false };
+  }
+
+  const supabase = await createLogisticaClient();
+  const mainClient = await createClient();
+
+  const normalizedQuery = normalizeSearchText(trimmedQuery);
+  const normalizedRutQuery = normalizeRutSearch(trimmedQuery);
+  const normalizedPlateQuery = normalizePlateSearch(trimmedQuery);
+  const canSearchRut = normalizedRutQuery.length >= 2 && /[0-9]/.test(normalizedRutQuery);
+  const canSearchPlate = normalizedPlateQuery.length >= 2;
+  const ilikePattern = buildAccentInsensitiveIlikePattern(trimmedQuery);
+  const plainPattern = buildSafeIlikePattern(trimmedQuery);
+
+  // Step 1: Fetch vehicles, clients (exact RUT + partial), exact guide_number, and exact invoice_number in parallel
+  const vehiclesPromise = supabase
+    .from('route_vehicles')
+    .select('id, vehicle_name, plate_number')
+    .eq('company_id', companyId);
+
+  const clientOrFilters: string[] = [];
+  if (canSearchRut) {
+    clientOrFilters.push(`code_clean.ilike.%${normalizedRutQuery}%`);
+    clientOrFilters.push(`code.ilike.${plainPattern}`);
+  }
+  if (normalizedQuery.length >= 2) {
+    clientOrFilters.push(`business_name.ilike.${ilikePattern}`);
+    clientOrFilters.push(`company.ilike.${ilikePattern}`);
+  }
+
+  const clientsPromise = clientOrFilters.length > 0
+    ? mainClient
+        .schema('integraciones')
+        .from('bsale_clients')
+        .select('bsale_client_id, code, code_clean, business_name, company')
+        .eq('company_id', companyId)
+        .or(clientOrFilters.join(','))
+        .limit(SEARCH_CLIENTS_LIMIT)
+    : Promise.resolve({ data: [] as SearchableClientRow[], error: null });
+
+  const exactRutClientsPromise = canSearchRut
+    ? mainClient
+        .schema('integraciones')
+        .from('bsale_clients')
+        .select('bsale_client_id, code, code_clean, business_name, company')
+        .eq('company_id', companyId)
+        .eq('code_clean', normalizedRutQuery)
+    : Promise.resolve({ data: [] as SearchableClientRow[], error: null });
+
+  let exactGuideQuery = supabase
+    .from('route_guides')
+    .select(ROUTE_GUIDE_TRAY_SELECT)
+    .eq('company_id', companyId)
+    .ilike('guide_number', escapeExactIlike(trimmedQuery));
+
+  if (params.status && params.status !== 'ALL') {
+    exactGuideQuery = exactGuideQuery.eq('status', params.status);
+  }
+
+  const exactInvoiceItemsPromise = supabase
+    .from('route_guide_items')
+    .select('route_guide_id, invoice_number, customer_name, commune, customer_bsale_id')
+    .eq('company_id', companyId)
+    .eq('invoice_number', trimmedQuery);
+
+  const [vehiclesRes, clientsRes, exactRutClientsRes, exactGuideRes, exactInvoiceItemsRes] = await Promise.all([
+    vehiclesPromise,
+    clientsPromise,
+    exactRutClientsPromise,
+    exactGuideQuery,
+    exactInvoiceItemsPromise,
+  ]);
+  if (vehiclesRes.error) throw vehiclesRes.error;
+  if (clientsRes.error) throw clientsRes.error;
+  if (exactRutClientsRes.error) throw exactRutClientsRes.error;
+  if (exactGuideRes.error) throw exactGuideRes.error;
+  if (exactInvoiceItemsRes.error) throw exactInvoiceItemsRes.error;
+
+  const vehicles = (vehiclesRes.data || []) as SearchableVehicleRow[];
+  const vehiclesById = new Map(vehicles.map(v => [v.id, v]));
+  const matchingVehicleIds = vehicles
+    .filter(v => {
+      const plateNorm = normalizePlateSearch(v.plate_number);
+      const nameNorm = normalizeSearchText(v.vehicle_name);
+      return (canSearchPlate && plateNorm.includes(normalizedPlateQuery)) || nameNorm.includes(normalizedQuery);
+    })
+    .map(v => v.id);
+
+  const rawClients = (clientsRes.data || []) as SearchableClientRow[];
+  const exactRutClients = (exactRutClientsRes.data || []) as SearchableClientRow[];
+  const exactClientIds = exactRutClients.map(c => c.bsale_client_id);
+
+  const clientsByBsaleId = new Map<number, SearchableClientRow>();
+  for (const c of [...exactRutClients, ...rawClients]) {
+    if (!clientsByBsaleId.has(c.bsale_client_id)) {
+      clientsByBsaleId.set(c.bsale_client_id, c);
+    }
+  }
+
+  const matchingClientIds = Array.from(clientsByBsaleId.values())
+    .filter(c => {
+      const rutNorm = normalizeRutSearch(c.code_clean || c.code || '');
+      const nameNorm = normalizeSearchText(c.business_name || c.company || '');
+      return (
+        (canSearchRut && rutNorm.includes(normalizedRutQuery)) ||
+        (normalizedQuery.length >= 2 && nameNorm.includes(normalizedQuery))
+      );
+    })
+    .map(c => c.bsale_client_id);
+
+  // Step 2: Search route_guides headers, partial route_guide_items, and exact-RUT items in parallel
+  const guideOrFilters = [
+    `guide_number.ilike.${ilikePattern}`,
+    `route_name_snapshot.ilike.${ilikePattern}`,
+    `driver_name_snapshot.ilike.${ilikePattern}`,
+    `vehicle_name_snapshot.ilike.${ilikePattern}`,
+  ];
+  if (matchingVehicleIds.length > 0) {
+    guideOrFilters.push(`vehicle_id.in.(${matchingVehicleIds.join(',')})`);
+  }
+
+  let guidesQuery = supabase
+    .from('route_guides')
+    .select(ROUTE_GUIDE_TRAY_SELECT)
+    .eq('company_id', companyId)
+    .or(guideOrFilters.join(','))
+    .order('guide_date', { ascending: false })
+    .order('guide_number', { ascending: false })
+    .limit(SEARCH_GUIDES_LIMIT);
+
+  if (params.status && params.status !== 'ALL') {
+    guidesQuery = guidesQuery.eq('status', params.status);
+  }
+
+  const itemOrFilters = [
+    `invoice_number.ilike.${plainPattern}`,
+    `customer_name.ilike.${ilikePattern}`,
+    `commune.ilike.${ilikePattern}`,
+  ];
+  if (matchingClientIds.length > 0) {
+    itemOrFilters.push(`customer_bsale_id.in.(${matchingClientIds.slice(0, SEARCH_ITEM_CLIENT_IN_LIMIT).join(',')})`);
+  }
+
+  const itemsQuery = supabase
+    .from('route_guide_items')
+    .select('route_guide_id, invoice_number, customer_name, commune, customer_bsale_id')
+    .eq('company_id', companyId)
+    .or(itemOrFilters.join(','))
+    .limit(SEARCH_ITEMS_LIMIT);
+
+  const exactRutItemsPromise = exactClientIds.length > 0
+    ? supabase
+        .from('route_guide_items')
+        .select('route_guide_id, invoice_number, customer_name, commune, customer_bsale_id')
+        .eq('company_id', companyId)
+        .in('customer_bsale_id', exactClientIds)
+    : Promise.resolve({ data: [] as SearchableRouteGuideItemRow[], error: null });
+
+  const [guidesRes, itemsRes, exactRutItemsRes] = await Promise.all([guidesQuery, itemsQuery, exactRutItemsPromise]);
+  if (guidesRes.error) throw guidesRes.error;
+  if (itemsRes.error) throw itemsRes.error;
+  if (exactRutItemsRes.error) throw exactRutItemsRes.error;
+
+  const exactGuides = (exactGuideRes.data || []) as SearchableRouteGuideRow[];
+  const headerGuides = (guidesRes.data || []) as SearchableRouteGuideRow[];
+  const exactInvoiceItems = (exactInvoiceItemsRes.data || []) as SearchableRouteGuideItemRow[];
+  const exactRutItems = (exactRutItemsRes.data || []) as SearchableRouteGuideItemRow[];
+  const matchedItems = (itemsRes.data || []) as SearchableRouteGuideItemRow[];
+
+  const combinedHeaderGuides = new Map<string, SearchableRouteGuideRow>();
+  for (const g of [...exactGuides, ...headerGuides]) {
+    if (!combinedHeaderGuides.has(g.id)) {
+      combinedHeaderGuides.set(g.id, g);
+    }
+  }
+
+  const allItems = [...exactInvoiceItems, ...exactRutItems, ...matchedItems];
+
+  // Step 3: Batch-fetch any guides matched via items that were not in combinedHeaderGuides,
+  // prioritizing exact invoice/RUT matches before partial matches
+  const exactItemGuideIds = [...new Set([...exactInvoiceItems, ...exactRutItems].map(i => i.route_guide_id))];
+  const partialItemGuideIds = [...new Set(matchedItems.map(i => i.route_guide_id))];
+  const missingGuideIds = [...new Set([...exactItemGuideIds, ...partialItemGuideIds])].filter(
+    id => !combinedHeaderGuides.has(id)
+  );
+
+  let itemOnlyGuides: SearchableRouteGuideRow[] = [];
+  if (missingGuideIds.length > 0) {
+    let missingQuery = supabase
+      .from('route_guides')
+      .select(ROUTE_GUIDE_TRAY_SELECT)
+      .eq('company_id', companyId)
+      .in('id', missingGuideIds.slice(0, SEARCH_MISSING_GUIDES_LIMIT));
+
+    if (params.status && params.status !== 'ALL') {
+      missingQuery = missingQuery.eq('status', params.status);
+    }
+
+    const missingRes = await missingQuery;
+    if (missingRes.error) throw missingRes.error;
+    itemOnlyGuides = (missingRes.data || []) as SearchableRouteGuideRow[];
+  }
+
+  const allCandidateGuides = [...combinedHeaderGuides.values(), ...itemOnlyGuides];
+  const rankedGuides = rankAndDeduplicateRouteGuideMatches({
+    rawQuery: trimmedQuery,
+    guides: allCandidateGuides,
+    items: allItems,
+    vehiclesById,
+    clientsByBsaleId,
+  });
+
+  const isTruncated =
+    rawClients.length >= SEARCH_CLIENTS_LIMIT ||
+    matchingClientIds.length > SEARCH_ITEM_CLIENT_IN_LIMIT ||
+    headerGuides.length >= SEARCH_GUIDES_LIMIT ||
+    matchedItems.length >= SEARCH_ITEMS_LIMIT ||
+    missingGuideIds.length > SEARCH_MISSING_GUIDES_LIMIT;
+
+  return {
+    guides: rankedGuides,
+    totalCount: rankedGuides.length,
+    isTruncated,
+  };
 }
 
 export async function getPortalLatestRouteGuides(): Promise<PortalRouteGuide[]> {
