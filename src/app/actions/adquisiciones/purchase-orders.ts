@@ -26,6 +26,29 @@ function logisticaAdmin() {
   })
 }
 
+// Legacy RPCs and bulk inserts do not always identify the failing row. In that
+// case show the submitted products as candidates rather than inventing a cause.
+async function traditionalLineError(db: ReturnType<typeof adqAdmin>, companyId: string, items: Array<{ product_id?: string | null; product_description?: string | null }>, message: string, details?: string | null) {
+  const ids = [...new Set(items.map(item => item.product_id).filter((id): id is string => Boolean(id)))]
+  if (!ids.length) return message
+  try {
+    const { data, error } = await db.from('products').select('id, sku, description').eq('company_id', companyId).in('id', ids)
+    if (error || !data?.length) return message
+    const byId = new Map(data.map((product: { id: string; sku: string | null; description: string | null }) => [product.id, product]))
+    const evidence = `${message} ${details ?? ''}`
+    const identified = ids.filter(id => evidence.includes(id))
+    const candidates = (identified.length ? identified : ids).flatMap(id => {
+      const product = byId.get(id) as { id: string; sku: string | null; description: string | null } | undefined
+      if (!product) return []
+      return [`${product.sku || 'SKU no disponible'} — ${product.description || items.find(item => item.product_id === id)?.product_description || 'Sin nombre'}`]
+    })
+    if (!candidates.length) return message
+    return `${message} ${identified.length ? 'Producto indicado por el error' : 'Productos enviados; no se pudo determinar la línea causante'}: ${candidates.join('; ')}.`
+  } catch {
+    return message
+  }
+}
+
 async function isCommercialReceiptsBackendEnabled(): Promise<boolean> {
   try {
     const { error } = await logisticaAdmin()
@@ -1029,9 +1052,9 @@ export async function createPurchaseOrder(data: CreatePOData) {
     p_user_id: user.id,
     p_company_id: companyId
   })
-  if (error) return { error: error.message }
+  if (error) return { error: await traditionalLineError(db, companyId, data.items, error.message, error.details) }
   const r = result as { success: boolean; error?: string; po_id?: string; correlative?: string }
-  if (!r.success) return { error: r.error || 'Error al crear OC' }
+  if (!r.success) return { error: await traditionalLineError(db, companyId, data.items, r.error || 'Error al crear OC') }
   return { success: true, po_id: r.po_id, correlative: r.correlative }
 }
 
@@ -1145,7 +1168,7 @@ export async function updateDraftPurchaseOrder(poId: string, data: CreatePOData)
       updated_by: user.id,
     }
   }))
-  if (itemError) return { error: itemError.message }
+  if (itemError) return { error: await traditionalLineError(db, companyId, data.items, itemError.message, itemError.details) }
   return { success: true, po_id: poId }
 }
 
@@ -1275,9 +1298,9 @@ export async function updateSentPurchaseOrderReview(poId: string, data: Supplier
     p_user_id: user.id,
     p_company_id: companyId,
   })
-  if (error) return { error: error.message }
+  if (error) return { error: await traditionalLineError(db, companyId, data.items, error.message, error.details) }
   const r = result as { success: boolean; error?: string; po_id?: string; item_count?: number }
-  if (!r.success) return { error: r.error || 'Error al revisar la OC' }
+  if (!r.success) return { error: await traditionalLineError(db, companyId, data.items, r.error || 'Error al revisar la OC') }
   return {
     success: true,
     po_id: r.po_id,

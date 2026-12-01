@@ -382,6 +382,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
   const [pendingUnitPrice, setPendingUnitPrice] = useState('')
   const [pendingCommercial, setPendingCommercial] = useState<{ unit: string | null; factor: number; mappingId: string | null } | null>(null)
   const [pendingCommercialError, setPendingCommercialError] = useState('')
+  const [pendingSupplierWarning, setPendingSupplierWarning] = useState('')
   const [pendingCommercialLoading, setPendingCommercialLoading] = useState(false)
   const [pendingCommercialQuantity, setPendingCommercialQuantity] = useState('')
   const [pendingCommercialPrice, setPendingCommercialPrice] = useState('')
@@ -1243,6 +1244,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
     commercialRequestRef.current += 1
     setPendingCommercial(null)
     setPendingCommercialError('')
+    setPendingSupplierWarning('')
     setPendingCommercialLoading(false)
     setPendingCommercialQuantity('')
     setPendingCommercialPrice('')
@@ -1419,10 +1421,11 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
       const firstInvalid = invalidPriceItems[0]
       const rawVal = firstInvalid.raw_unit_price !== undefined ? firstInvalid.raw_unit_price : firstInvalid.unit_price
       const val = validatePriceDecimal(rawVal, 2)
+      const products = invalidPriceItems.map(item => `${item.sku || 'Sin SKU'} — ${item.description || 'Sin nombre'}`).join('; ')
       if (val.error === 'EXCEEDS_MAX_DECIMALS') {
-        msg('Hay líneas con precios que superan los 2 decimales permitidos.')
+        msg(`Hay líneas con precios que superan los 2 decimales permitidos: ${products}.`)
       } else {
-        msg('Hay líneas sin precio unitario. Complete el precio antes de emitir la orden.')
+        msg(`Hay líneas sin precio unitario. Complete el precio antes de emitir la orden: ${products}.`)
       }
       linePriceInputRefs.current[invalidPriceItems[0].tempId]?.focus()
       return
@@ -1804,6 +1807,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
       setPendingProduct(null)
       setPendingCommercial(null)
       setPendingCommercialError('')
+      setPendingSupplierWarning('')
       setPendingCommercialLoading(false)
       setProductSearch('')
       setProductResults([])
@@ -1965,10 +1969,12 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
   async function selectProductForAddition(p: PurchaseOrderCatalogProduct) {
     if (items.some(it => it.product_id === p.id)) { msg('Este producto ya está en la orden'); return }
     const request = ++commercialRequestRef.current
+    const isCommercialMode = ((!editId && manualOrderMode === 'commercial') || isCommercialDraft) && !isReplenishmentPreparation
     setPendingProduct(p)
+    setPendingSupplierWarning('')
     setPendingCommercial(null)
     setPendingCommercialError('')
-    setPendingCommercialLoading(((!editId && manualOrderMode === 'commercial') || isCommercialDraft) && !isReplenishmentPreparation)
+    setPendingCommercialLoading(isCommercialMode)
     setPendingCommercialQuantity('')
     setPendingCommercialPrice('')
     setPendingQuantity('')
@@ -1978,20 +1984,24 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
     setPendingDiscountUnitRaw(null)
     setPendingDiscountMode(null)
     setProductDropdownOpen(false)
-    if (((!editId && manualOrderMode === 'commercial') || isCommercialDraft) && !isReplenishmentPreparation) {
+    if (form.supplier_id) {
       try {
         const result = await getPurchaseCommercialForManualOrder(p.id, form.supplier_id)
         if (request !== commercialRequestRef.current) return
-        if (!result.success) setPendingCommercialError(result.message || 'No se pudo resolver la configuración comercial.')
-        else {
-          setPendingCommercial({ unit: result.purchase_unit, factor: result.purchase_unit_factor, mappingId: result.mapping_id })
-          if (p.last_purchase_unit_cost !== null) {
-            const converted = convertPurchaseDecimal(String(p.last_purchase_unit_cost), result.purchase_unit_factor, 'multiply', false)
-            setPendingCommercialPrice(converted.ok ? converted.value : '')
+        if (!result.success) {
+          if (isCommercialMode) setPendingCommercialError(result.message || 'No se pudo resolver la configuración comercial.')
+        } else {
+          if (result.bsale_supplier && result.bsale_supplier.id !== form.supplier_id) setPendingSupplierWarning(result.bsale_supplier.business_name)
+          if (isCommercialMode) {
+            setPendingCommercial({ unit: result.purchase_unit, factor: result.purchase_unit_factor, mappingId: result.mapping_id })
+            if (p.last_purchase_unit_cost !== null) {
+              const converted = convertPurchaseDecimal(String(p.last_purchase_unit_cost), result.purchase_unit_factor, 'multiply', false)
+              setPendingCommercialPrice(converted.ok ? converted.value : '')
+            }
           }
         }
       } catch {
-        if (request === commercialRequestRef.current) setPendingCommercialError('No se pudo resolver la configuración comercial.')
+        if (request === commercialRequestRef.current && isCommercialMode) setPendingCommercialError('No se pudo resolver la configuración comercial.')
       } finally {
         if (request === commercialRequestRef.current) setPendingCommercialLoading(false)
       }
@@ -2904,7 +2914,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
                    )}
                </div>
 
-               {pendingProduct && showCommercialColumns && <PurchaseOrderCommercialProductForm key={pendingProduct.id} product={pendingProduct} configuration={pendingCommercial} loading={pendingCommercialLoading} configurationError={pendingCommercialError} currency={form.currency} showDiscounts={showDiscountColumns} onAdd={addCommercialProduct} />}
+               {pendingProduct && showCommercialColumns && <PurchaseOrderCommercialProductForm key={pendingProduct.id} product={pendingProduct} configuration={pendingCommercial} loading={pendingCommercialLoading} configurationError={pendingCommercialError} supplierWarning={pendingSupplierWarning} currency={form.currency} showDiscounts={showDiscountColumns} onAdd={addCommercialProduct} />}
                {pendingProduct && !showCommercialColumns && (() => {
                    const pendingPriceVal = validatePriceDecimal(pendingUnitPrice, pendingCommercial ? 4 : 2)
                   const pendingDiscountUnitVal = pendingDiscountUnitRaw !== null ? validatePriceDecimal(pendingDiscountUnitRaw, 2) : { isValid: true, value: null, raw: '', decimals: 0, isEmpty: true }
@@ -2925,6 +2935,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
                           </div>
                           <p className="mt-1 line-clamp-2 text-xs font-bold text-[#322D29]" title={pendingProduct.description}>{pendingProduct.description}</p>
                            <p className="mt-0.5 text-[10px] text-[#6D625B]">Último costo Bsale: <span className="font-mono font-medium text-[#322D29]">{pendingProduct.last_purchase_unit_cost === null ? 'Sin precio disponible' : formatCurrency(pendingProduct.last_purchase_unit_cost, 'CLP')}</span></p>
+                           {pendingSupplierWarning && <p className="text-[10px] text-amber-700">Proveedor asociado en Bsale: {pendingSupplierWarning}.</p>}
                            {pendingCommercialLoading && <p className="text-[10px] text-[#6D625B]">Consultando presentación...</p>}
                            {pendingCommercialError && <p className="text-[10px] text-red-700">{pendingCommercialError}</p>}
                            {pendingCommercial && (pendingCommercial.unit ? <p className="text-[10px] font-semibold text-blue-700">Se compra por {pendingCommercial.unit} de {pendingCommercial.factor} unidades</p> : <p className="text-[10px] font-semibold text-orange-600">Presentación de compra pendiente de configurar</p>)}

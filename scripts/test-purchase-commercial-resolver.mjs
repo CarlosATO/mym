@@ -18,23 +18,31 @@ const pseudo = { id: 'pseudo', business_name: 'Operativo', supplier_kind: 'BSALE
 const base = { product: { id: 'p', source: 'BSALE', bsale_brand_id: 48 }, realSupplier: real, brandSupplierId: 'real', brandLinkCount: 1, suppliers: [pseudo], mappings: [{ id: 'm', supplier_id: 'pseudo', purchase_unit: 'DISPLAY', purchase_unit_factor: 6 }] }
 
 test('configured purchase factor is independent of sales factor and inactive operative supplier', () => {
-  assert.deepEqual(resolvePurchaseCommercialEvidence({ ...base, product: { ...base.product, sales_unit_factor: 99 } }), { success: true, real_supplier: { id: 'real', business_name: 'Proveedor' }, mapping_id: 'm', purchase_unit: 'DISPLAY', purchase_unit_factor: 6, configuration_status: 'CONFIGURED' })
+  assert.deepEqual(resolvePurchaseCommercialEvidence({ ...base, product: { ...base.product, sales_unit_factor: 99 } }), { success: true, real_supplier: { id: 'real', business_name: 'Proveedor' }, bsale_supplier: null, mapping_id: 'm', purchase_unit: 'DISPLAY', purchase_unit_factor: 6, configuration_status: 'CONFIGURED' })
 })
 test('pending preserves mapping identity and defaults to one; missing mapping also pending', () => {
   const pending = resolvePurchaseCommercialEvidence({ ...base, mappings: [{ ...base.mappings[0], purchase_unit: null, purchase_unit_factor: 1 }] })
   assert.equal(pending.configuration_status, 'PENDING'); assert.equal(pending.purchase_unit_factor, 1); assert.equal(pending.mapping_id, 'm')
   assert.equal(resolvePurchaseCommercialEvidence({ ...base, mappings: [] }).mapping_id, null)
 })
-test('missing brand, contradictory supplier, duplicate brand or mappings fail explicitly', () => {
+test('ambiguous or invalid selected supplier mappings fail explicitly', () => {
   for (const [overrides, code] of [
-    [{ product: { ...base.product, bsale_brand_id: null }, brandSupplierId: null, brandLinkCount: 0 }, 'BRAND_UNRESOLVED'],
-    [{ brandSupplierId: 'other' }, 'SUPPLIER_MISMATCH'],
-    [{ brandLinkCount: 2 }, 'AMBIGUOUS_BRAND'],
     [{ mappings: [...base.mappings, { ...base.mappings[0], id: 'm2' }] }, 'AMBIGUOUS_MAPPING'],
     [{ mappings: [{ ...base.mappings[0], purchase_unit: null, purchase_unit_factor: 6 }] }, 'INVALID_MAPPING'],
     [{ suppliers: [] }, 'INVALID_MAPPING'],
     [{ realSupplier: { ...real, is_active: false } }, 'INVALID_SUPPLIER'],
   ]) assert.equal(resolvePurchaseCommercialEvidence({ ...base, ...overrides }).code, code)
+})
+test('cross supplier never inherits brand mapping, but uses selected supplier mapping', () => {
+  const other = { ...real, id: 'other', business_name: 'ANASAC' }
+  const input = { ...base, brandSupplierId: 'other', brandSupplierName: 'ANASAC', suppliers: [pseudo, other] }
+  const result = resolvePurchaseCommercialEvidence(input)
+  assert.equal(result.purchase_unit_factor, 1); assert.equal(result.mapping_id, null)
+  assert.deepEqual(result.bsale_supplier, { id: 'other', business_name: 'ANASAC' })
+  const selected = { id: 'selected', supplier_id: 'real', purchase_unit: 'CAJA', purchase_unit_factor: 12 }
+  const configured = resolvePurchaseCommercialEvidence({ ...input, suppliers: [...input.suppliers, real], mappings: [...input.mappings, selected] })
+  assert.equal(configured.mapping_id, 'selected'); assert.equal(configured.purchase_unit_factor, 12)
+  assert.equal(resolvePurchaseCommercialEvidence({ ...base, brandLinkCount: 0, brandSupplierId: null }).purchase_unit_factor, 1)
 })
 test('non-Bsale mappings are scoped to the selected real supplier', () => {
   const local = { ...base, product: { ...base.product, source: 'LOCAL' }, suppliers: [{ ...pseudo, parent_supplier_id: 'real' }, { ...real, id: 'other' }], mappings: [...base.mappings, { ...base.mappings[0], id: 'other-m', supplier_id: 'other' }] }

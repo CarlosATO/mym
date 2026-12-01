@@ -194,6 +194,7 @@ export function PurchaseOrderSupplierReview({ poId, commercial, onBack, onSaved,
   const [conflict, setConflict] = useState(false)
   const [resolvingProduct, setResolvingProduct] = useState(false)
   const [productCommercial, setProductCommercial] = useState<Extract<Awaited<ReturnType<typeof getPurchaseCommercialForManualOrder>>, { success: true }> | null>(null)
+  const [supplierWarning, setSupplierWarning] = useState('')
   const requestKey = `commercial-review-request:${poId}`
 
   function payloadItems(value: EditableReviewItem[]): CommercialDraftLine[] {
@@ -271,6 +272,7 @@ export function PurchaseOrderSupplierReview({ poId, commercial, onBack, onSaved,
     setNewQuantity('1')
     setNewUnitPrice('0')
     setProductCommercial(null)
+    setSupplierWarning('')
   }
 
   useEffect(() => {
@@ -389,17 +391,20 @@ export function PurchaseOrderSupplierReview({ poId, commercial, onBack, onSaved,
   }
 
   async function selectProduct(product: PurchaseOrderCatalogProduct) {
-    if (!commercial) { setSelectedProduct(product); return }
+    setSupplierWarning('')
+    if (!commercial) setSelectedProduct(product)
     if (!comparison?.po.supplier_id || resolvingProduct) return
     setResolvingProduct(true)
     setError('')
     try {
       const result = await getPurchaseCommercialForManualOrder(product.id, comparison.po.supplier_id)
-      if (!result.success) { setError(result.message || 'No se pudo resolver la presentación comercial.'); return }
+      if (!result.success) { if (commercial) setError(result.message || 'No se pudo resolver la presentación comercial.'); return }
+      if (result.bsale_supplier && result.bsale_supplier.id !== comparison.po.supplier_id) setSupplierWarning(result.bsale_supplier.business_name)
+      if (!commercial) return
       setProductCommercial(result)
       setNewQuantity(String(result.purchase_unit_factor))
       setSelectedProduct(product)
-    } catch { setError('No se pudo resolver la presentación comercial.') }
+    } catch { if (commercial) setError('No se pudo resolver la presentación comercial.') }
     finally { setResolvingProduct(false) }
   }
 
@@ -1044,7 +1049,8 @@ export function PurchaseOrderSupplierReview({ poId, commercial, onBack, onSaved,
             </div>
           </section>
         )}
-        {productPickerOpen && selectedProduct && commercial && <PurchaseOrderCommercialProductForm key={selectedProduct.id} product={selectedProduct} configuration={productCommercial ? { unit: productCommercial.purchase_unit, factor: productCommercial.purchase_unit_factor, mappingId: productCommercial.mapping_id } : null} loading={resolvingProduct} showDiscounts={showDiscountColumns} currency={po.currency} onAdd={addCommercialProduct} onCancel={closeProductPicker} />}
+        {productPickerOpen && selectedProduct && supplierWarning && !commercial && <p className="text-xs text-amber-700">Proveedor asociado en Bsale: {supplierWarning}.</p>}
+        {productPickerOpen && selectedProduct && commercial && <PurchaseOrderCommercialProductForm key={selectedProduct.id} product={selectedProduct} configuration={productCommercial ? { unit: productCommercial.purchase_unit, factor: productCommercial.purchase_unit_factor, mappingId: productCommercial.mapping_id } : null} loading={resolvingProduct} supplierWarning={supplierWarning} showDiscounts={showDiscountColumns} currency={po.currency} onAdd={addCommercialProduct} onCancel={closeProductPicker} />}
         {productPickerOpen && selectedProduct && !commercial && (
           <section className="mb-4 border border-[#D1C7BD] bg-white/70 p-3">
             <div className="flex flex-wrap items-center gap-2">
