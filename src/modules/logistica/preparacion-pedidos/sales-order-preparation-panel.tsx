@@ -1924,6 +1924,26 @@ export function SalesOrderPreparationPanel({
     void loadBoard({ showSpinner: false })
   }
 
+  const handleAuditRevertedToPending = (cardId: string) => {
+    const nextCards = cardsRef.current.map(item => (
+      item.card_id === cardId
+        ? {
+            ...item,
+            status: 'PENDING_ROUTE_PREP',
+            assigned_user_id: null,
+            assigned_user_name: null,
+            locked_by_user_id: null,
+            locked_by_user_name: null,
+            locked_at: null,
+          }
+        : item
+    ))
+    cardsRef.current = nextCards
+    setCards(nextCards)
+    setSelectedCard(current => (current?.card_id === cardId ? null : current))
+    void loadBoard({ showSpinner: false })
+  }
+
   const handleSyncBlockedCard = useCallback(async (card: SalesOrderPreparationCardInfo): Promise<PreparationCardSyncResult | null> => {
     if (syncingCardIdsRef.current.has(card.card_id) || Boolean(cardQueueByCardIdRef.current[card.card_id])) return null
     syncingCardIdsRef.current.add(card.card_id)
@@ -3152,6 +3172,7 @@ export function SalesOrderPreparationPanel({
           onAuditLockChange={() => { void refreshAuditLocks() }}
           onOwnershipConflict={handleAuditOwnershipConflict}
           onFinalized={handleAuditFinalized}
+          onRevertedToPending={handleAuditRevertedToPending}
           onSyncCard={handleSyncAuditCard}
           cardSyncPhase={cardSyncPhaseByCardId[selectedCard.card_id] ?? null}
           externalSyncResult={auditSyncResultByCardId[selectedCard.card_id] ?? null}

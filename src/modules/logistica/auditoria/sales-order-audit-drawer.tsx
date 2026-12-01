@@ -13,11 +13,15 @@ import {
   MapPin,
   Package,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { SalesOrderPreparationCardInfo } from '@/app/actions/logistica/sales-order-preparation'
+import { revertAuditedSalesOrderToPending } from '@/app/actions/logistica/sales-order-audit-reversion'
+import { canShowRevertAuditedToPendingButton } from '@/modules/logistica/preparacion-pedidos/audit-reversion-ui'
+import { RevertAuditedNvDialog } from './revert-audited-nv-dialog'
 import {
   confirmSalesOrderAuditLine,
   registerPendingSalesOrderAuditLine,
@@ -76,6 +80,7 @@ interface SalesOrderAuditDrawerProps {
   onAuditLockChange: () => void
   onOwnershipConflict: () => void
   onFinalized?: (result: SalesOrderAuditFinalizeResult) => void
+  onRevertedToPending?: (cardId: string) => void
   onSyncCard?: (card: SalesOrderPreparationCardInfo) => Promise<AuditCardSyncResult | null>
   cardSyncPhase?: 'WAITING' | 'RUNNING' | null
   externalSyncResult?: AuditCardSyncResult | null
@@ -142,6 +147,7 @@ export function SalesOrderAuditDrawer({
   onAuditLockChange,
   onOwnershipConflict,
   onFinalized,
+  onRevertedToPending,
   onSyncCard,
   cardSyncPhase = null,
   externalSyncResult = null,
@@ -183,6 +189,7 @@ export function SalesOrderAuditDrawer({
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [previewEvidence, setPreviewEvidence] = useState<AuditEvidencePreview | null>(null)
+  const [revertDialogOpen, setRevertDialogOpen] = useState(false)
 
   const requestSeqRef = useRef(0)
   const previewRequestSeqRef = useRef(0)
@@ -1616,11 +1623,36 @@ export function SalesOrderAuditDrawer({
         )}
 
         <div className="flex flex-none justify-end gap-2 border-t border-[#D1C7BD] bg-white px-5 py-3">
+          {canShowRevertAuditedToPendingButton({ cardStatus: card.status, isSuperUsuario }) && (
+            <button
+              type="button"
+              onClick={() => setRevertDialogOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#72383D]/35 bg-[#F5EDE9] px-4 py-2 text-xs font-bold text-[#72383D] transition-colors hover:bg-[#EDE0DA]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Volver a Pendientes
+            </button>
+          )}
           <button type="button" onClick={onClose} className="rounded-lg border border-[#DDD4CA] bg-white px-4 py-2 text-xs font-semibold text-[#322D29]/80 hover:bg-[#F5F0EA]">
             Cerrar detalle
           </button>
         </div>
       </div>
+
+      {revertDialogOpen && (
+        <RevertAuditedNvDialog
+          open={revertDialogOpen}
+          cardId={card.card_id}
+          nvFolio={card.nv_folio}
+          onClose={() => setRevertDialogOpen(false)}
+          onSubmitRevert={revertAuditedSalesOrderToPending}
+          onSuccess={() => {
+            setRevertDialogOpen(false)
+            toast.success(`NV #${card.nv_folio} devuelta a Pendientes para nueva preparación y auditoría.`)
+            onRevertedToPending?.(card.card_id)
+          }}
+        />
+      )}
 
       <AuditIncidentDialog
         open={Boolean(incidentDialog)}
