@@ -3204,18 +3204,18 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
               )}
 
               <div className="min-w-0 overflow-x-auto border border-[#D1C7BD] bg-white">
-                <table className="w-full min-w-[1050px] table-fixed text-sm">
+                <table className={`w-full table-fixed text-sm ${showCommercialColumns ? (showDiscountColumns ? 'min-w-[1380px]' : 'min-w-[1200px]') : (showDiscountColumns ? 'min-w-[1060px]' : 'min-w-[900px]')}`}>
                   <colgroup>
                     <col />
-                    <col className="w-20" />
-                    {showCommercialColumns && <><col className="w-24" /><col className="w-28" /></>}
-                    <col className="w-28" />
-                    {showCommercialColumns && <col className="w-28" />}
+                    <col className="w-24" />
+                    {showCommercialColumns && <><col className="w-28" /><col className="w-28" /></>}
+                    <col className="w-32" />
+                    {showCommercialColumns && <col className="w-32" />}
                     {showDiscountColumns && <><col className="w-20" /><col className="w-24" /></>}
-                    <col className="w-16" />
-                    <col className="w-28" />
-                    <col className="w-28" />
-                    <col className="w-12" />
+                    <col className="w-20" />
+                    <col className="w-32" />
+                    <col className="w-32" />
+                    <col className="w-14" />
                   </colgroup>
                   <thead className="bg-[#322D29]">
                     <tr className="border-b border-[#AC9C8D]/35 text-[9px] uppercase tracking-[0.08em] text-[#EFE9E1]">
@@ -3253,10 +3253,6 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
                               <span>{it.item_type === 'PRODUCT' ? 'Producto' : 'Servicio'}</span>
                               <span> · {it.unit || '—'}</span>
                             </div>
-                          </td>
-                          <td className="px-2 py-1.5 text-center">
-                            <input type="number" min="0" step="0.001" value={it.quantity} aria-invalid={Boolean(it.commercial_factor && it.quantity > 0 && !isPurchaseMultiple(String(it.quantity), it.commercial_factor))} onChange={e => updateItem(it.tempId, 'quantity', parseFloat(e.target.value) || 0)} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} className={`mx-auto block h-8 w-[4.5rem] rounded-md border bg-white px-1.5 text-right text-xs text-[#322D29] focus:outline-none focus:ring-2 ${it.commercial_factor && it.quantity > 0 && !isPurchaseMultiple(String(it.quantity), it.commercial_factor) ? 'border-red-600 ring-2 ring-red-200 focus:ring-red-300' : 'border-[#D1C7BD] focus:border-[#72383D] focus:ring-[#72383D]/15'}`} />
-                            {it.commercial_factor && it.quantity > 0 && !isPurchaseMultiple(String(it.quantity), it.commercial_factor) ? <span className="text-[10px] text-red-600">Debe ser múltiplo de {it.commercial_factor}</span> : null}
                           </td>
                           <td className="px-2 py-1.5 text-center">
                             <input type="number" min="0" step="0.001" value={it.quantity} aria-invalid={Boolean(it.commercial_factor && it.quantity > 0 && !isPurchaseMultiple(String(it.quantity), it.commercial_factor))} onChange={e => updateItem(it.tempId, 'quantity', parseFloat(e.target.value) || 0)} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} className={`mx-auto block h-8 w-[4.5rem] rounded-md border bg-white px-1.5 text-right text-xs text-[#322D29] focus:outline-none focus:ring-2 ${it.commercial_factor && it.quantity > 0 && !isPurchaseMultiple(String(it.quantity), it.commercial_factor) ? 'border-red-600 ring-2 ring-red-200 focus:ring-red-300' : 'border-[#D1C7BD] focus:border-[#72383D] focus:ring-[#72383D]/15'}`} />
@@ -3310,10 +3306,10 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
                           {(() => {
                             const lineTotals = showCommercialColumns ? calculateCommercialDraftLineTotals(it) : calculatePurchaseOrderLineTotals(it)
                             return <>
-                              <td className="px-2 py-1.5 text-right text-xs font-mono text-[#6D625B]">
+                              <td className="px-2 py-1.5 text-right text-xs font-mono tabular-nums whitespace-nowrap text-[#6D625B]">
                                 <div className="flex h-8 items-center justify-end">{lineTotals.net_amount.toLocaleString('es-CL', { style: 'currency', currency: form.currency, minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
                               </td>
-                              <td className="px-2 py-1.5 text-right text-xs font-mono font-semibold text-[#322D29]">
+                              <td className="px-2 py-1.5 text-right text-xs font-mono tabular-nums whitespace-nowrap font-semibold text-[#322D29]">
                                 <div className="flex h-8 items-center justify-end">{lineTotals.line_total.toLocaleString('es-CL', { style: 'currency', currency: form.currency, minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
                               </td>
                             </>
