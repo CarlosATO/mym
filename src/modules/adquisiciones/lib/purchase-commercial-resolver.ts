@@ -60,3 +60,88 @@ export async function resolvePurchaseCommercial(db: SupabaseClient<any, 'public'
   }
   return resolvePurchaseCommercialEvidence({ product, realSupplier: realResult.data as Supplier | null, brandSupplierId, brandSupplierName, brandLinkCount, mappings: mappings as Mapping[], suppliers })
 }
+
+function chunkIds<T>(items: T[], size = 500): T[][] {
+  return Array.from({ length: Math.ceil(items.length / size) }, (_, index) => items.slice(index * size, (index + 1) * size))
+}
+
+/** Read-only batch server-side helper. Caller must authorize the company and user. */
+export async function resolvePurchaseCommercialBatch(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  db: SupabaseClient<any, 'public', 'adquisiciones'>,
+  companyId: string,
+  productIds: string[],
+  realSupplierId: string,
+): Promise<Record<string, PurchaseCommercialResult>> {
+  const uniqueProductIds = Array.from(new Set(productIds.map(id => id.trim()).filter(Boolean)))
+  if (uniqueProductIds.length === 0) return {}
+
+  const productChunks = chunkIds(uniqueProductIds)
+  const [realResult, productPages, mappingPages] = await Promise.all([
+    realSupplierId
+      ? db.from('suppliers').select('id, business_name, supplier_kind, parent_supplier_id, is_active, status').eq('company_id', companyId).eq('id', realSupplierId).maybeSingle()
+      : Promise.resolve({ data: null, error: null }),
+    Promise.all(productChunks.map(chunk =>
+      fetchAllPages((from, to) => db.from('products').select('id, source, bsale_brand_id', { count: 'exact' }).eq('company_id', companyId).eq('is_active', true).in('id', chunk).order('id').range(from, to)),
+    )),
+    Promise.all(productChunks.map(chunk =>
+      fetchAllPages((from, to) => db.from('product_supplier_mappings').select('id, product_id, supplier_id, purchase_unit, purchase_unit_factor', { count: 'exact' }).eq('company_id', companyId).eq('is_active', true).in('product_id', chunk).order('id').range(from, to)),
+    )),
+  ])
+  if (realResult.error) throw realResult.error
+
+  const realSupplier = realResult.data as Supplier | null
+  const products = productPages.flat() as Product[]
+  const allMappings = mappingPages.flat() as Array<Mapping & { product_id: string | null }>
+
+  const productById = new Map(products.map(product => [product.id, product]))
+  const mappingsByProductId = new Map<string, Mapping[]>()
+  for (const mapping of allMappings) {
+    if (!mapping.product_id) continue
+    const list = mappingsByProductId.get(mapping.product_id) ?? []
+    list.push({ id: mapping.id, supplier_id: mapping.supplier_id, purchase_unit: mapping.purchase_unit, purchase_unit_factor: mapping.purchase_unit_factor })
+    mappingsByProductId.set(mapping.product_id, list)
+  }
+
+  const supplierIds = Array.from(new Set(allMappings.map(m => m.supplier_id)))
+  const brandIds = Array.from(new Set(products.filter(p => p.source === 'BSALE' && p.bsale_brand_id != null).map(p => Number(p.bsale_brand_id))))
+
+  const [supplierPages, brandLinkPages, brands] = await Promise.all([
+    supplierIds.length
+      ? Promise.all(chunkIds(supplierIds).map(chunk =>
+          fetchAllPages((from, to) => db.from('suppliers').select('id, business_name, supplier_kind, parent_supplier_id, is_active, status', { count: 'exact' }).eq('company_id', companyId).in('id', chunk).order('id').range(from, to)),
+        ))
+      : Promise.resolve([] as Supplier[][]),
+    brandIds.length
+      ? Promise.all(chunkIds(brandIds).map(chunk =>
+          fetchAllPages((from, to) => db.schema('integraciones').from('bsale_brand_supplier_links').select('bsale_brand_id, supplier_id', { count: 'exact' }).eq('company_id', companyId).in('bsale_brand_id', chunk).order('bsale_brand_id').order('supplier_id').range(from, to)),
+        ))
+      : Promise.resolve([] as Array<{ bsale_brand_id: number; supplier_id: string }>[]),
+    brandIds.length ? loadBsaleBrandSuppliers(db, companyId, brandIds) : Promise.resolve(new Map()),
+  ])
+
+  const suppliers = supplierPages.flat() as Supplier[]
+  const brandLinkCountByBrandId = new Map<number, number>()
+  for (const link of brandLinkPages.flat()) {
+    const brandId = Number(link.bsale_brand_id)
+    brandLinkCountByBrandId.set(brandId, (brandLinkCountByBrandId.get(brandId) ?? 0) + 1)
+  }
+
+  const results: Record<string, PurchaseCommercialResult> = {}
+  for (const productId of uniqueProductIds) {
+    const product = productById.get(productId) ?? null
+    const brandId = product?.source === 'BSALE' && product.bsale_brand_id != null ? Number(product.bsale_brand_id) : null
+    const brandSupplier = brandId !== null ? brands.get(brandId) ?? null : null
+    const brandLinkCount = brandId !== null ? (brandLinkCountByBrandId.get(brandId) ?? 0) : 0
+    results[productId] = resolvePurchaseCommercialEvidence({
+      product,
+      realSupplier,
+      brandSupplierId: brandSupplier?.id ?? null,
+      brandSupplierName: brandSupplier?.business_name ?? null,
+      brandLinkCount,
+      mappings: mappingsByProductId.get(productId) ?? [],
+      suppliers,
+    })
+  }
+  return results
+}

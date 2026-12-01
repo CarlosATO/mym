@@ -5,7 +5,7 @@ import { createClient as createSupabaseClient } from '@supabase/supabase-js'
 import { getActiveCompanyId } from '@/app/actions/companies'
 import { fetchAllPages, resolveRealSupplier } from '@/modules/adquisiciones/unidades-compra/catalog-data'
 import { loadBsaleBrandSuppliers } from '@/modules/adquisiciones/lib/bsale-brand-suppliers'
-import { resolvePurchaseCommercial } from '@/modules/adquisiciones/lib/purchase-commercial-resolver'
+import { resolvePurchaseCommercial, resolvePurchaseCommercialBatch, type PurchaseCommercialResult } from '@/modules/adquisiciones/lib/purchase-commercial-resolver'
 
 const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!
 const PURCHASE_UNITS = ['UNIDAD', 'BOLSA', 'DISPLAY', 'CAJA', 'PACK', 'SACHET'] as const
@@ -17,6 +17,24 @@ export async function getPurchaseCommercialForManualOrder(productId: string, sup
     return await resolvePurchaseCommercial(db(), authorization.companyId, productId, supplierId)
   } catch {
     return { success: false as const, message: 'No se pudo consultar la configuración comercial.' }
+  }
+}
+
+export type PurchaseCommercialBatchResponse =
+  | { success: true; results: Record<string, PurchaseCommercialResult> }
+  | { success: false; message: string }
+
+export async function getPurchaseCommercialBatchForOrder(
+  productIds: string[],
+  supplierId: string,
+): Promise<PurchaseCommercialBatchResponse> {
+  const authorization = await authorize('adquisiciones.products.view')
+  if ('error' in authorization) return { success: false, message: authorization.error ?? 'No autorizado.' }
+  try {
+    const results = await resolvePurchaseCommercialBatch(db(), authorization.companyId, productIds, supplierId)
+    return { success: true, results }
+  } catch {
+    return { success: false, message: 'No se pudo consultar la configuración comercial.' }
   }
 }
 

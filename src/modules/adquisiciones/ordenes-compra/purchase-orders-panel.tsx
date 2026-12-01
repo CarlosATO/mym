@@ -36,7 +36,7 @@ import { calculateCommercialDraftLineTotals, calculateCommercialDraftTotals } fr
 import { getPurchaseOrderDiscountDisplayValues, getPurchaseOrderDiscountPayload, resolvePurchaseOrderDiscountMode, type PurchaseOrderDiscountMode } from '@/lib/adquisiciones/purchase-order-discounts'
 import { validatePriceDecimal, parseCurrencyDecimal } from '@/lib/adquisiciones/purchase-order-decimal'
 import { convertPurchaseDecimal, isPurchaseMultiple } from '@/lib/adquisiciones/purchase-commercial-decimal'
-import { getPurchaseCommercialForManualOrder } from '@/app/actions/adquisiciones/purchase-units'
+import { getPurchaseCommercialForManualOrder, getPurchaseCommercialBatchForOrder } from '@/app/actions/adquisiciones/purchase-units'
 import { clearPendingPurchaseOrdersReportCache, discardPendingPurchaseOrdersReportRequest, getCachedPendingPurchaseOrdersReport, invalidatePendingPurchaseOrdersReportCache } from '@/lib/adquisiciones/pending-purchase-orders-report-cache'
 
 const STATUS_BADGES: Record<string, { bg: string; text: string; border: string }> = {
@@ -249,6 +249,9 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
   const [activeCompany, setActiveCompany] = useState<Company | null>(null)
   const [replenishmentSupplierName, setReplenishmentSupplierName] = useState('')
   const [isReplenishmentPreparation, setIsReplenishmentPreparation] = useState(false)
+  const [isExcelPreparation, setIsExcelPreparation] = useState(false)
+  const [excelCommercialLoading, setExcelCommercialLoading] = useState(false)
+  const [excelCommercialError, setExcelCommercialError] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [isMarkingSent, setIsMarkingSent] = useState(false)
   const [closePendingPo, setClosePendingPo] = useState<PurchaseOrder | null>(null)
@@ -327,6 +330,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
     commercial_mapping_id?: string | null
     commercial_price_raw?: string
     commercial_quantity_raw?: string
+    commercial_resolution_error?: string
     raw_unit_price?: string
     reference_unit_cost?: number
     discount_percent: number
@@ -387,6 +391,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
   const [pendingCommercialQuantity, setPendingCommercialQuantity] = useState('')
   const [pendingCommercialPrice, setPendingCommercialPrice] = useState('')
   const commercialRequestRef = useRef(0)
+  const excelBatchRequestRef = useRef(0)
   const [pendingDiscountPercent, setPendingDiscountPercent] = useState(0)
   const [pendingDiscountUnitAmount, setPendingDiscountUnitAmount] = useState(0)
   const [pendingDiscountUnitRaw, setPendingDiscountUnitRaw] = useState<string | null>(null)
@@ -428,6 +433,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
       savedCommercialSnapshot?: string | null
       manualOrderMode?: 'commercial' | 'traditional'
       isReplenishmentPreparation?: boolean
+      isExcelPreparation?: boolean
       replenishmentSupplierName?: string
     }
     supplierName: string
@@ -852,12 +858,12 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
   const openPOById = useCallback(async (poId: string, mode: 'detail' | 'edit' = 'detail') => {
     if (mode === 'detail' && selectedPo?.id === poId) return;
     if (mode === 'edit' && editId === poId) return;
-    
+
     // Mientras carga mostramos el listado o dejamos la vista actual, 
     // pero si es edit mode podríamos mostrar form vacio. 
     // Lo más seguro es mantener la vista y esperar a tener datos.
     if (mode === 'detail') setDetail(null);
-    
+
     let d = await getPurchaseOrderDetail(poId);
     let revision: number | null = null
     const commercial = mode === 'edit' && d?.po.status === 'BORRADOR' && d.po.source_type === 'MANUAL'
@@ -888,20 +894,20 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
           authorized_by: d.po.authorized_by || '',
           notes: d.po.notes || '',
         });
-         setEditId(d.po.id);
-         setIsReplenishmentPreparation(d.po.source_type === 'REPLENISHMENT');
-         const builtItems = await buildLineItems(d.items)
-      setItems(builtItems)
-      const hasAnyDiscount = builtItems.some(
-        (it) => it.discount_percent > 0 || it.discount_unit_amount > 0,
-      )
-      if (hasAnyDiscount) {
-        setShowDiscountColumns(true)
-      };
+        setEditId(d.po.id);
+        setIsReplenishmentPreparation(d.po.source_type === 'REPLENISHMENT');
+        const builtItems = await buildLineItems(d.items)
+        setItems(builtItems)
+        const hasAnyDiscount = builtItems.some(
+          (it) => it.discount_percent > 0 || it.discount_unit_amount > 0,
+        )
+        if (hasAnyDiscount) {
+          setShowDiscountColumns(true)
+        };
         setSelectedPo(null);
         setView('form');
       }
-      
+
       if (data.length === 0) load();
     } else {
       msg('Error al cargar detalle de la orden.');
@@ -970,12 +976,92 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
     return Number(result.toFixed(4)).toString()
   }
 
+  function clearCommercialFields(targetItems: LineItem[]): LineItem[] {
+    return targetItems.map(item => ({
+      ...item,
+      commercial_unit: undefined,
+      commercial_factor: undefined,
+      commercial_mapping_id: undefined,
+      commercial_price_raw: undefined,
+      commercial_quantity_raw: undefined,
+      commercial_resolution_error: undefined,
+    }))
+  }
+
+  async function resolveExcelCommercialItems(supplierId: string, targetItems: LineItem[]) {
+    const requestId = ++excelBatchRequestRef.current
+    setCommercialSaveError('')
+    setExcelCommercialError('')
+    const productIds = Array.from(new Set(targetItems.filter(it => it.item_type === 'PRODUCT' && it.product_id).map(it => it.product_id)))
+    if (!supplierId || productIds.length === 0) {
+      setExcelCommercialLoading(false)
+      setItems(prev => clearCommercialFields(prev))
+      return
+    }
+    setExcelCommercialLoading(true)
+    try {
+      const response = await getPurchaseCommercialBatchForOrder(productIds, supplierId)
+      if (requestId !== excelBatchRequestRef.current) return
+      if (!response.success) {
+        const message = response.message || 'No se pudo resolver la configuración comercial.'
+        setExcelCommercialError(message)
+        setItems(prev => prev.map(item => item.item_type === 'PRODUCT'
+          ? { ...clearCommercialFields([item])[0], commercial_resolution_error: message }
+          : item))
+        return
+      }
+      let unresolvedCount = 0
+      setItems(prev => prev.map(item => {
+        if (item.item_type !== 'PRODUCT' || !item.product_id) return item
+        const resolved = response.results[item.product_id]
+        if (!resolved) {
+          unresolvedCount += 1
+          return { ...clearCommercialFields([item])[0], commercial_resolution_error: 'No se pudo resolver la configuración comercial.' }
+        }
+        if (!resolved.success) {
+          unresolvedCount += 1
+          return { ...clearCommercialFields([item])[0], commercial_resolution_error: resolved.message || 'Configuración comercial inválida.' }
+        }
+        const factor = resolved.purchase_unit_factor
+        const basePriceRaw = item.raw_unit_price !== undefined ? item.raw_unit_price : String(item.unit_price)
+        return {
+          ...item,
+          commercial_unit: resolved.purchase_unit,
+          commercial_factor: factor,
+          commercial_mapping_id: resolved.mapping_id,
+          commercial_quantity_raw: convertedDisplay(String(item.quantity), factor, 'divide'),
+          commercial_price_raw: convertedDisplay(basePriceRaw, factor, 'multiply'),
+          commercial_resolution_error: undefined,
+        }
+      }))
+      if (unresolvedCount > 0) {
+        setExcelCommercialError(`No se pudo resolver la configuración comercial de ${unresolvedCount} ${unresolvedCount === 1 ? 'producto' : 'productos'}.`)
+      }
+    } catch {
+      if (requestId !== excelBatchRequestRef.current) return
+      const message = 'No se pudo consultar la configuración comercial.'
+      setExcelCommercialError(message)
+      setItems(prev => prev.map(item => item.item_type === 'PRODUCT'
+        ? { ...clearCommercialFields([item])[0], commercial_resolution_error: message }
+        : item))
+    } finally {
+      if (requestId === excelBatchRequestRef.current) setExcelCommercialLoading(false)
+    }
+  }
+
   function applyReplenishmentPreparation(payload: ReplenishmentPreparationPayload) {
     sessionStorage.removeItem(REPLENISHMENT_PO_PREPARATION_KEY)
-    setForm(prev => ({ ...prev, supplier_id: payload.supplier?.id ?? '', po_type: 'PRODUCTOS', currency: 'CLP' }))
+    excelBatchRequestRef.current += 1
+    setCommercialSaveError('')
+    setExcelCommercialError('')
+    setExcelCommercialLoading(false)
+    const isExcel = payload.source === 'EXCEL'
+    const supplierId = payload.supplier?.id ?? ''
+    setForm(prev => ({ ...prev, supplier_id: supplierId, po_type: 'PRODUCTOS', currency: 'CLP' }))
     setReplenishmentSupplierName(payload.supplier?.name ?? '')
     setIsReplenishmentPreparation(payload.source === 'REPLENISHMENT')
-    setItems(payload.items.map(item => ({
+    setIsExcelPreparation(isExcel)
+    const nextItems: LineItem[] = payload.items.map(item => ({
       tempId: newTempId(),
       item_type: 'PRODUCT' as const,
       product_id: item.product_id,
@@ -983,20 +1069,24 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
       description: item.product_description,
       unit: item.unit || 'UNIDAD',
       quantity: item.quantity,
-       unit_price: item.unit_price,
-       raw_unit_price: item.unit_price !== null && item.unit_price !== undefined ? String(item.unit_price) : '',
-       reference_unit_cost: item.reference_unit_cost ?? item.unit_price,
-       discount_percent: item.discount_percent ?? 0,
-       discount_unit_amount: item.discount_unit_amount ?? 0,
-       raw_discount_unit_amount: item.discount_unit_amount ? String(item.discount_unit_amount) : '',
-       discount_mode: resolvePurchaseOrderDiscountMode(item.discount_percent, item.discount_unit_amount),
-       tax_rate: item.tax_rate,
+      unit_price: item.unit_price,
+      raw_unit_price: item.unit_price !== null && item.unit_price !== undefined ? String(item.unit_price) : '',
+      reference_unit_cost: item.reference_unit_cost ?? item.unit_price,
+      discount_percent: item.discount_percent ?? 0,
+      discount_unit_amount: item.discount_unit_amount ?? 0,
+      raw_discount_unit_amount: item.discount_unit_amount ? String(item.discount_unit_amount) : '',
+      discount_mode: resolvePurchaseOrderDiscountMode(item.discount_percent, item.discount_unit_amount),
+      tax_rate: item.tax_rate,
       warehouse_id: '',
       notes: '',
-    })))
+    }))
+    setItems(nextItems)
     setEditId(null)
     draftHandledRef.current = true
     setView('form')
+    if (isExcel && manualOrderMode === 'commercial' && supplierId) {
+      void resolveExcelCommercialItems(supplierId, nextItems)
+    }
   }
 
   useEffect(() => {
@@ -1018,7 +1108,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
         return
       }
 
-       applyReplenishmentPreparation(payload)
+      applyReplenishmentPreparation(payload)
     } catch {
       msg('La preparación de la orden de compra ya no está disponible.')
     }
@@ -1120,7 +1210,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
         localStorage.removeItem(draftStorageKey)
       }
     } catch {
-      try { localStorage.removeItem(draftStorageKey) } catch {}
+      try { localStorage.removeItem(draftStorageKey) } catch { }
     }
   }, [view, editId, draftStorageKey, prepareReplenishment, suppliers])
 
@@ -1137,19 +1227,27 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
     if (d.commercialPoId && !d.commercialCorrelative) {
       void getPurchaseOrderDetail(d.commercialPoId).then(detail => {
         if (detail?.po.correlative) setEditingPoCorrelative(detail.po.correlative)
-      }).catch(() => {})
+      }).catch(() => { })
     }
-    setItems(d.items.map(item => ({
+    const restoredItems = d.items.map(item => ({
       ...item,
       discount_percent: item.discount_percent ?? 0,
       discount_unit_amount: item.discount_unit_amount ?? 0,
       discount_mode: resolvePurchaseOrderDiscountMode(item.discount_percent, item.discount_unit_amount),
-    })))
+    }))
+    setItems(restoredItems)
     setIsReplenishmentPreparation(Boolean(d.isReplenishmentPreparation))
+    setIsExcelPreparation(Boolean(d.isExcelPreparation))
     setReplenishmentSupplierName(d.replenishmentSupplierName || '')
     setLastSavedAt(draftPrompt.savedAtFormatted)
     setDraftPrompt(null)
     draftHandledRef.current = true
+    if (d.isExcelPreparation && !d.commercialPoId && (d.manualOrderMode ?? 'commercial') === 'commercial' && d.form.supplier_id) {
+      const needsResolution = restoredItems.some(item => item.item_type === 'PRODUCT' && (item.commercial_factor === undefined || Boolean(item.commercial_resolution_error)))
+      if (needsResolution) {
+        void resolveExcelCommercialItems(d.form.supplier_id, restoredItems)
+      }
+    }
   }
 
   function handleDiscardDraft() {
@@ -1158,7 +1256,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
       return
     }
     if (draftStorageKey) {
-      try { localStorage.removeItem(draftStorageKey) } catch {}
+      try { localStorage.removeItem(draftStorageKey) } catch { }
     }
     setDraftPrompt(null)
     setLastSavedAt(null)
@@ -1202,6 +1300,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
         savedCommercialSnapshot: isCommercialDraft ? savedCommercialSnapshot : null,
         manualOrderMode,
         isReplenishmentPreparation,
+        isExcelPreparation,
         replenishmentSupplierName: replenishmentSupplierName || undefined,
       }
       const write = () => {
@@ -1223,6 +1322,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
     form,
     items,
     isReplenishmentPreparation,
+    isExcelPreparation,
     replenishmentSupplierName,
     view,
     editId,
@@ -1238,6 +1338,10 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
 
   function resetForm() {
     setManualOrderMode('commercial')
+    setIsExcelPreparation(false)
+    excelBatchRequestRef.current += 1
+    setExcelCommercialLoading(false)
+    setExcelCommercialError('')
     setCommercialSaveError('')
     captureCommercialSnapshotRef.current = false
     setSavedCommercialSnapshot(null)
@@ -1363,12 +1467,12 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
     setSelectedPo(po)
     setView('list')
     setDetail(null)
-    
+
     if (detailCacheRef.current[po.id]) {
       setDetail(detailCacheRef.current[po.id])
       return
     }
-    
+
     if (!pendingRequestsRef.current[po.id]) pendingRequestsRef.current[po.id] = getPurchaseOrderDetail(po.id)
     const request = pendingRequestsRef.current[po.id]
     request.then(d => {
@@ -1450,6 +1554,11 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
 
   async function executeSubmit() {
     if (submittingRef.current) return
+    if (commercialBlockingIssue) {
+      setConfirmSubmitOpen(false)
+      setCommercialSaveError(excelCommercialError || 'Resuelve las inconsistencias comerciales antes de emitir la OC.')
+      return
+    }
     if (isCommercialDraft) {
       if (!editId || commercialRevision === null || commercialChangesPending || (draftStorageKey && localStorage.getItem(`${draftStorageKey}:commercial-request`))) { setConfirmSubmitOpen(false); setCommercialSaveError('Guarda los cambios pendientes antes de emitir la OC.'); return }
       submittingRef.current = true
@@ -1458,7 +1567,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
         const result = await emitCommercialDraft(editId, commercialRevision)
         if (result.error || !result.data?.success) throw new Error(result.error || 'No se pudo emitir la OC.')
         justEmittedRef.current = true
-        if (draftStorageKey) { try { localStorage.removeItem(draftStorageKey) } catch {} }
+        if (draftStorageKey) { try { localStorage.removeItem(draftStorageKey) } catch { } }
         setConfirmSubmitOpen(false)
         msg('Orden de compra emitida. El envío a proveedor permanece bloqueado.')
         void syncCommercialOrder(editId)
@@ -1475,18 +1584,18 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
     submittingRef.current = true
     setIsSubmitting(true)
     try {
-       const payload = {
-         issue_date: form.issue_date,
+      const payload = {
+        issue_date: form.issue_date,
         required_date: form.required_date,
         supplier_id: form.supplier_id,
-         source_type: isReplenishmentPreparation ? ('REPLENISHMENT' as const) : ('MANUAL' as const),
+        source_type: isReplenishmentPreparation ? ('REPLENISHMENT' as const) : ('MANUAL' as const),
         warehouse_id: form.warehouse_id,
         payment_terms: form.payment_terms || undefined,
         authorized_by: form.authorized_by || undefined,
         notes: form.notes || undefined,
         currency: form.currency,
-         status: 'EMITIDA' as const,
-         items: items.map(it => ({
+        status: 'EMITIDA' as const,
+        items: items.map(it => ({
           item_type: it.item_type,
           product_id: it.product_id || null,
           product_description: it.description,
@@ -1496,10 +1605,10 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
           ...getPurchaseOrderDiscountPayload(it),
           tax_rate: it.tax_rate,
           warehouse_id: it.warehouse_id || null,
-           notes: it.notes || null,
-         })),
-       }
-       const res = editId ? await updateDraftPurchaseOrder(editId, payload) : await createPurchaseOrder(payload)
+          notes: it.notes || null,
+        })),
+      }
+      const res = editId ? await updateDraftPurchaseOrder(editId, payload) : await createPurchaseOrder(payload)
       if ('error' in res && res.error) {
         msg(res.error)
         submittingRef.current = false
@@ -1509,7 +1618,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
       }
       justEmittedRef.current = true
       if (draftStorageKey) {
-        try { localStorage.removeItem(draftStorageKey) } catch {}
+        try { localStorage.removeItem(draftStorageKey) } catch { }
       }
       setConfirmSubmitOpen(false)
       msg(editId ? 'Orden de compra actualizada' : 'Orden de compra creada')
@@ -1529,6 +1638,11 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
     if (!draftStorageKey || !navigator.locks) { setCommercialSaveError('No se pudo guardar la OC. El guardado requiere almacenamiento local y bloqueo entre pestañas.'); return }
     if (!form.supplier_id || !items.length) { setCommercialSaveError('No se pudo guardar la OC. Selecciona un proveedor y agrega al menos una línea.'); return }
     if (editId && (!isCommercialDraft || commercialRevision === null)) { setCommercialSaveError('No se pudo guardar la OC. Recarga el borrador antes de guardar.'); return }
+    if (excelCommercialLoading) { setCommercialSaveError('No se pudo guardar la OC. Espera a que finalice la resolución comercial.'); return }
+    if (unresolvedCommercialItems.length > 0 || excelCommercialError) {
+      setCommercialSaveError(`No se pudo guardar la OC. ${excelCommercialError || `Hay ${unresolvedCommercialItems.length} ${unresolvedCommercialItems.length === 1 ? 'producto' : 'productos'} sin configuración comercial resuelta.`}`)
+      return
+    }
     if (items.some(item => item.commercial_factor !== undefined && !isPurchaseMultiple(String(item.quantity), item.commercial_factor))) {
       setCommercialSaveError('No se pudo guardar la OC. Existen cantidades que no respetan las unidades de compra')
       return
@@ -1556,8 +1670,10 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
           if (isCommercialDraft && !commercialChangesPending) { msg('No hay cambios pendientes de guardar.'); return }
           const request: CommercialDraftRequest = {
             poId: editId, requestId: crypto.randomUUID(), revision: commercialRevision,
-            data: { issue_date: form.issue_date, required_date: form.required_date, supplier_id: form.supplier_id, source_type: 'MANUAL', status: 'BORRADOR', warehouse_id: form.warehouse_id || null, currency: form.currency, payment_terms: form.payment_terms || undefined, authorized_by: form.authorized_by || null, notes: form.notes || undefined,
-              items: items.map(item => ({ item_id: item.persistedId ?? null, item_type: item.item_type, product_id: item.product_id || null, product_description: item.description, unit: item.unit || null, warehouse_id: item.warehouse_id || null, cost_center: item.cost_center ?? null, required_date: item.required_date ?? null, quantity: item.quantity, unit_price: item.unit_price, purchase_unit_snapshot: item.commercial_unit ?? null, purchase_unit_factor_snapshot: item.commercial_factor ?? null, product_supplier_mapping_id: item.commercial_mapping_id ?? null, commercial_unit_price: item.commercial_factor !== undefined ? (item.commercial_price_raw ?? '').replace(',', '.') : null, ...getPurchaseOrderDiscountPayload(item), tax_rate: item.tax_rate, notes: item.notes || null })) },
+            data: {
+              issue_date: form.issue_date, required_date: form.required_date, supplier_id: form.supplier_id, source_type: 'MANUAL', status: 'BORRADOR', warehouse_id: form.warehouse_id || null, currency: form.currency, payment_terms: form.payment_terms || undefined, authorized_by: form.authorized_by || null, notes: form.notes || undefined,
+              items: items.map(item => ({ item_id: item.persistedId ?? null, item_type: item.item_type, product_id: item.product_id || null, product_description: item.description, unit: item.unit || null, warehouse_id: item.warehouse_id || null, cost_center: item.cost_center ?? null, required_date: item.required_date ?? null, quantity: item.quantity, unit_price: item.unit_price, purchase_unit_snapshot: item.commercial_unit ?? null, purchase_unit_factor_snapshot: item.commercial_factor ?? null, product_supplier_mapping_id: item.commercial_mapping_id ?? null, commercial_unit_price: item.commercial_factor !== undefined ? (item.commercial_price_raw ?? '').replace(',', '.') : null, ...getPurchaseOrderDiscountPayload(item), tax_rate: item.tax_rate, notes: item.notes || null }))
+            },
           }
           attempt = { request, tempIds: items.map(item => item.tempId) }
           localStorage.setItem(draftStorageKey, JSON.stringify({ version: 1, savedAt: new Date().toISOString(), form, items, commercialPoId: isCommercialDraft ? editId : null, commercialRevision: isCommercialDraft ? commercialRevision : null }))
@@ -1716,13 +1832,13 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
 
   const closePendingSummary = detail && closePendingPo && detail.po.id === closePendingPo.id
     ? detail.items.reduce((acc, item) => {
-        const ordered = Number(item.quantity || 0)
-        const received = Number(item.quantity_received || 0)
-        acc.ordered += ordered
-        acc.received += received
-        acc.pending += Math.max(0, ordered - received)
-        return acc
-      }, { ordered: 0, received: 0, pending: 0 })
+      const ordered = Number(item.quantity || 0)
+      const received = Number(item.quantity_received || 0)
+      acc.ordered += ordered
+      acc.received += received
+      acc.pending += Math.max(0, ordered - received)
+      return acc
+    }, { ordered: 0, received: 0, pending: 0 })
     : null
 
   async function handleMarkSentToSupplier(poId: string) {
@@ -1797,13 +1913,14 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
 
   function handleSupplierChange(supplierId: string) {
     if (isCommercialDraft && supplierId !== form.supplier_id) { msg('No se puede cambiar el proveedor de un borrador guardado.'); return }
-    if (supplierId !== form.supplier_id && form.supplier_id && items.length > 0) {
+    if (!isExcelPreparation && supplierId !== form.supplier_id && form.supplier_id && items.length > 0) {
       const confirmed = confirm('Cambiar el proveedor eliminará los productos agregados a esta orden.\n¿Deseas continuar?')
       if (!confirmed) return
       setItems([])
     }
     if (supplierId !== form.supplier_id) {
       commercialRequestRef.current += 1
+      excelBatchRequestRef.current += 1
       setPendingProduct(null)
       setPendingCommercial(null)
       setPendingCommercialError('')
@@ -1821,6 +1938,9 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
       productSearchRequestSequence.current += 1
     }
     setForm(p => ({ ...p, supplier_id: supplierId }))
+    if (isExcelPreparation && !isCommercialDraft && supplierId !== form.supplier_id && items.length > 0 && manualOrderMode === 'commercial') {
+      void resolveExcelCommercialItems(supplierId, items)
+    }
   }
 
   async function loadProductPage(supplierId: string, query: string, page: number, requestId: number, append: boolean) {
@@ -2250,6 +2370,13 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
   }
 
   const showCommercialColumns = ((!editId && manualOrderMode === 'commercial') || isCommercialDraft) && !isReplenishmentPreparation
+  const incompatibleCommercialItems = showCommercialColumns
+    ? items.filter(item => item.item_type === 'PRODUCT' && item.commercial_factor !== undefined && (item.quantity <= 0 || !isPurchaseMultiple(String(item.quantity), item.commercial_factor)))
+    : []
+  const unresolvedCommercialItems = showCommercialColumns
+    ? items.filter(item => item.item_type === 'PRODUCT' && (item.commercial_factor === undefined || Boolean(item.commercial_resolution_error)))
+    : []
+  const commercialBlockingIssue = excelCommercialLoading || incompatibleCommercialItems.length > 0 || unresolvedCommercialItems.length > 0 || Boolean(excelCommercialError)
   const hasCommercialPreview = isCommercialDraft || items.some(item => item.commercial_factor !== undefined)
   const commercialChangesPending = isCommercialDraft && hasCommercialChanges(savedCommercialSnapshot, form, items)
   const newDraftHasChanges = !editId && !isReplenishmentPreparation && (Boolean(form.supplier_id || form.warehouse_id || form.required_date || form.authorized_by || form.notes.trim()) || items.length > 0)
@@ -2465,8 +2592,8 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
         supplier_address: supplier?.address || undefined,
         warehouse_name: warehouse?.name || undefined,
         po_type: items.some(item => item.item_type === 'SERVICE')
-           ? items.some(item => item.item_type === 'PRODUCT') ? 'MIXTA' : 'SERVICIOS'
-           : 'PRODUCTOS',
+          ? items.some(item => item.item_type === 'PRODUCT') ? 'MIXTA' : 'SERVICIOS'
+          : 'PRODUCTOS',
         currency: form.currency,
         payment_terms: form.payment_terms || undefined,
         requester_name: 'Usuario actual',
@@ -2477,8 +2604,8 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
         tax_total: taxTotal,
         exempt_total: 0,
         grand_total: grandTotal,
-         status: 'EMITIDA',
-         commercial_managed: isCommercialDraft || items.some(item => item.commercial_factor !== undefined),
+        status: 'EMITIDA',
+        commercial_managed: isCommercialDraft || items.some(item => item.commercial_factor !== undefined),
         created_at: new Date().toISOString(),
         company_name: activeCompany?.business_name,
         company_rut: activeCompany?.rut,
@@ -2487,32 +2614,32 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
         company_email: activeCompany?.email,
         company_address: activeCompany?.address
       },
-         items: items.map((it, idx) => {
-              const lineTotals = it.commercial_factor !== undefined ? calculateCommercialDraftLineTotals(it) : calculatePurchaseOrderLineTotals(it)
-             const discountPayload = getPurchaseOrderDiscountPayload(it)
-            return {
-         line_number: idx + 1,
-        item_type: it.item_type,
-        product_id: it.product_id || undefined,
-        sku: it.sku || undefined,
-        product_description: it.description,
-        unit: it.unit || undefined,
-        quantity: it.quantity,
-         unit_price: it.unit_price,
-         purchase_unit_snapshot: it.commercial_unit,
-         purchase_unit_factor_snapshot: it.commercial_factor,
-         commercial_unit_price_snapshot: it.commercial_price_raw,
-         commercial_gross_amount_snapshot: it.commercial_factor !== undefined ? lineTotals.gross_amount : null,
-         ...discountPayload,
-         discount_unit_amount: discountPayload.discount_unit_amount,
-         discount_amount: lineTotals.discount_amount,
-         tax_rate: it.tax_rate,
-         tax_amount: lineTotals.tax_amount,
-         line_total: lineTotals.line_total,
-         warehouse_name: warehouse?.name || undefined,
-         notes: it.notes || undefined,
-           }
-         }),
+      items: items.map((it, idx) => {
+        const lineTotals = it.commercial_factor !== undefined ? calculateCommercialDraftLineTotals(it) : calculatePurchaseOrderLineTotals(it)
+        const discountPayload = getPurchaseOrderDiscountPayload(it)
+        return {
+          line_number: idx + 1,
+          item_type: it.item_type,
+          product_id: it.product_id || undefined,
+          sku: it.sku || undefined,
+          product_description: it.description,
+          unit: it.unit || undefined,
+          quantity: it.quantity,
+          unit_price: it.unit_price,
+          purchase_unit_snapshot: it.commercial_unit,
+          purchase_unit_factor_snapshot: it.commercial_factor,
+          commercial_unit_price_snapshot: it.commercial_price_raw,
+          commercial_gross_amount_snapshot: it.commercial_factor !== undefined ? lineTotals.gross_amount : null,
+          ...discountPayload,
+          discount_unit_amount: discountPayload.discount_unit_amount,
+          discount_amount: lineTotals.discount_amount,
+          tax_rate: it.tax_rate,
+          tax_amount: lineTotals.tax_amount,
+          line_total: lineTotals.line_total,
+          warehouse_name: warehouse?.name || undefined,
+          notes: it.notes || undefined,
+        }
+      }),
     }
     try {
       let previewLogoBase64 = logoBase64
@@ -2553,20 +2680,20 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
               </button>
               <button onClick={() => { URL.revokeObjectURL(previewUrl); setPreviewUrl(null) }} className="px-4 py-1.5 rounded-lg border border-theme-border text-theme-text-muted hover:text-theme-text hover:bg-theme-text/10 text-xs font-semibold transition-colors">
                 Cerrar
-                </button>
-                 </div>
-           </div>
-           <div className="flex-1 min-h-0">
-               <iframe src={previewUrl} className="w-full h-full" title="Vista previa OC" />
-             </div>
+              </button>
             </div>
           </div>
-     )
-   }
+          <div className="flex-1 min-h-0">
+            <iframe src={previewUrl} className="w-full h-full" title="Vista previa OC" />
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   if (view === 'form') {
     return (
-       <div className="flex h-full flex-col overflow-hidden bg-[#EFE9E1] animate-in fade-in zoom-in-95 duration-200">
+      <div className="flex h-full flex-col overflow-hidden bg-[#EFE9E1] animate-in fade-in zoom-in-95 duration-200">
         {message && <div className="shrink-0 bg-theme-accent-hover/10 border-b border-theme-accent/20 px-4 py-2.5 text-sm text-theme-text-accent">{message}</div>}
         {commercialSaveError && <div role="alert" className="shrink-0 border-b border-red-300 bg-red-50 px-4 py-2.5 text-sm font-semibold text-red-800">{commercialSaveError}</div>}
         <form
@@ -2579,196 +2706,196 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
           className="flex-1 overflow-auto"
         >
           <fieldset disabled={isSubmitting} className="min-w-0 w-full border-0 p-0 m-0">
-           <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 border-b border-[#AC9C8D]/35 bg-[#322D29] px-4 py-2 sm:px-6">
-            <div className="flex items-center gap-3 min-w-0">
-               <button type="button" onClick={() => { setView('list'); resetForm() }} className="rounded-md p-1.5 text-[#D1C7BD] transition-colors hover:bg-white/10 hover:text-[#EFE9E1]">
-                <ArrowLeft className="w-5 h-5" />
-              </button>
-             <div className="min-w-0">
-                 <p className="text-[9px] font-semibold uppercase tracking-[0.18em] text-[#AC9C8D]">Adquisiciones</p>
-                 <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 border-b border-[#AC9C8D]/35 bg-[#322D29] px-4 py-2 sm:px-6">
+              <div className="flex items-center gap-3 min-w-0">
+                <button type="button" onClick={() => { setView('list'); resetForm() }} className="rounded-md p-1.5 text-[#D1C7BD] transition-colors hover:bg-white/10 hover:text-[#EFE9E1]">
+                  <ArrowLeft className="w-5 h-5" />
+                </button>
+                <div className="min-w-0">
+                  <p className="text-[9px] font-semibold uppercase tracking-[0.18em] text-[#AC9C8D]">Adquisiciones</p>
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <h2 className="truncate text-base font-bold uppercase tracking-wide text-[#EFE9E1]">
                       {editId ? (editingPoCorrelative ? `Editar orden de compra · ${editingPoCorrelative}` : 'Editar orden de compra') : 'Nueva orden de compra'}
                     </h2>
                     {isCommercialDraft && <span className="rounded border border-[#AC9C8D]/50 px-2 py-0.5 text-[10px] font-semibold text-[#EFE9E1]">Borrador</span>}
                     {isCommercialDraft && <span role="status" className="text-[11px] text-[#D1C7BD]">{commercialChangesPending ? 'Cambios pendientes de guardar' : 'Cambios guardados'}</span>}
                     {newDraftHasChanges && <span role="status" className="text-[11px] text-[#D1C7BD]">Cambios pendientes de guardar</span>}
-                   {!editId && lastSavedAt && (
-                     <span className="text-[11px] font-normal text-[#AC9C8D] flex items-center gap-1 shrink-0">
-                       • Guardado automáticamente · {lastSavedAt}
-                     </span>
-                   )}
-                 </div>
-              </div>
-            </div>
-             <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-               {items.length > 0 && (
-                 <div className="hidden md:flex items-center gap-2 rounded-lg border border-[#AC9C8D]/40 bg-black/25 px-2.5 py-1 text-xs text-[#EFE9E1]">
-                   <span className="text-[11px] text-[#D1C7BD]"><strong className="font-mono text-white">{items.length}</strong> {items.length === 1 ? 'producto' : 'productos'}</span>
-                   <span className="text-[#AC9C8D]/40">·</span>
-                   <span className="text-[11px] text-[#D1C7BD]">Neto <strong className="font-mono text-white">{formatCurrency(netTotal, form.currency)}</strong></span>
-                   <span className="text-[#AC9C8D]/40">·</span>
-                   <span className="text-[11px] font-semibold text-[#D1C7BD]">Total <strong className="font-mono text-xs sm:text-sm font-bold text-[#F6C38A]">{formatCurrency(grandTotal, form.currency)}</strong></span>
-                 </div>
-               )}
-               <button type="button" onClick={() => { setView('list'); resetForm() }} className="flex-1 rounded-md px-3 py-1.5 text-xs font-semibold text-[#D1C7BD] transition-colors hover:bg-white/10 hover:text-[#EFE9E1] sm:flex-none">
-                Cancelar
-              </button>
-               <button type="button" onClick={handlePreviewPDF} className="flex-1 rounded-md border border-[#AC9C8D]/55 px-3 py-1.5 text-xs font-semibold text-[#EFE9E1] transition-colors hover:border-[#D1C7BD] hover:bg-white/10 sm:flex-none">
-                 Vista previa PDF
-               </button>
-               {showCommercialColumns && <button type="button" onClick={() => void handleSaveCommercialDraft()} disabled={isSubmitting} className="flex-1 rounded-md border border-[#AC9C8D]/55 px-3 py-1.5 text-xs font-semibold text-[#EFE9E1] hover:bg-white/10 disabled:opacity-60 sm:flex-none">{isSubmitting ? 'Guardando...' : isCommercialDraft ? 'Guardar cambios' : 'Guardar borrador'}</button>}
-                <button
-                  type="button"
-                  onClick={handlePromptSubmit}
-                  disabled={isSubmitting || (hasCommercialPreview && !isCommercialDraft) || (!editId && showCommercialColumns) || (isCommercialDraft && (commercialRevision === null || commercialChangesPending))}
-                  title={isCommercialDraft && commercialChangesPending ? 'Guarda los cambios antes de emitir.' : undefined}
-                  className="flex-1 rounded-md bg-[#72383D] px-4 py-1.5 text-xs font-bold text-[#EFE9E1] transition-colors hover:bg-[#5D2E32] disabled:cursor-not-allowed disabled:opacity-60 sm:flex-none"
-                >
-                  {isSubmitting ? (
-                    <><Loader2 className="mr-1 inline-block h-3 w-3 animate-spin" />{editId ? 'Guardando...' : 'Emitiendo...'}</>
-                  ) : (
-                    editId && !isCommercialDraft ? 'Guardar cambios' : 'Emitir OC'
-                  )}
-                </button>
-            </div>
-          </div>
-             <div className="min-w-0 space-y-4 px-4 py-4 sm:px-6 sm:py-5">
-              {!editId && !isReplenishmentPreparation && <div className="flex items-center gap-2 text-xs"><span>Tipo de orden:</span><button type="button" aria-pressed={manualOrderMode === 'commercial'} disabled={items.length > 0 || Boolean(pendingProduct)} onClick={() => setManualOrderMode('commercial')} className="rounded border px-2 py-1 disabled:opacity-50">Comercial</button><button type="button" aria-pressed={manualOrderMode === 'traditional'} disabled={items.length > 0 || Boolean(pendingProduct)} onClick={() => setManualOrderMode('traditional')} className="rounded border px-2 py-1 disabled:opacity-50">Tradicional</button></div>}
-              {hasCommercialPreview && <p className="rounded-lg border border-amber-300 bg-amber-50 p-2 text-xs text-amber-800">Guarda el borrador antes de emitir. El envío a proveedor permanece bloqueado.</p>}
-             {!editId && draftPrompt && (
-               <div className="rounded-lg border border-[#AC9C8D]/40 bg-[#F7F4F0] p-3.5 shadow-sm text-[#322D29] animate-in fade-in duration-150">
-                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                   <div className="space-y-0.5">
-                     <h4 className="text-xs font-bold text-[#322D29]">Tienes una Orden de Compra sin terminar</h4>
-                     <p className="text-[11px] text-[#6D625B]">
-                       {draftPrompt.supplierName ? `Proveedor: ${draftPrompt.supplierName} · ` : ''}
-                       {draftPrompt.itemCount} {draftPrompt.itemCount === 1 ? 'producto' : 'productos'}
-                       {draftPrompt.savedAtFormatted ? ` · Guardado: ${draftPrompt.savedAtFormatted}` : ''}
-                     </p>
-                   </div>
-                   <div className="flex items-center gap-2 shrink-0">
-                     <button
-                       type="button"
-                       onClick={handleRestoreDraft}
-                       className="rounded-md bg-[#72383D] px-3 py-1.5 text-xs font-bold text-[#EFE9E1] transition-colors hover:bg-[#5D2E32]"
-                     >
-                       Continuar borrador
-                     </button>
-                     <button
-                       type="button"
-                       onClick={handleDiscardDraft}
-                       className="rounded-md border border-[#D1C7BD] bg-white px-3 py-1.5 text-xs font-semibold text-[#6D625B] transition-colors hover:bg-[#EFE9E1]"
-                     >
-                       Descartar
-                     </button>
-                   </div>
-                 </div>
-               </div>
-             )}
-              <section className="rounded-xl border border-[#D1C7BD] bg-[#F7F4F0] p-4 shadow-sm">
-                <div className="mb-3 border-b border-[#D1C7BD] pb-2">
-                  <div>
-                    <h3 className="text-sm font-bold text-[#322D29]">Información de la orden</h3>
-                    <p className="mt-0.5 text-[10px] text-[#AC9C8D]">Información principal de la orden</p>
+                    {!editId && lastSavedAt && (
+                      <span className="text-[11px] font-normal text-[#AC9C8D] flex items-center gap-1 shrink-0">
+                        • Guardado automáticamente · {lastSavedAt}
+                      </span>
+                    )}
                   </div>
                 </div>
+              </div>
+            <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+              {items.length > 0 && (
+                <div className="hidden md:flex items-center gap-2 rounded-lg border border-[#AC9C8D]/40 bg-black/25 px-2.5 py-1 text-xs text-[#EFE9E1]">
+                  <span className="text-[11px] text-[#D1C7BD]"><strong className="font-mono text-white">{items.length}</strong> {items.length === 1 ? 'producto' : 'productos'}</span>
+                  <span className="text-[#AC9C8D]/40">·</span>
+                  <span className="text-[11px] text-[#D1C7BD]">Neto <strong className="font-mono text-white">{formatCurrency(netTotal, form.currency)}</strong></span>
+                  <span className="text-[#AC9C8D]/40">·</span>
+                  <span className="text-[11px] font-semibold text-[#D1C7BD]">Total <strong className="font-mono text-xs sm:text-sm font-bold text-[#F6C38A]">{formatCurrency(grandTotal, form.currency)}</strong></span>
+                </div>
+              )}
+              <button type="button" onClick={() => { setView('list'); resetForm() }} className="flex-1 rounded-md px-3 py-1.5 text-xs font-semibold text-[#D1C7BD] transition-colors hover:bg-white/10 hover:text-[#EFE9E1] sm:flex-none">
+                Cancelar
+              </button>
+              <button type="button" onClick={handlePreviewPDF} className="flex-1 rounded-md border border-[#AC9C8D]/55 px-3 py-1.5 text-xs font-semibold text-[#EFE9E1] transition-colors hover:border-[#D1C7BD] hover:bg-white/10 sm:flex-none">
+                Vista previa PDF
+              </button>
+              {showCommercialColumns && <button type="button" onClick={() => void handleSaveCommercialDraft()} disabled={isSubmitting || commercialBlockingIssue} className="flex-1 rounded-md border border-[#AC9C8D]/55 px-3 py-1.5 text-xs font-semibold text-[#EFE9E1] hover:bg-white/10 disabled:opacity-60 sm:flex-none">{isSubmitting ? 'Guardando...' : isCommercialDraft ? 'Guardar cambios' : 'Guardar borrador'}</button>}
+              <button
+                type="button"
+                onClick={handlePromptSubmit}
+                disabled={isSubmitting || commercialBlockingIssue || (hasCommercialPreview && !isCommercialDraft) || (!editId && showCommercialColumns) || (isCommercialDraft && (commercialRevision === null || commercialChangesPending))}
+                title={isCommercialDraft && commercialChangesPending ? 'Guarda los cambios antes de emitir.' : undefined}
+                className="flex-1 rounded-md bg-[#72383D] px-4 py-1.5 text-xs font-bold text-[#EFE9E1] transition-colors hover:bg-[#5D2E32] disabled:cursor-not-allowed disabled:opacity-60 sm:flex-none"
+              >
+                {isSubmitting ? (
+                  <><Loader2 className="mr-1 inline-block h-3 w-3 animate-spin" />{editId ? 'Guardando...' : 'Emitiendo...'}</>
+                ) : (
+                  editId && !isCommercialDraft ? 'Guardar cambios' : 'Emitir OC'
+                )}
+              </button>
+            </div>
+          </div>
+          <div className="min-w-0 space-y-4 px-4 py-4 sm:px-6 sm:py-5">
+            {!editId && !isReplenishmentPreparation && <div className="flex items-center gap-2 text-xs"><span>Tipo de orden:</span><button type="button" aria-pressed={manualOrderMode === 'commercial'} disabled={(!isExcelPreparation && items.length > 0) || Boolean(pendingProduct) || excelCommercialLoading} onClick={() => { setManualOrderMode('commercial'); if (isExcelPreparation && form.supplier_id && items.length > 0) void resolveExcelCommercialItems(form.supplier_id, items) }} className="rounded border px-2 py-1 disabled:opacity-50">Comercial</button><button type="button" aria-pressed={manualOrderMode === 'traditional'} disabled={(!isExcelPreparation && items.length > 0) || Boolean(pendingProduct) || excelCommercialLoading} onClick={() => { excelBatchRequestRef.current += 1; setExcelCommercialLoading(false); setExcelCommercialError(''); setCommercialSaveError(''); setManualOrderMode('traditional'); if (isExcelPreparation) setItems(prev => clearCommercialFields(prev)) }} className="rounded border px-2 py-1 disabled:opacity-50">Tradicional</button></div>}
+            {hasCommercialPreview && <p className="rounded-lg border border-amber-300 bg-amber-50 p-2 text-xs text-amber-800">Guarda el borrador antes de emitir. El envío a proveedor permanece bloqueado.</p>}
+            {!editId && draftPrompt && (
+              <div className="rounded-lg border border-[#AC9C8D]/40 bg-[#F7F4F0] p-3.5 shadow-sm text-[#322D29] animate-in fade-in duration-150">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <h4 className="text-xs font-bold text-[#322D29]">Tienes una Orden de Compra sin terminar</h4>
+                    <p className="text-[11px] text-[#6D625B]">
+                      {draftPrompt.supplierName ? `Proveedor: ${draftPrompt.supplierName} · ` : ''}
+                      {draftPrompt.itemCount} {draftPrompt.itemCount === 1 ? 'producto' : 'productos'}
+                      {draftPrompt.savedAtFormatted ? ` · Guardado: ${draftPrompt.savedAtFormatted}` : ''}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleRestoreDraft}
+                      className="rounded-md bg-[#72383D] px-3 py-1.5 text-xs font-bold text-[#EFE9E1] transition-colors hover:bg-[#5D2E32]"
+                    >
+                      Continuar borrador
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDiscardDraft}
+                      className="rounded-md border border-[#D1C7BD] bg-white px-3 py-1.5 text-xs font-semibold text-[#6D625B] transition-colors hover:bg-[#EFE9E1]"
+                    >
+                      Descartar
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+            <section className="rounded-xl border border-[#D1C7BD] bg-[#F7F4F0] p-4 shadow-sm">
+              <div className="mb-3 border-b border-[#D1C7BD] pb-2">
+                <div>
+                  <h3 className="text-sm font-bold text-[#322D29]">Información de la orden</h3>
+                  <p className="mt-0.5 text-[10px] text-[#AC9C8D]">Información principal de la orden</p>
+                </div>
+              </div>
               <div className="grid min-w-0 grid-cols-1 gap-x-3 gap-y-2.5 md:grid-cols-2 xl:grid-cols-4">
                 <div className="order-2 space-y-1 xl:order-2">
                   <label className="text-[10px] font-semibold text-[#6D625B]">Fecha emisión</label>
                   <div className="flex h-8.5 items-center justify-between rounded-lg border border-[#D1C7BD] bg-[#EFE9E1]/80 px-3 text-xs font-medium text-[#6D625B]">
-                   <span>{new Date().toLocaleDateString('es-CL')}</span><span className="rounded bg-black/5 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-[#AC9C8D]">automática</span>
-                 </div>
-               </div>
-               <div className="order-3 space-y-1 xl:order-3">
-                   <label className="text-[10px] font-semibold text-[#6D625B]">Fecha requerida</label>
-                 <input type="date" value={form.required_date} onChange={e => setForm(p => ({ ...p, required_date: e.target.value }))} className={inputClass} />
-               </div>
-               <div ref={supplierRef} className="relative order-1 space-y-1 xl:order-1">
+                    <span>{new Date().toLocaleDateString('es-CL')}</span><span className="rounded bg-black/5 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-[#AC9C8D]">automática</span>
+                  </div>
+                </div>
+                <div className="order-3 space-y-1 xl:order-3">
+                  <label className="text-[10px] font-semibold text-[#6D625B]">Fecha requerida</label>
+                  <input type="date" value={form.required_date} onChange={e => setForm(p => ({ ...p, required_date: e.target.value }))} className={inputClass} />
+                </div>
+                <div ref={supplierRef} className="relative order-1 space-y-1 xl:order-1">
                   <label className="text-[10px] font-semibold text-[#6D625B]">Proveedor *</label>
-                <input
-                  type="text"
-                  value={
-                    !supplierOpen && form.supplier_id && !supplierSearch
-                       ? (suppliers.find(s => s.id === form.supplier_id)?.business_name ?? replenishmentSupplierName)
-                      : supplierSearch
-                  }
-                   onChange={e => { if (isReplenishmentPreparation || isCommercialDraft) return; setSupplierSearch(e.target.value); setSupplierOpen(true) }}
-                   onFocus={() => { if (!isReplenishmentPreparation && !isCommercialDraft) setSupplierOpen(true) }}
-                   placeholder="Buscar proveedor..."
-                   required
-                   readOnly={isReplenishmentPreparation || isCommercialDraft}
-                     className="w-full h-8.5 rounded-lg border border-[#D1C7BD] bg-white px-3 text-xs text-[#322D29] placeholder:text-[#AC9C8D] focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/20 shadow-xs transition-colors"
-                 />
-                 {isReplenishmentPreparation && <p className="mt-1 text-[10px] text-theme-text-muted">Proveedor definido por los productos seleccionados en Reposición.</p>}
+                  <input
+                    type="text"
+                    value={
+                      !supplierOpen && form.supplier_id && !supplierSearch
+                        ? (suppliers.find(s => s.id === form.supplier_id)?.business_name ?? replenishmentSupplierName)
+                        : supplierSearch
+                    }
+                    onChange={e => { if (isReplenishmentPreparation || isCommercialDraft) return; setSupplierSearch(e.target.value); setSupplierOpen(true) }}
+                    onFocus={() => { if (!isReplenishmentPreparation && !isCommercialDraft) setSupplierOpen(true) }}
+                    placeholder="Buscar proveedor..."
+                    required
+                    readOnly={isReplenishmentPreparation || isCommercialDraft}
+                    className="w-full h-8.5 rounded-lg border border-[#D1C7BD] bg-white px-3 text-xs text-[#322D29] placeholder:text-[#AC9C8D] focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/20 shadow-xs transition-colors"
+                  />
+                  {isReplenishmentPreparation && <p className="mt-1 text-[10px] text-theme-text-muted">Proveedor definido por los productos seleccionados en Reposición.</p>}
                   {!isReplenishmentPreparation && !isCommercialDraft && supplierOpen && (
-                  <>
-                    <div className="fixed inset-0 z-40" onClick={() => setSupplierOpen(false)} />
-                    <div className="absolute left-0 top-full mt-1 w-full max-h-48 overflow-y-auto bg-theme-surface border border-theme-border rounded-xl shadow-xl z-50 p-1 space-y-0.5">
-                      {(() => {
-                        const norm = supplierSearch.toUpperCase().trim()
-                        const filtered = suppliers.filter(s =>
-                          s.is_active && (
-                            !norm ||
-                            s.business_name.toUpperCase().includes(norm) ||
-                            (s.fantasy_name && s.fantasy_name.toUpperCase().includes(norm)) ||
-                            (s.rut && s.rut.toUpperCase().includes(norm))
-                          )
-                        ).slice(0, 20)
-                        return filtered.length === 0
-                          ? <p className="px-3 py-2 text-xs text-theme-text-muted/50">Sin resultados</p>
-                          : filtered.map(s => (
+                    <>
+                      <div className="fixed inset-0 z-40" onClick={() => setSupplierOpen(false)} />
+                      <div className="absolute left-0 top-full mt-1 w-full max-h-48 overflow-y-auto bg-theme-surface border border-theme-border rounded-xl shadow-xl z-50 p-1 space-y-0.5">
+                        {(() => {
+                          const norm = supplierSearch.toUpperCase().trim()
+                          const filtered = suppliers.filter(s =>
+                            s.is_active && (
+                              !norm ||
+                              s.business_name.toUpperCase().includes(norm) ||
+                              (s.fantasy_name && s.fantasy_name.toUpperCase().includes(norm)) ||
+                              (s.rut && s.rut.toUpperCase().includes(norm))
+                            )
+                          ).slice(0, 20)
+                          return filtered.length === 0
+                            ? <p className="px-3 py-2 text-xs text-theme-text-muted/50">Sin resultados</p>
+                            : filtered.map(s => (
                               <button
                                 key={s.id}
                                 type="button"
-                                 onClick={() => { handleSupplierChange(s.id); setSupplierSearch(''); setSupplierOpen(false) }}
+                                onClick={() => { handleSupplierChange(s.id); setSupplierSearch(''); setSupplierOpen(false) }}
                                 className="w-full text-left px-3 py-2 text-xs rounded-lg transition-colors text-theme-text-muted hover:bg-theme-text/5 hover:text-theme-text"
                               >
                                 <span className="font-medium">{s.business_name}</span>
                                 {s.rut && <span className="text-theme-text-muted/50 ml-2">{s.rut}</span>}
                               </button>
                             ))
-                      })()}
-                    </div>
-                  </>
-                )}
-              </div>
-               <div className="relative order-4 space-y-1" ref={warehouseRef}>
+                        })()}
+                      </div>
+                    </>
+                  )}
+                </div>
+                <div className="relative order-4 space-y-1" ref={warehouseRef}>
                   <label className="text-[10px] font-semibold text-[#6D625B]">Bodega destino</label>
-                {warehouses.length === 0 ? (
-                  <div className="w-full rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-xs text-red-500 font-semibold">
-                    No hay bodegas disponibles. Las bodegas deben ser creadas desde el módulo WMS.
-                  </div>
-                ) : (
-                  <>
-                    <input
-                      type="text"
-                      value={
-                        !warehouseOpen && form.warehouse_id && !warehouseSearch
-                          ? (warehouses.find(w => w.id === form.warehouse_id)?.name ?? '')
-                          : warehouseSearch
-                      }
-                      onChange={e => { setWarehouseSearch(e.target.value); setWarehouseOpen(true); if (form.warehouse_id) setForm(p => ({ ...p, warehouse_id: '' })) }}
-                      onFocus={() => setWarehouseOpen(true)}
-                      placeholder="Buscar bodega..."
-                       className="w-full h-8.5 rounded-lg border border-[#D1C7BD] bg-white px-3 text-xs text-[#322D29] placeholder:text-[#AC9C8D] focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/20 shadow-xs transition-colors"
-                    />
-                    {warehouseOpen && (
-                      <>
-                        <div className="fixed inset-0 z-40" onClick={() => setWarehouseOpen(false)} />
-                        <div className="absolute left-0 top-full mt-1 w-full max-h-48 overflow-y-auto bg-theme-surface border border-theme-border rounded-xl shadow-xl z-50 p-1 space-y-0.5">
-                          {(() => {
-                            const norm = warehouseSearch.toUpperCase().trim()
-                            const filtered = warehouses.filter(w =>
-                              w.is_active && (
-                                !norm ||
-                                w.name.toUpperCase().includes(norm) ||
-                                (w.code && w.code.toUpperCase().includes(norm))
-                              )
-                            ).slice(0, 20)
-                            return filtered.length === 0
-                              ? <p className="px-3 py-2 text-xs text-theme-text-muted/50">Sin resultados</p>
-                              : filtered.map(w => (
+                  {warehouses.length === 0 ? (
+                    <div className="w-full rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-xs text-red-500 font-semibold">
+                      No hay bodegas disponibles. Las bodegas deben ser creadas desde el módulo WMS.
+                    </div>
+                  ) : (
+                    <>
+                      <input
+                        type="text"
+                        value={
+                          !warehouseOpen && form.warehouse_id && !warehouseSearch
+                            ? (warehouses.find(w => w.id === form.warehouse_id)?.name ?? '')
+                            : warehouseSearch
+                        }
+                        onChange={e => { setWarehouseSearch(e.target.value); setWarehouseOpen(true); if (form.warehouse_id) setForm(p => ({ ...p, warehouse_id: '' })) }}
+                        onFocus={() => setWarehouseOpen(true)}
+                        placeholder="Buscar bodega..."
+                        className="w-full h-8.5 rounded-lg border border-[#D1C7BD] bg-white px-3 text-xs text-[#322D29] placeholder:text-[#AC9C8D] focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/20 shadow-xs transition-colors"
+                      />
+                      {warehouseOpen && (
+                        <>
+                          <div className="fixed inset-0 z-40" onClick={() => setWarehouseOpen(false)} />
+                          <div className="absolute left-0 top-full mt-1 w-full max-h-48 overflow-y-auto bg-theme-surface border border-theme-border rounded-xl shadow-xl z-50 p-1 space-y-0.5">
+                            {(() => {
+                              const norm = warehouseSearch.toUpperCase().trim()
+                              const filtered = warehouses.filter(w =>
+                                w.is_active && (
+                                  !norm ||
+                                  w.name.toUpperCase().includes(norm) ||
+                                  (w.code && w.code.toUpperCase().includes(norm))
+                                )
+                              ).slice(0, 20)
+                              return filtered.length === 0
+                                ? <p className="px-3 py-2 text-xs text-theme-text-muted/50">Sin resultados</p>
+                                : filtered.map(w => (
                                   <button
                                     key={w.id}
                                     type="button"
@@ -2779,364 +2906,395 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
                                     {w.code && <span className="text-theme-text-muted/50 ml-2">{w.code}</span>}
                                   </button>
                                 ))
-                          })()}
-                        </div>
-                      </>
-                    )}
-                  </>
-                )}
-              </div>
-               <div className="order-5 space-y-1 xl:order-5 xl:max-w-[180px]">
+                            })()}
+                          </div>
+                        </>
+                      )}
+                    </>
+                  )}
+                </div>
+                <div className="order-5 space-y-1 xl:order-5 xl:max-w-[180px]">
                   <label className="text-[10px] font-semibold text-[#6D625B]">Moneda</label>
-                <select value={form.currency} onChange={e => setForm(p => ({ ...p, currency: e.target.value }))} className={selectClass}>
-                  <option value="CLP" className="bg-white dark:bg-emerald-900">CLP</option>
-                  <option value="USD" className="bg-white dark:bg-emerald-900">USD</option>
-                  <option value="EUR" className="bg-white dark:bg-emerald-900">EUR</option>
-                </select>
-              </div>
-               <div className="order-6 space-y-1 xl:col-span-1">
+                  <select value={form.currency} onChange={e => setForm(p => ({ ...p, currency: e.target.value }))} className={selectClass}>
+                    <option value="CLP" className="bg-white dark:bg-emerald-900">CLP</option>
+                    <option value="USD" className="bg-white dark:bg-emerald-900">USD</option>
+                    <option value="EUR" className="bg-white dark:bg-emerald-900">EUR</option>
+                  </select>
+                </div>
+                <div className="order-6 space-y-1 xl:col-span-1">
                   <label className="text-[10px] font-semibold text-[#6D625B]">Condiciones de pago</label>
-                <input type="text" value={form.payment_terms} onChange={e => setForm(p => ({ ...p, payment_terms: e.target.value }))} placeholder="Ej: 30 días" className={inputClass} />
-              </div>
-              {showAuthorizerForm ? (
-                 <div className="col-span-1 border border-[#D1C7BD] bg-[#F7F4F0] p-3 space-y-3 md:col-span-2 xl:col-span-4">
-                  <div className="flex items-center justify-between">
-                    <h4 className="text-xs font-bold text-theme-text-muted/80 uppercase tracking-wider">Nuevo autorizador</h4>
-                    <button type="button" onClick={() => setShowAuthorizerForm(false)} className="text-xs text-theme-text-muted hover:text-theme-text">Cancelar</button>
-                  </div>
-                     <div className="grid grid-cols-1 gap-x-4 gap-y-2.5 md:grid-cols-2 xl:grid-cols-4">
-                 <div className="order-7 space-y-1 xl:col-span-2 xl:max-w-[390px]">
-                      <label className="text-xs text-theme-text-muted/70">Nombre completo *</label>
-                      <input type="text" value={authorizerForm.full_name} onChange={e => setAuthorizerForm(p => ({ ...p, full_name: e.target.value }))} className={inputClass} />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-xs text-theme-text-muted/70">Cargo</label>
-                      <input type="text" value={authorizerForm.position} onChange={e => setAuthorizerForm(p => ({ ...p, position: e.target.value }))} className={inputClass} />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-xs text-theme-text-muted/70">Email</label>
-                      <input type="email" value={authorizerForm.email} onChange={e => setAuthorizerForm(p => ({ ...p, email: e.target.value }))} className={inputClass} />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-xs text-theme-text-muted/70">Teléfono</label>
-                      <input type="text" value={authorizerForm.phone} onChange={e => setAuthorizerForm(p => ({ ...p, phone: e.target.value }))} className={inputClass} />
-                    </div>
-                  </div>
-                  <div className="flex justify-end gap-2">
-                    <button type="button" onClick={() => setShowAuthorizerForm(false)} className="px-3 py-1.5 rounded-lg border border-theme-border text-xs text-theme-text-muted hover:text-theme-text hover:bg-theme-text/10 transition-colors">Cancelar</button>
-                    <button type="button" onClick={handleCreateAuthorizer} className="px-4 py-1.5 rounded-lg bg-theme-accent hover:bg-theme-accent-hover text-white text-xs font-bold transition-colors shadow-lg shadow-theme-accent/20">Guardar</button>
-                  </div>
+                  <input type="text" value={form.payment_terms} onChange={e => setForm(p => ({ ...p, payment_terms: e.target.value }))} placeholder="Ej: 30 días" className={inputClass} />
                 </div>
-              ) : (
-                <div className="space-y-1">
-                  <AuthorizedPersonnelCombobox
-                    value={form.authorized_by}
-                    onChange={v => setForm(p => ({ ...p, authorized_by: v }))}
-                    items={authorizedPersonnel}
-                    label="Autorizado por"
-                    placeholder="Buscar autorizador..."
-                    onCreateNew={(name) => { setAuthorizerForm(p => ({ ...p, full_name: name })); setShowAuthorizerForm(true) }}
-                  />
-                </div>
-              )}
+                {showAuthorizerForm ? (
+                  <div className="col-span-1 border border-[#D1C7BD] bg-[#F7F4F0] p-3 space-y-3 md:col-span-2 xl:col-span-4">
+                    <div className="flex items-center justify-between">
+                      <h4 className="text-xs font-bold text-theme-text-muted/80 uppercase tracking-wider">Nuevo autorizador</h4>
+                      <button type="button" onClick={() => setShowAuthorizerForm(false)} className="text-xs text-theme-text-muted hover:text-theme-text">Cancelar</button>
+                    </div>
+                    <div className="grid grid-cols-1 gap-x-4 gap-y-2.5 md:grid-cols-2 xl:grid-cols-4">
+                      <div className="order-7 space-y-1 xl:col-span-2 xl:max-w-[390px]">
+                        <label className="text-xs text-theme-text-muted/70">Nombre completo *</label>
+                        <input type="text" value={authorizerForm.full_name} onChange={e => setAuthorizerForm(p => ({ ...p, full_name: e.target.value }))} className={inputClass} />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-xs text-theme-text-muted/70">Cargo</label>
+                        <input type="text" value={authorizerForm.position} onChange={e => setAuthorizerForm(p => ({ ...p, position: e.target.value }))} className={inputClass} />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-xs text-theme-text-muted/70">Email</label>
+                        <input type="email" value={authorizerForm.email} onChange={e => setAuthorizerForm(p => ({ ...p, email: e.target.value }))} className={inputClass} />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-xs text-theme-text-muted/70">Teléfono</label>
+                        <input type="text" value={authorizerForm.phone} onChange={e => setAuthorizerForm(p => ({ ...p, phone: e.target.value }))} className={inputClass} />
+                      </div>
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <button type="button" onClick={() => setShowAuthorizerForm(false)} className="px-3 py-1.5 rounded-lg border border-theme-border text-xs text-theme-text-muted hover:text-theme-text hover:bg-theme-text/10 transition-colors">Cancelar</button>
+                      <button type="button" onClick={handleCreateAuthorizer} className="px-4 py-1.5 rounded-lg bg-theme-accent hover:bg-theme-accent-hover text-white text-xs font-bold transition-colors shadow-lg shadow-theme-accent/20">Guardar</button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    <AuthorizedPersonnelCombobox
+                      value={form.authorized_by}
+                      onChange={v => setForm(p => ({ ...p, authorized_by: v }))}
+                      items={authorizedPersonnel}
+                      label="Autorizado por"
+                      placeholder="Buscar autorizador..."
+                      onCreateNew={(name) => { setAuthorizerForm(p => ({ ...p, full_name: name })); setShowAuthorizerForm(true) }}
+                    />
+                  </div>
+                )}
               </div>
             </section>
 
-              <section className="min-w-0 border-b border-[#D1C7BD] pb-4">
-                <div className="mb-2 flex min-w-0 flex-col justify-between gap-2 sm:flex-row sm:items-center">
-                 <div>
-                   <h3 className="text-sm font-bold uppercase tracking-wide text-[#322D29]">Líneas de la orden</h3>
-                   <p className="mt-0.5 text-[10px] text-[#AC9C8D]">Productos y servicios incluidos</p>
+            <section className="min-w-0 border-b border-[#D1C7BD] pb-4">
+              <div className="mb-2 flex min-w-0 flex-col justify-between gap-2 sm:flex-row sm:items-center">
+                <div>
+                  <h3 className="text-sm font-bold uppercase tracking-wide text-[#322D29]">Líneas de la orden</h3>
+                  <p className="mt-0.5 text-[10px] text-[#AC9C8D]">Productos y servicios incluidos</p>
                 </div>
-                   <div className="flex min-w-0 flex-wrap gap-1.5 self-start sm:justify-end sm:self-auto">
-                     <button type="button" onClick={() => setShowDiscountColumns(value => !value)} className="inline-flex h-8 shrink-0 items-center justify-center rounded-md border border-[#72383D]/40 bg-[#EFE9E1] px-2.5 text-[11px] font-semibold text-[#72383D] transition-colors hover:bg-[#F5EDEE]">
-                      {showDiscountColumns ? 'Ocultar descuentos' : 'Agregar descuentos'}
-                    </button>
-                     <button type="button" onClick={focusProductSearch} className="inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-md border border-[#72383D]/40 bg-[#EFE9E1] px-2.5 text-[11px] font-semibold text-[#72383D] transition-colors hover:bg-[#F5EDEE]"><Plus className="h-3.5 w-3.5" />Agregar producto</button>
-                    <button type="button" onClick={() => setShowServiceForm(value => !value)} className="inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-md border border-[#72383D]/40 bg-[#EFE9E1] px-2.5 text-[11px] font-semibold text-[#72383D] transition-colors hover:bg-[#F5EDEE]"><Plus className="h-3.5 w-3.5" />Agregar servicio</button>
-                 </div>
-               </div>
+                <div className="flex min-w-0 flex-wrap gap-1.5 self-start sm:justify-end sm:self-auto">
+                  <button type="button" onClick={() => setShowDiscountColumns(value => !value)} className="inline-flex h-8 shrink-0 items-center justify-center rounded-md border border-[#72383D]/40 bg-[#EFE9E1] px-2.5 text-[11px] font-semibold text-[#72383D] transition-colors hover:bg-[#F5EDEE]">
+                    {showDiscountColumns ? 'Ocultar descuentos' : 'Agregar descuentos'}
+                  </button>
+                  <button type="button" onClick={focusProductSearch} className="inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-md border border-[#72383D]/40 bg-[#EFE9E1] px-2.5 text-[11px] font-semibold text-[#72383D] transition-colors hover:bg-[#F5EDEE]"><Plus className="h-3.5 w-3.5" />Agregar producto</button>
+                  <button type="button" onClick={() => setShowServiceForm(value => !value)} className="inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-md border border-[#72383D]/40 bg-[#EFE9E1] px-2.5 text-[11px] font-semibold text-[#72383D] transition-colors hover:bg-[#F5EDEE]"><Plus className="h-3.5 w-3.5" />Agregar servicio</button>
+                </div>
+              </div>
 
-               {showServiceForm && <div className="mb-3 border border-[#D1C7BD] bg-[#F7F4F0] p-3">
-                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(180px,1.5fr)_90px_120px_90px_90px] sm:items-end">
-                   <label className="text-[10px] font-semibold text-[#6D625B]">Descripción del servicio *<input value={serviceDraft.description} onChange={event => setServiceDraft(prev => ({ ...prev, description: event.target.value }))} className="mt-1 h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-xs" /></label>
-                   <label className="text-[10px] font-semibold text-[#6D625B]">Cantidad<input type="number" min="0.001" step="0.001" value={serviceDraft.quantity} onChange={event => setServiceDraft(prev => ({ ...prev, quantity: event.target.value }))} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} placeholder="0" className="mt-1 h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-right text-xs" /></label>
-                   {(() => {
-                     const servicePriceVal = validatePriceDecimal(serviceDraft.unitPrice, 2)
-                     return (
-                       <label className="text-[10px] font-semibold text-[#6D625B]">Precio unitario<input type="text" inputMode="decimal" step="0.01" value={serviceDraft.unitPrice} onChange={event => setServiceDraft(prev => ({ ...prev, unitPrice: event.target.value }))} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} placeholder="0,00" className={`mt-1 h-8 w-full rounded-md border bg-white px-2 text-right text-xs ${servicePriceVal.error === 'EXCEEDS_MAX_DECIMALS' ? 'border-amber-500 focus:ring-amber-300' : !servicePriceVal.isValid && !servicePriceVal.isEmpty ? 'border-red-500 focus:ring-red-300' : 'border-[#D1C7BD] focus:border-[#72383D] focus:ring-[#72383D]/15'}`} />
-                       {servicePriceVal.error === 'EXCEEDS_MAX_DECIMALS' && <span className="block mt-0.5 text-[10px] font-semibold text-amber-600">Máx. 2 decimales</span>}
-                       </label>
-                     )
-                   })()}
-                   <label className="text-[10px] font-semibold text-[#6D625B]">Descuento %<input type="number" min="0" max="100" step="0.01" value={serviceDraft.discountPercent} onChange={event => setServiceDraft(prev => ({ ...prev, discountPercent: event.target.value }))} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} placeholder="0" className="mt-1 h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-right text-xs" /></label>
-                   <label className="text-[10px] font-semibold text-[#6D625B]">IVA %<input type="number" min="0" max="100" step="0.01" value={serviceDraft.taxRate} onChange={event => setServiceDraft(prev => ({ ...prev, taxRate: event.target.value }))} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} className="mt-1 h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-right text-xs" /></label>
-                 </div>
-                 <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-end"><label className="flex-1 text-[10px] font-semibold text-[#6D625B]">Observaciones<textarea value={serviceDraft.notes} onChange={event => setServiceDraft(prev => ({ ...prev, notes: event.target.value }))} rows={2} className="mt-1 w-full rounded-md border border-[#D1C7BD] bg-white px-2 py-1 text-xs" /></label><button type="button" onClick={addServiceToItems} className="h-8 rounded-md bg-[#72383D] px-3 text-xs font-bold text-white">Agregar servicio</button></div>
-               </div>}
+              {showServiceForm && <div className="mb-3 border border-[#D1C7BD] bg-[#F7F4F0] p-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(180px,1.5fr)_90px_120px_90px_90px] sm:items-end">
+                  <label className="text-[10px] font-semibold text-[#6D625B]">Descripción del servicio *<input value={serviceDraft.description} onChange={event => setServiceDraft(prev => ({ ...prev, description: event.target.value }))} className="mt-1 h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-xs" /></label>
+                  <label className="text-[10px] font-semibold text-[#6D625B]">Cantidad<input type="number" min="0.001" step="0.001" value={serviceDraft.quantity} onChange={event => setServiceDraft(prev => ({ ...prev, quantity: event.target.value }))} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} placeholder="0" className="mt-1 h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-right text-xs" /></label>
+                  {(() => {
+                    const servicePriceVal = validatePriceDecimal(serviceDraft.unitPrice, 2)
+                    return (
+                      <label className="text-[10px] font-semibold text-[#6D625B]">Precio unitario<input type="text" inputMode="decimal" step="0.01" value={serviceDraft.unitPrice} onChange={event => setServiceDraft(prev => ({ ...prev, unitPrice: event.target.value }))} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} placeholder="0,00" className={`mt-1 h-8 w-full rounded-md border bg-white px-2 text-right text-xs ${servicePriceVal.error === 'EXCEEDS_MAX_DECIMALS' ? 'border-amber-500 focus:ring-amber-300' : !servicePriceVal.isValid && !servicePriceVal.isEmpty ? 'border-red-500 focus:ring-red-300' : 'border-[#D1C7BD] focus:border-[#72383D] focus:ring-[#72383D]/15'}`} />
+                        {servicePriceVal.error === 'EXCEEDS_MAX_DECIMALS' && <span className="block mt-0.5 text-[10px] font-semibold text-amber-600">Máx. 2 decimales</span>}
+                      </label>
+                    )
+                  })()}
+                  <label className="text-[10px] font-semibold text-[#6D625B]">Descuento %<input type="number" min="0" max="100" step="0.01" value={serviceDraft.discountPercent} onChange={event => setServiceDraft(prev => ({ ...prev, discountPercent: event.target.value }))} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} placeholder="0" className="mt-1 h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-right text-xs" /></label>
+                  <label className="text-[10px] font-semibold text-[#6D625B]">IVA %<input type="number" min="0" max="100" step="0.01" value={serviceDraft.taxRate} onChange={event => setServiceDraft(prev => ({ ...prev, taxRate: event.target.value }))} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} className="mt-1 h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-right text-xs" /></label>
+                </div>
+                <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-end"><label className="flex-1 text-[10px] font-semibold text-[#6D625B]">Observaciones<textarea value={serviceDraft.notes} onChange={event => setServiceDraft(prev => ({ ...prev, notes: event.target.value }))} rows={2} className="mt-1 w-full rounded-md border border-[#D1C7BD] bg-white px-2 py-1 text-xs" /></label><button type="button" onClick={addServiceToItems} className="h-8 rounded-md bg-[#72383D] px-3 text-xs font-bold text-white">Agregar servicio</button></div>
+              </div>}
 
-                <div ref={productRef} className="relative mb-2 min-w-0">
-                   <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#AC9C8D]" />
-                    <input
-                      ref={productInputRef}
-                      type="text"
-                      value={productSearch}
-                      onChange={e => handleProductSearch(e.target.value)}
-                      onFocus={openProductDropdown}
-                      onKeyDown={e => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault()
-                          if (productResults.length > 0) {
-                            selectProductForAddition(productResults[0])
-                          }
-                        }
-                      }}
-                      disabled={!form.supplier_id}
-                      placeholder={form.supplier_id ? "Buscar por SKU, descripción o código de barra..." : "Selecciona primero un proveedor"}
-                      className="h-8.5 w-full rounded-lg border border-[#D1C7BD] bg-white pl-8 pr-3 text-xs text-[#322D29] placeholder:text-[#AC9C8D] focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/20 shadow-xs transition-colors disabled:cursor-not-allowed disabled:bg-[#D1C7BD]/20 disabled:opacity-65"
-                    />
-                  {!form.supplier_id && <p className="mt-1.5 text-[10px] text-[#AC9C8D]">Debe seleccionar primero el proveedor para buscar productos.</p>}
-                  {form.supplier_id && productDropdownOpen && (
-                     <div onScroll={handleProductDropdownScroll} className="absolute left-0 right-0 top-full z-20 mt-1 max-h-80 overflow-y-auto border border-[#D1C7BD] bg-white shadow-lg">
-                       {productSearchLoading ? <p className="px-4 py-2.5 text-xs text-theme-text-muted/60">Buscando...</p> : productResults.length === 0 ? (
-                        <p className="px-4 py-2.5 text-xs text-theme-text-muted/60">
-                          {productSearch.trim() ? 'No se encontraron productos para este proveedor.' : 'Este proveedor no tiene productos disponibles.'}
-                        </p>
-                       ) : productResults.map(p => (
-                         <button key={p.id} type="button" onClick={() => selectProductForAddition(p)}
-                           className="flex w-full items-center justify-between border-b border-[#E5DDD4] px-3 py-2 text-left text-xs text-[#322D29] last:border-0 hover:bg-[#F3EFE9]">
-                          <span><span className="font-mono font-semibold">{p.sku}</span> — {p.description}</span>
-                          <span className="text-theme-text-muted/50">{p.unit_of_measure || '—'}</span>
-                        </button>
-                      ))}
-                       {productLoadingMore && <p className="border-t border-theme-border px-4 py-2.5 text-center text-[11px] text-theme-text-muted/60">Cargando más productos...</p>}
-                     </div>
-                   )}
-               </div>
+              <div ref={productRef} className="relative mb-2 min-w-0">
+                <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#AC9C8D]" />
+                <input
+                  ref={productInputRef}
+                  type="text"
+                  value={productSearch}
+                  onChange={e => handleProductSearch(e.target.value)}
+                  onFocus={openProductDropdown}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      if (productResults.length > 0) {
+                        selectProductForAddition(productResults[0])
+                      }
+                    }
+                  }}
+                  disabled={!form.supplier_id}
+                  placeholder={form.supplier_id ? "Buscar por SKU, descripción o código de barra..." : "Selecciona primero un proveedor"}
+                  className="h-8.5 w-full rounded-lg border border-[#D1C7BD] bg-white pl-8 pr-3 text-xs text-[#322D29] placeholder:text-[#AC9C8D] focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/20 shadow-xs transition-colors disabled:cursor-not-allowed disabled:bg-[#D1C7BD]/20 disabled:opacity-65"
+                />
+                {!form.supplier_id && <p className="mt-1.5 text-[10px] text-[#AC9C8D]">Debe seleccionar primero el proveedor para buscar productos.</p>}
+                {form.supplier_id && productDropdownOpen && (
+                  <div onScroll={handleProductDropdownScroll} className="absolute left-0 right-0 top-full z-20 mt-1 max-h-80 overflow-y-auto border border-[#D1C7BD] bg-white shadow-lg">
+                    {productSearchLoading ? <p className="px-4 py-2.5 text-xs text-theme-text-muted/60">Buscando...</p> : productResults.length === 0 ? (
+                      <p className="px-4 py-2.5 text-xs text-theme-text-muted/60">
+                        {productSearch.trim() ? 'No se encontraron productos para este proveedor.' : 'Este proveedor no tiene productos disponibles.'}
+                      </p>
+                    ) : productResults.map(p => (
+                      <button key={p.id} type="button" onClick={() => selectProductForAddition(p)}
+                        className="flex w-full items-center justify-between border-b border-[#E5DDD4] px-3 py-2 text-left text-xs text-[#322D29] last:border-0 hover:bg-[#F3EFE9]">
+                        <span><span className="font-mono font-semibold">{p.sku}</span> — {p.description}</span>
+                        <span className="text-theme-text-muted/50">{p.unit_of_measure || '—'}</span>
+                      </button>
+                    ))}
+                    {productLoadingMore && <p className="border-t border-theme-border px-4 py-2.5 text-center text-[11px] text-theme-text-muted/60">Cargando más productos...</p>}
+                  </div>
+                )}
+              </div>
 
-               {pendingProduct && showCommercialColumns && <PurchaseOrderCommercialProductForm key={pendingProduct.id} product={pendingProduct} configuration={pendingCommercial} loading={pendingCommercialLoading} configurationError={pendingCommercialError} supplierWarning={pendingSupplierWarning} currency={form.currency} showDiscounts={showDiscountColumns} onAdd={addCommercialProduct} />}
-               {pendingProduct && !showCommercialColumns && (() => {
-                   const pendingPriceVal = validatePriceDecimal(pendingUnitPrice, pendingCommercial ? 4 : 2)
-                  const pendingDiscountUnitVal = pendingDiscountUnitRaw !== null ? validatePriceDecimal(pendingDiscountUnitRaw, 2) : { isValid: true, value: null, raw: '', decimals: 0, isEmpty: true }
-                  const pendingLineTotals = calculatePurchaseOrderLineTotals({
-                    quantity: Number(pendingQuantity) || 0,
-                    unit_price: pendingCommercial && pendingCommercialPrice ? Number(pendingCommercialPrice.replace(',', '.')) / pendingCommercial.factor : (pendingPriceVal.value ?? Number(pendingUnitPrice)) || 0,
-                    discount_percent: Number(pendingDiscountDisplay.discount_percent) || 0,
-                    discount_unit_amount: Number(pendingDiscountDisplay.discount_unit_amount) || 0,
-                    tax_rate: Number(pendingProduct.tax_rate) || 19,
-                  })
-                  return (
-                    <div className="mb-3 min-w-0 overflow-x-auto rounded-xl border border-[#72383D]/30 bg-white p-3.5 shadow-sm border-l-4 border-l-[#72383D]">
-                      <div className="flex min-w-0 flex-wrap items-end gap-x-2 gap-y-3 lg:min-w-[1050px] lg:flex-nowrap">
-                        <div className="w-full min-w-0 lg:min-w-[200px] lg:flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span className="rounded bg-[#72383D]/10 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-[#72383D]">Producto</span>
-                            <span className="font-mono text-[10px] font-semibold text-[#72383D]">SKU {pendingProduct.sku}</span>
-                          </div>
-                          <p className="mt-1 line-clamp-2 text-xs font-bold text-[#322D29]" title={pendingProduct.description}>{pendingProduct.description}</p>
-                           <p className="mt-0.5 text-[10px] text-[#6D625B]">Último costo Bsale: <span className="font-mono font-medium text-[#322D29]">{pendingProduct.last_purchase_unit_cost === null ? 'Sin precio disponible' : formatCurrency(pendingProduct.last_purchase_unit_cost, 'CLP')}</span></p>
-                           {pendingSupplierWarning && <p className="text-[10px] text-amber-700">Proveedor asociado en Bsale: {pendingSupplierWarning}.</p>}
-                           {pendingCommercialLoading && <p className="text-[10px] text-[#6D625B]">Consultando presentación...</p>}
-                           {pendingCommercialError && <p className="text-[10px] text-red-700">{pendingCommercialError}</p>}
-                           {pendingCommercial && (pendingCommercial.unit ? <p className="text-[10px] font-semibold text-blue-700">Se compra por {pendingCommercial.unit} de {pendingCommercial.factor} unidades</p> : <p className="text-[10px] font-semibold text-orange-600">Presentación de compra pendiente de configurar</p>)}
+              {pendingProduct && showCommercialColumns && <PurchaseOrderCommercialProductForm key={pendingProduct.id} product={pendingProduct} configuration={pendingCommercial} loading={pendingCommercialLoading} configurationError={pendingCommercialError} supplierWarning={pendingSupplierWarning} currency={form.currency} showDiscounts={showDiscountColumns} onAdd={addCommercialProduct} />}
+              {pendingProduct && !showCommercialColumns && (() => {
+                const pendingPriceVal = validatePriceDecimal(pendingUnitPrice, pendingCommercial ? 4 : 2)
+                const pendingDiscountUnitVal = pendingDiscountUnitRaw !== null ? validatePriceDecimal(pendingDiscountUnitRaw, 2) : { isValid: true, value: null, raw: '', decimals: 0, isEmpty: true }
+                const pendingLineTotals = calculatePurchaseOrderLineTotals({
+                  quantity: Number(pendingQuantity) || 0,
+                  unit_price: pendingCommercial && pendingCommercialPrice ? Number(pendingCommercialPrice.replace(',', '.')) / pendingCommercial.factor : (pendingPriceVal.value ?? Number(pendingUnitPrice)) || 0,
+                  discount_percent: Number(pendingDiscountDisplay.discount_percent) || 0,
+                  discount_unit_amount: Number(pendingDiscountDisplay.discount_unit_amount) || 0,
+                  tax_rate: Number(pendingProduct.tax_rate) || 19,
+                })
+                return (
+                  <div className="mb-3 min-w-0 overflow-x-auto rounded-xl border border-[#72383D]/30 bg-white p-3.5 shadow-sm border-l-4 border-l-[#72383D]">
+                    <div className="flex min-w-0 flex-wrap items-end gap-x-2 gap-y-3 lg:min-w-[1050px] lg:flex-nowrap">
+                      <div className="w-full min-w-0 lg:min-w-[200px] lg:flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="rounded bg-[#72383D]/10 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-[#72383D]">Producto</span>
+                          <span className="font-mono text-[10px] font-semibold text-[#72383D]">SKU {pendingProduct.sku}</span>
                         </div>
-                        <label className="relative w-[68px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">Cantidad
+                        <p className="mt-1 line-clamp-2 text-xs font-bold text-[#322D29]" title={pendingProduct.description}>{pendingProduct.description}</p>
+                        <p className="mt-0.5 text-[10px] text-[#6D625B]">Último costo Bsale: <span className="font-mono font-medium text-[#322D29]">{pendingProduct.last_purchase_unit_cost === null ? 'Sin precio disponible' : formatCurrency(pendingProduct.last_purchase_unit_cost, 'CLP')}</span></p>
+                        {pendingSupplierWarning && <p className="text-[10px] text-amber-700">Proveedor asociado en Bsale: {pendingSupplierWarning}.</p>}
+                        {pendingCommercialLoading && <p className="text-[10px] text-[#6D625B]">Consultando presentación...</p>}
+                        {pendingCommercialError && <p className="text-[10px] text-red-700">{pendingCommercialError}</p>}
+                        {pendingCommercial && (pendingCommercial.unit ? <p className="text-[10px] font-semibold text-blue-700">Se compra por {pendingCommercial.unit} de {pendingCommercial.factor} unidades</p> : <p className="text-[10px] font-semibold text-orange-600">Presentación de compra pendiente de configurar</p>)}
+                      </div>
+                      <label className="relative w-[68px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">Cantidad
+                        <input
+                          ref={pendingQuantityInputRef}
+                          type="number"
+                          min="0.001"
+                          step="0.001"
+                          value={pendingQuantity}
+                          onChange={event => { const value = event.target.value; setPendingQuantity(value); if (pendingCommercial) setPendingCommercialQuantity(convertedDisplay(value, pendingCommercial.factor, 'divide')) }}
+                          onFocus={handleSelectInputContent}
+                          onClick={handleSelectInputContent}
+                          onKeyDown={event => {
+                            if (event.key === 'Enter') {
+                              event.preventDefault()
+                              pendingUnitPriceInputRef.current?.focus()
+                              pendingUnitPriceInputRef.current?.select()
+                            }
+                          }}
+                          placeholder="0"
+                          className="mt-1 block h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-right text-xs font-mono text-[#322D29] focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/15"
+                        />
+                        {pendingCommercial && pendingQuantity && Number(pendingQuantity) > 0 && !isPurchaseMultiple(pendingQuantity, pendingCommercial.factor) && <span className="block text-[10px] text-red-600 lg:absolute lg:left-0 lg:top-full lg:z-10 lg:bg-white">Debe ser múltiplo de {pendingCommercial.factor}</span>}
+                      </label>
+                      {pendingCommercial && <label className="w-[78px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">Total {pendingCommercial.unit || 'unidad'}
+                        <input aria-label="Cantidad comercial" type="number" min="0" step="any" value={pendingCommercialQuantity} onChange={event => { const raw = event.target.value; setPendingCommercialQuantity(raw); const converted = convertPurchaseDecimal(raw, pendingCommercial.factor, 'multiply', true); setPendingQuantity(converted.ok ? converted.value : '') }} className="mt-1 block h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-right text-xs" />
+                      </label>}
+                      <label className="relative w-[86px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">Precio unitario
+                        <input
+                          ref={pendingUnitPriceInputRef}
+                          type="text"
+                          inputMode="decimal"
+                          step="0.01"
+                          value={pendingUnitPrice}
+                          onChange={event => updatePendingUnitPrice(event.target.value)}
+                          onFocus={handleSelectInputContent}
+                          onClick={handleSelectInputContent}
+                          onKeyDown={event => {
+                            if (event.key === 'Enter') {
+                              event.preventDefault()
+                              if (showDiscountColumns) {
+                                const targetRef = pendingDiscountMode === 'unit' ? pendingDiscountUnitInputRef : pendingDiscountPercentInputRef
+                                targetRef.current?.focus()
+                                targetRef.current?.select()
+                              } else {
+                                addProductToItems()
+                              }
+                            }
+                          }}
+                          placeholder="0,00"
+                          className={`mt-1 block h-8 w-full rounded-md border bg-white px-2 text-right text-xs font-mono text-[#322D29] focus:outline-none focus:ring-2 ${pendingPriceVal.error === 'EXCEEDS_MAX_DECIMALS' ? 'border-amber-500 focus:ring-amber-300' : !pendingPriceVal.isValid && !pendingPriceVal.isEmpty ? 'border-red-500 focus:ring-red-300' : 'border-[#D1C7BD] focus:border-[#72383D] focus:ring-[#72383D]/15'}`}
+                        />
+                        {pendingPriceVal.error === 'EXCEEDS_MAX_DECIMALS' && <span className="block mt-0.5 text-[10px] font-semibold text-amber-600 lg:absolute lg:left-0 lg:top-full lg:z-10 lg:bg-white">Máx. {pendingCommercial ? 4 : 2} decimales</span>}
+                        {!pendingPriceVal.isValid && !pendingPriceVal.isEmpty && pendingPriceVal.error !== 'EXCEEDS_MAX_DECIMALS' && <span className="block mt-0.5 text-[10px] font-semibold text-red-600 lg:absolute lg:left-0 lg:top-full lg:z-10 lg:bg-white">Precio inválido</span>}
+                      </label>
+                      {pendingCommercial && <label className="relative w-[88px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">Precio {pendingCommercial.unit || 'unidad'}
+                        <input aria-label="Precio comercial" type="text" inputMode="decimal" value={pendingCommercialPrice} onChange={event => { const raw = event.target.value; setPendingCommercialPrice(raw); setPendingUnitPrice(convertedDisplay(raw, pendingCommercial.factor, 'divide')) }} className="mt-1 block h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-right text-xs" />
+                        {pendingCommercialPrice && convertPurchaseDecimal(pendingCommercialPrice, pendingCommercial.factor, 'divide', true).ok === false && <span className="block whitespace-normal text-[10px] text-amber-700 lg:absolute lg:left-0 lg:top-full lg:z-10 lg:w-48 lg:bg-white">Precio unitario aproximado; precio comercial exacto.</span>}
+                      </label>}
+                      {showDiscountColumns && <>
+                        <label className="w-[58px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">Dcto %
                           <input
-                            ref={pendingQuantityInputRef}
+                            ref={pendingDiscountPercentInputRef}
                             type="number"
-                            min="0.001"
-                            step="0.001"
-                            value={pendingQuantity}
-                            onChange={event => { const value = event.target.value; setPendingQuantity(value); if (pendingCommercial) setPendingCommercialQuantity(convertedDisplay(value, pendingCommercial.factor, 'divide')) }}
+                            min="0"
+                            max="100"
+                            step="0.01"
+                            value={pendingDiscountDisplay.discount_percent > 0 ? pendingDiscountDisplay.discount_percent : ''}
+                            onChange={event => updatePendingDiscount('discount_percent', event.target.value)}
                             onFocus={handleSelectInputContent}
                             onClick={handleSelectInputContent}
                             onKeyDown={event => {
                               if (event.key === 'Enter') {
                                 event.preventDefault()
-                                pendingUnitPriceInputRef.current?.focus()
-                                pendingUnitPriceInputRef.current?.select()
+                                addProductToItems()
                               }
                             }}
                             placeholder="0"
                             className="mt-1 block h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-right text-xs font-mono text-[#322D29] focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/15"
                           />
-                          {pendingCommercial && pendingQuantity && Number(pendingQuantity) > 0 && !isPurchaseMultiple(pendingQuantity, pendingCommercial.factor) && <span className="block text-[10px] text-red-600 lg:absolute lg:left-0 lg:top-full lg:z-10 lg:bg-white">Debe ser múltiplo de {pendingCommercial.factor}</span>}
                         </label>
-                        {pendingCommercial && <label className="w-[78px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">Total {pendingCommercial.unit || 'unidad'}
-                          <input aria-label="Cantidad comercial" type="number" min="0" step="any" value={pendingCommercialQuantity} onChange={event => { const raw = event.target.value; setPendingCommercialQuantity(raw); const converted = convertPurchaseDecimal(raw, pendingCommercial.factor, 'multiply', true); setPendingQuantity(converted.ok ? converted.value : '') }} className="mt-1 block h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-right text-xs" />
-                        </label>}
-                        <label className="relative w-[86px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">Precio unitario
+                        <label className="relative w-[86px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">Dcto por unidad
                           <input
-                            ref={pendingUnitPriceInputRef}
+                            ref={pendingDiscountUnitInputRef}
                             type="text"
                             inputMode="decimal"
                             step="0.01"
-                            value={pendingUnitPrice}
-                            onChange={event => updatePendingUnitPrice(event.target.value)}
+                            value={pendingDiscountUnitRaw !== null ? pendingDiscountUnitRaw : (pendingDiscountDisplay.discount_unit_amount > 0 ? String(pendingDiscountDisplay.discount_unit_amount) : '')}
+                            onChange={event => { setPendingDiscountUnitRaw(event.target.value); updatePendingDiscount('discount_unit_amount', event.target.value) }}
                             onFocus={handleSelectInputContent}
                             onClick={handleSelectInputContent}
                             onKeyDown={event => {
                               if (event.key === 'Enter') {
                                 event.preventDefault()
-                                if (showDiscountColumns) {
-                                  const targetRef = pendingDiscountMode === 'unit' ? pendingDiscountUnitInputRef : pendingDiscountPercentInputRef
-                                  targetRef.current?.focus()
-                                  targetRef.current?.select()
-                                } else {
-                                  addProductToItems()
-                                }
+                                addProductToItems()
                               }
                             }}
                             placeholder="0,00"
-                            className={`mt-1 block h-8 w-full rounded-md border bg-white px-2 text-right text-xs font-mono text-[#322D29] focus:outline-none focus:ring-2 ${pendingPriceVal.error === 'EXCEEDS_MAX_DECIMALS' ? 'border-amber-500 focus:ring-amber-300' : !pendingPriceVal.isValid && !pendingPriceVal.isEmpty ? 'border-red-500 focus:ring-red-300' : 'border-[#D1C7BD] focus:border-[#72383D] focus:ring-[#72383D]/15'}`}
+                            className={`mt-1 block h-8 w-full rounded-md border bg-white px-2 text-right text-xs font-mono text-[#322D29] focus:outline-none focus:ring-2 ${pendingDiscountUnitVal.error === 'EXCEEDS_MAX_DECIMALS' ? 'border-amber-500 focus:ring-amber-300' : 'border-[#D1C7BD] focus:border-[#72383D] focus:ring-[#72383D]/15'}`}
                           />
-                          {pendingPriceVal.error === 'EXCEEDS_MAX_DECIMALS' && <span className="block mt-0.5 text-[10px] font-semibold text-amber-600 lg:absolute lg:left-0 lg:top-full lg:z-10 lg:bg-white">Máx. {pendingCommercial ? 4 : 2} decimales</span>}
-                          {!pendingPriceVal.isValid && !pendingPriceVal.isEmpty && pendingPriceVal.error !== 'EXCEEDS_MAX_DECIMALS' && <span className="block mt-0.5 text-[10px] font-semibold text-red-600 lg:absolute lg:left-0 lg:top-full lg:z-10 lg:bg-white">Precio inválido</span>}
+                          {pendingDiscountUnitVal.error === 'EXCEEDS_MAX_DECIMALS' && <span className="block mt-0.5 text-[10px] font-semibold text-amber-600 lg:absolute lg:left-0 lg:top-full lg:z-10 lg:bg-white">Máx. 2 decimales</span>}
                         </label>
-                        {pendingCommercial && <label className="relative w-[88px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">Precio {pendingCommercial.unit || 'unidad'}
-                          <input aria-label="Precio comercial" type="text" inputMode="decimal" value={pendingCommercialPrice} onChange={event => { const raw = event.target.value; setPendingCommercialPrice(raw); setPendingUnitPrice(convertedDisplay(raw, pendingCommercial.factor, 'divide')) }} className="mt-1 block h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-right text-xs" />
-                          {pendingCommercialPrice && convertPurchaseDecimal(pendingCommercialPrice, pendingCommercial.factor, 'divide', true).ok === false && <span className="block whitespace-normal text-[10px] text-amber-700 lg:absolute lg:left-0 lg:top-full lg:z-10 lg:w-48 lg:bg-white">Precio unitario aproximado; precio comercial exacto.</span>}
-                        </label>}
-                        {showDiscountColumns && <>
-                          <label className="w-[58px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">Dcto %
-                            <input
-                              ref={pendingDiscountPercentInputRef}
-                              type="number"
-                              min="0"
-                              max="100"
-                              step="0.01"
-                              value={pendingDiscountDisplay.discount_percent > 0 ? pendingDiscountDisplay.discount_percent : ''}
-                              onChange={event => updatePendingDiscount('discount_percent', event.target.value)}
-                              onFocus={handleSelectInputContent}
-                              onClick={handleSelectInputContent}
-                              onKeyDown={event => {
-                                if (event.key === 'Enter') {
-                                  event.preventDefault()
-                                  addProductToItems()
-                                }
-                              }}
-                              placeholder="0"
-                              className="mt-1 block h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-right text-xs font-mono text-[#322D29] focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/15"
-                            />
-                          </label>
-                          <label className="relative w-[86px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">Dcto por unidad
-                            <input
-                              ref={pendingDiscountUnitInputRef}
-                              type="text"
-                              inputMode="decimal"
-                              step="0.01"
-                              value={pendingDiscountUnitRaw !== null ? pendingDiscountUnitRaw : (pendingDiscountDisplay.discount_unit_amount > 0 ? String(pendingDiscountDisplay.discount_unit_amount) : '')}
-                              onChange={event => { setPendingDiscountUnitRaw(event.target.value); updatePendingDiscount('discount_unit_amount', event.target.value) }}
-                              onFocus={handleSelectInputContent}
-                              onClick={handleSelectInputContent}
-                              onKeyDown={event => {
-                                if (event.key === 'Enter') {
-                                  event.preventDefault()
-                                  addProductToItems()
-                                }
-                              }}
-                              placeholder="0,00"
-                              className={`mt-1 block h-8 w-full rounded-md border bg-white px-2 text-right text-xs font-mono text-[#322D29] focus:outline-none focus:ring-2 ${pendingDiscountUnitVal.error === 'EXCEEDS_MAX_DECIMALS' ? 'border-amber-500 focus:ring-amber-300' : 'border-[#D1C7BD] focus:border-[#72383D] focus:ring-[#72383D]/15'}`}
-                            />
-                            {pendingDiscountUnitVal.error === 'EXCEEDS_MAX_DECIMALS' && <span className="block mt-0.5 text-[10px] font-semibold text-amber-600 lg:absolute lg:left-0 lg:top-full lg:z-10 lg:bg-white">Máx. 2 decimales</span>}
-                          </label>
-                        </>}
-                        <div className="w-[45px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">IVA
-                          <div className="mt-1 flex h-8 items-center justify-end rounded-md border border-[#D1C7BD] bg-[#F7F4F0] px-2 text-xs font-mono text-[#6D625B]">{pendingProduct.tax_rate || 19}%</div>
-                        </div>
-                        <div className="w-[108px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">Neto
-                          <div className="mt-1 flex h-8 items-center justify-end rounded-md border border-[#72383D]/25 bg-[#FAF7F4] px-2 font-mono text-xs font-bold text-[#72383D]">
-                            {pendingLineTotals.net_amount.toLocaleString('es-CL', { style: 'currency', currency: form.currency, minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                          </div>
-                        </div>
-                        <button type="button" disabled={pendingCommercialLoading || Boolean(pendingCommercialError)} onClick={addProductToItems} className="h-8 shrink-0 whitespace-nowrap rounded-md border border-[#72383D]/40 bg-[#EFE9E1] px-2.5 text-[11px] font-bold text-[#72383D] hover:bg-[#F5EDEE] disabled:opacity-50">Agregar producto</button>
+                      </>}
+                      <div className="w-[45px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">IVA
+                        <div className="mt-1 flex h-8 items-center justify-end rounded-md border border-[#D1C7BD] bg-[#F7F4F0] px-2 text-xs font-mono text-[#6D625B]">{pendingProduct.tax_rate || 19}%</div>
                       </div>
+                      <div className="w-[108px] shrink-0 whitespace-nowrap text-[10px] font-semibold text-[#6D625B]">Neto
+                        <div className="mt-1 flex h-8 items-center justify-end rounded-md border border-[#72383D]/25 bg-[#FAF7F4] px-2 font-mono text-xs font-bold text-[#72383D]">
+                          {pendingLineTotals.net_amount.toLocaleString('es-CL', { style: 'currency', currency: form.currency, minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </div>
+                      </div>
+                      <button type="button" disabled={pendingCommercialLoading || Boolean(pendingCommercialError)} onClick={addProductToItems} className="h-8 shrink-0 whitespace-nowrap rounded-md border border-[#72383D]/40 bg-[#EFE9E1] px-2.5 text-[11px] font-bold text-[#72383D] hover:bg-[#F5EDEE] disabled:opacity-50">Agregar producto</button>
                     </div>
-                  )
-                })()}
+                  </div>
+                )
+              })()}
 
-                  <div className="min-w-0 overflow-x-auto border border-[#D1C7BD] bg-white">
-                   <table className="w-full min-w-[1050px] table-fixed text-sm">
-                    <colgroup>
-                      <col />
-                       <col className="w-20" />
-                       {showCommercialColumns && <><col className="w-24" /><col className="w-28" /></>}
-                       <col className="w-28" />
-                       {showCommercialColumns && <col className="w-28" />}
-                      {showDiscountColumns && <><col className="w-20" /><col className="w-24" /></>}
-                      <col className="w-16" />
-                      <col className="w-28" />
-                      <col className="w-28" />
-                      <col className="w-12" />
-                   </colgroup>
-                    <thead className="bg-[#322D29]">
-                      <tr className="border-b border-[#AC9C8D]/35 text-[9px] uppercase tracking-[0.08em] text-[#EFE9E1]">
-                         <th className="px-2.5 py-1.5 text-left font-semibold">Producto / Servicio</th>
-                         <th className="px-2 py-1.5 text-center font-semibold">Cantidad interna</th>
-                         {showCommercialColumns && <><th className="px-2 py-1.5 text-center font-semibold">Unidad de compra</th><th className="px-2 py-1.5 text-center font-semibold">Cantidad comercial</th></>}
-                         <th className="px-2 py-1.5 text-center font-semibold">P. unitario</th>
-                         {showCommercialColumns && <th className="px-2 py-1.5 text-center font-semibold">Precio comercial</th>}
-                          {showDiscountColumns && <><th className="px-2 py-1.5 text-center font-semibold">Dcto %</th><th className="px-2 py-1.5 text-center font-semibold" title="Descuento por unidad">Dcto/u</th></>}
-                         <th className="px-2 py-1.5 text-center font-semibold">IVA %</th>
-                         <th className="px-2 py-1.5 text-right font-semibold">Neto</th>
-                         <th className="px-2 py-1.5 text-right font-semibold">Total</th>
-                         <th className="px-2 py-1.5 text-center font-medium">Acción</th>
+              {showCommercialColumns && (excelCommercialLoading || incompatibleCommercialItems.length > 0 || unresolvedCommercialItems.length > 0 || Boolean(excelCommercialError)) && (
+                <div className="space-y-1.5">
+                  {excelCommercialLoading && (
+                    <div className="flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                      <span>Resolviendo configuración comercial de los productos...</span>
+                    </div>
+                  )}
+                  {incompatibleCommercialItems.length > 0 && (
+                    <div role="alert" className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                      {incompatibleCommercialItems.length} {incompatibleCommercialItems.length === 1 ? 'producto pendiente' : 'productos pendientes'} de corrección: la cantidad interna debe ser múltiplo de su unidad de compra.
+                    </div>
+                  )}
+                  {(unresolvedCommercialItems.length > 0 || Boolean(excelCommercialError)) && !excelCommercialLoading && (
+                    <div role="alert" className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                      {excelCommercialError || `${unresolvedCommercialItems.length} ${unresolvedCommercialItems.length === 1 ? 'producto sin' : 'productos sin'} configuración comercial resuelta.`}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="min-w-0 overflow-x-auto border border-[#D1C7BD] bg-white">
+                <table className="w-full min-w-[1050px] table-fixed text-sm">
+                  <colgroup>
+                    <col />
+                    <col className="w-20" />
+                    {showCommercialColumns && <><col className="w-24" /><col className="w-28" /></>}
+                    <col className="w-28" />
+                    {showCommercialColumns && <col className="w-28" />}
+                    {showDiscountColumns && <><col className="w-20" /><col className="w-24" /></>}
+                    <col className="w-16" />
+                    <col className="w-28" />
+                    <col className="w-28" />
+                    <col className="w-12" />
+                  </colgroup>
+                  <thead className="bg-[#322D29]">
+                    <tr className="border-b border-[#AC9C8D]/35 text-[9px] uppercase tracking-[0.08em] text-[#EFE9E1]">
+                      <th className="px-2.5 py-1.5 text-left font-semibold">Producto / Servicio</th>
+                      <th className="px-2 py-1.5 text-center font-semibold">Cantidad interna</th>
+                      {showCommercialColumns && <><th className="px-2 py-1.5 text-center font-semibold">Unidad de compra</th><th className="px-2 py-1.5 text-center font-semibold">Cantidad comercial</th></>}
+                      <th className="px-2 py-1.5 text-center font-semibold">P. unitario</th>
+                      {showCommercialColumns && <th className="px-2 py-1.5 text-center font-semibold">Precio comercial</th>}
+                      {showDiscountColumns && <><th className="px-2 py-1.5 text-center font-semibold">Dcto %</th><th className="px-2 py-1.5 text-center font-semibold" title="Descuento por unidad">Dcto/u</th></>}
+                      <th className="px-2 py-1.5 text-center font-semibold">IVA %</th>
+                      <th className="px-2 py-1.5 text-right font-semibold">Neto</th>
+                      <th className="px-2 py-1.5 text-right font-semibold">Total</th>
+                      <th className="px-2 py-1.5 text-center font-medium">Acción</th>
                     </tr>
                   </thead>
                   <tbody>
                     {items.length === 0 ? (
                       <tr>
-                          <td colSpan={(showDiscountColumns ? 9 : 7) + (showCommercialColumns ? 3 : 0)} className="py-6 text-center text-xs text-[#AC9C8D]">No hay líneas agregadas</td>
+                        <td colSpan={(showDiscountColumns ? 9 : 7) + (showCommercialColumns ? 3 : 0)} className="py-6 text-center text-xs text-[#AC9C8D]">No hay líneas agregadas</td>
                       </tr>
-                    ) : items.map(it => (
-                         <tr key={it.tempId} className={`border-b border-[#E5DDD4] odd:bg-white even:bg-[#FBFAF8] hover:bg-[#F3EFE9] transition-colors [&>td]:align-top ${invalidPriceItemIds.has(it.tempId) ? 'bg-red-50 ring-1 ring-inset ring-red-300' : ''}`}>
-                           <td className="min-w-0 px-2.5 py-1.5 text-xs text-[#322D29]">
-                           {editingItem === it.tempId ? (
-                               <input type="text" value={it.description} onChange={e => updateItem(it.tempId, 'description', e.target.value)} className="h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-xs text-[#322D29] focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/15" />
-                           ) : (
-                             <span className="block line-clamp-2 leading-tight text-xs font-medium" title={it.description}>{it.description || <span className="text-theme-text-muted/40">—</span>}</span>
-                           )}
-                           <div className="mt-0.5 truncate text-[10px] text-[#AC9C8D]">
-                             {it.sku && <span className="font-mono">SKU {it.sku}</span>}
-                             {it.sku && <span> · </span>}
-                             <span>{it.item_type === 'PRODUCT' ? 'Producto' : 'Servicio'}</span>
-                             <span> · {it.unit || '—'}</span>
-                           </div>
-                         </td>
-                           <td className="px-2 py-1.5 text-center">
-                              <input type="number" min="0" step="0.001" value={it.quantity} aria-invalid={Boolean(it.commercial_factor && it.quantity > 0 && !isPurchaseMultiple(String(it.quantity), it.commercial_factor))} onChange={e => updateItem(it.tempId, 'quantity', parseFloat(e.target.value) || 0)} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} className={`mx-auto block h-8 w-[4.5rem] rounded-md border bg-white px-1.5 text-right text-xs text-[#322D29] focus:outline-none focus:ring-2 ${it.commercial_factor && it.quantity > 0 && !isPurchaseMultiple(String(it.quantity), it.commercial_factor) ? 'border-red-600 ring-2 ring-red-200 focus:ring-red-300' : 'border-[#D1C7BD] focus:border-[#72383D] focus:ring-[#72383D]/15'}`} />
-                              {it.commercial_factor && it.quantity > 0 && !isPurchaseMultiple(String(it.quantity), it.commercial_factor) ? <span className="text-[10px] text-red-600">Debe ser múltiplo de {it.commercial_factor}</span> : null}
+                    ) : items.map(it => {
+                      const hasIncompatibleQty = Boolean(showCommercialColumns && it.item_type === 'PRODUCT' && it.commercial_factor !== undefined && (it.quantity <= 0 || !isPurchaseMultiple(String(it.quantity), it.commercial_factor)))
+                      const hasCommercialLineError = Boolean(showCommercialColumns && it.item_type === 'PRODUCT' && it.commercial_resolution_error)
+                      return (
+                        <tr key={it.tempId} className={`border-b border-[#E5DDD4] odd:bg-white even:bg-[#FBFAF8] hover:bg-[#F3EFE9] transition-colors [&>td]:align-top ${(invalidPriceItemIds.has(it.tempId) || hasIncompatibleQty || hasCommercialLineError) ? 'bg-red-50 ring-1 ring-inset ring-red-300' : ''}`}>
+                          <td className="min-w-0 px-2.5 py-1.5 text-xs text-[#322D29]">
+                            {editingItem === it.tempId ? (
+                              <input type="text" value={it.description} onChange={e => updateItem(it.tempId, 'description', e.target.value)} className="h-8 w-full rounded-md border border-[#D1C7BD] bg-white px-2 text-xs text-[#322D29] focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/15" />
+                            ) : (
+                              <span className="block line-clamp-2 leading-tight text-xs font-medium" title={it.description}>{it.description || <span className="text-theme-text-muted/40">—</span>}</span>
+                            )}
+                            <div className="mt-0.5 truncate text-[10px] text-[#AC9C8D]">
+                              {it.sku && <span className="font-mono">SKU {it.sku}</span>}
+                              {it.sku && <span> · </span>}
+                              <span>{it.item_type === 'PRODUCT' ? 'Producto' : 'Servicio'}</span>
+                              <span> · {it.unit || '—'}</span>
+                            </div>
+                          </td>
+                          <td className="px-2 py-1.5 text-center">
+                            <input type="number" min="0" step="0.001" value={it.quantity} aria-invalid={Boolean(it.commercial_factor && it.quantity > 0 && !isPurchaseMultiple(String(it.quantity), it.commercial_factor))} onChange={e => updateItem(it.tempId, 'quantity', parseFloat(e.target.value) || 0)} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} className={`mx-auto block h-8 w-[4.5rem] rounded-md border bg-white px-1.5 text-right text-xs text-[#322D29] focus:outline-none focus:ring-2 ${it.commercial_factor && it.quantity > 0 && !isPurchaseMultiple(String(it.quantity), it.commercial_factor) ? 'border-red-600 ring-2 ring-red-200 focus:ring-red-300' : 'border-[#D1C7BD] focus:border-[#72383D] focus:ring-[#72383D]/15'}`} />
+                            {it.commercial_factor && it.quantity > 0 && !isPurchaseMultiple(String(it.quantity), it.commercial_factor) ? <span className="text-[10px] text-red-600">Debe ser múltiplo de {it.commercial_factor}</span> : null}
+                          </td>
+                          <td className="px-2 py-1.5 text-center">
+                            <input type="number" min="0" step="0.001" value={it.quantity} aria-invalid={Boolean(it.commercial_factor && it.quantity > 0 && !isPurchaseMultiple(String(it.quantity), it.commercial_factor))} onChange={e => updateItem(it.tempId, 'quantity', parseFloat(e.target.value) || 0)} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} className={`mx-auto block h-8 w-[4.5rem] rounded-md border bg-white px-1.5 text-right text-xs text-[#322D29] focus:outline-none focus:ring-2 ${it.commercial_factor && it.quantity > 0 && !isPurchaseMultiple(String(it.quantity), it.commercial_factor) ? 'border-red-600 ring-2 ring-red-200 focus:ring-red-300' : 'border-[#D1C7BD] focus:border-[#72383D] focus:ring-[#72383D]/15'}`} />
+                            {it.commercial_factor && it.quantity > 0 && !isPurchaseMultiple(String(it.quantity), it.commercial_factor) ? <span className="text-[10px] text-red-600">Debe ser múltiplo de {it.commercial_factor}</span> : null}
                           </td>
                           {showCommercialColumns && <>
-                            <td className="px-2 py-1.5 text-center text-xs"><PurchaseCommercialPresentation unit={it.commercial_unit} factor={it.commercial_factor} /></td>
+                            <td className="px-2 py-1.5 text-center text-xs">
+                              <PurchaseCommercialPresentation unit={it.commercial_unit} factor={it.commercial_factor} />
+                              {it.commercial_resolution_error && <span className="mt-0.5 block text-[10px] font-semibold text-red-600">{it.commercial_resolution_error}</span>}
+                            </td>
                             <td className="px-2 py-1.5 text-center">{it.commercial_factor ? <PurchaseCommercialQuantity description={it.description} unit={it.commercial_unit} value={it.commercial_quantity_raw ?? ''} onChange={value => updateItem(it.tempId, 'commercial_quantity_raw', value)} /> : <div className="flex h-8 items-center justify-center">—</div>}</td>
                           </>}
-                           <td className="px-2 py-1.5 text-center">
-                             {(() => {
-                               const rawVal = it.raw_unit_price !== undefined ? it.raw_unit_price : String(it.unit_price)
-                               const val = validatePriceDecimal(rawVal, it.commercial_factor ? 4 : 2)
-                               const isExceeded = val.error === 'EXCEEDS_MAX_DECIMALS'
-                               const isInvalid = !val.isValid && !isExceeded
-                               const hasError = isExceeded || isInvalid || invalidPriceItemIds.has(it.tempId)
-                               return (
-                                 <>
-                                   <input ref={input => { linePriceInputRefs.current[it.tempId] = input }} aria-invalid={hasError} type="text" inputMode="decimal" step="0.01" value={rawVal} onChange={e => updateItem(it.tempId, 'unit_price', e.target.value)} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} className={`mx-auto block h-8 w-[6.5rem] rounded-md border bg-white px-1.5 text-right text-xs text-[#322D29] focus:outline-none focus:ring-2 ${hasError ? (isExceeded ? 'border-amber-500 focus:ring-amber-300' : 'border-red-500 focus:ring-red-300') : 'border-[#D1C7BD] focus:border-[#72383D] focus:ring-[#72383D]/15'}`} />
-                                   {isExceeded && <span className="block mt-0.5 text-[10px] font-semibold text-amber-600">Máx. {it.commercial_factor ? 4 : 2} decimales</span>}
-                                   {isInvalid && val.isEmpty && <span className="block mt-0.5 text-[10px] font-semibold text-red-600">Complete el precio</span>}
-                                   {isInvalid && !val.isEmpty && <span className="block mt-0.5 text-[10px] font-semibold text-red-600">Precio inválido</span>}
-                                   {!hasError && invalidPriceItemIds.has(it.tempId) && <span className="block mt-0.5 text-[10px] font-semibold text-red-600">Complete el precio</span>}
-                                   {it.reference_unit_cost !== undefined && <span className="mt-0.5 block text-[10px] text-[#AC9C8D]">Ref. Bsale {formatCurrency(it.reference_unit_cost, 'CLP')}</span>}
-                                 </>
-                               )
-                             })()}
-                         </td>
+                          <td className="px-2 py-1.5 text-center">
+                            {(() => {
+                              const rawVal = it.raw_unit_price !== undefined ? it.raw_unit_price : String(it.unit_price)
+                              const val = validatePriceDecimal(rawVal, it.commercial_factor ? 4 : 2)
+                              const isExceeded = val.error === 'EXCEEDS_MAX_DECIMALS'
+                              const isInvalid = !val.isValid && !isExceeded
+                              const hasError = isExceeded || isInvalid || invalidPriceItemIds.has(it.tempId)
+                              return (
+                                <>
+                                  <input ref={input => { linePriceInputRefs.current[it.tempId] = input }} aria-invalid={hasError} type="text" inputMode="decimal" step="0.01" value={rawVal} onChange={e => updateItem(it.tempId, 'unit_price', e.target.value)} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} className={`mx-auto block h-8 w-[6.5rem] rounded-md border bg-white px-1.5 text-right text-xs text-[#322D29] focus:outline-none focus:ring-2 ${hasError ? (isExceeded ? 'border-amber-500 focus:ring-amber-300' : 'border-red-500 focus:ring-red-300') : 'border-[#D1C7BD] focus:border-[#72383D] focus:ring-[#72383D]/15'}`} />
+                                  {isExceeded && <span className="block mt-0.5 text-[10px] font-semibold text-amber-600">Máx. {it.commercial_factor ? 4 : 2} decimales</span>}
+                                  {isInvalid && val.isEmpty && <span className="block mt-0.5 text-[10px] font-semibold text-red-600">Complete el precio</span>}
+                                  {isInvalid && !val.isEmpty && <span className="block mt-0.5 text-[10px] font-semibold text-red-600">Precio inválido</span>}
+                                  {!hasError && invalidPriceItemIds.has(it.tempId) && <span className="block mt-0.5 text-[10px] font-semibold text-red-600">Complete el precio</span>}
+                                  {it.reference_unit_cost !== undefined && <span className="mt-0.5 block text-[10px] text-[#AC9C8D]">Ref. Bsale {formatCurrency(it.reference_unit_cost, 'CLP')}</span>}
+                                </>
+                              )
+                            })()}
+                          </td>
                           {showCommercialColumns && <td className="px-2 py-1.5 text-center">{it.commercial_factor ? <PurchaseCommercialPrice description={it.description} unit={it.commercial_unit} value={it.commercial_price_raw ?? ''} onChange={value => updateItem(it.tempId, 'commercial_price_raw', value)} /> : <div className="flex h-8 items-center justify-center">—</div>}</td>}
-                           {showDiscountColumns && (() => {
-                             const discountDisplay = getPurchaseOrderDiscountDisplayValues(it)
-                             const rawDiscVal = it.raw_discount_unit_amount !== undefined ? it.raw_discount_unit_amount : (discountDisplay.discount_unit_amount > 0 ? String(discountDisplay.discount_unit_amount) : '')
-                             const discVal = it.discount_mode === 'unit' && rawDiscVal ? validatePriceDecimal(rawDiscVal, 2) : { isValid: true, value: null, raw: '', decimals: 0, isEmpty: true }
-                             const isDiscExceeded = discVal.error === 'EXCEEDS_MAX_DECIMALS'
-                             return <>
+                          {showDiscountColumns && (() => {
+                            const discountDisplay = getPurchaseOrderDiscountDisplayValues(it)
+                            const rawDiscVal = it.raw_discount_unit_amount !== undefined ? it.raw_discount_unit_amount : (discountDisplay.discount_unit_amount > 0 ? String(discountDisplay.discount_unit_amount) : '')
+                            const discVal = it.discount_mode === 'unit' && rawDiscVal ? validatePriceDecimal(rawDiscVal, 2) : { isValid: true, value: null, raw: '', decimals: 0, isEmpty: true }
+                            const isDiscExceeded = discVal.error === 'EXCEEDS_MAX_DECIMALS'
+                            return <>
                               <td className="px-2 py-1.5 text-center">
                                 <input type="number" min="0" max="100" step="0.01" value={discountDisplay.discount_percent} onChange={e => updateItem(it.tempId, 'discount_percent', e.target.value)} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} className="mx-auto block h-8 w-[4.5rem] rounded-md border border-[#D1C7BD] bg-white px-1.5 text-right text-xs text-[#322D29] focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/15" />
                               </td>
@@ -3144,11 +3302,11 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
                                 <input type="text" inputMode="decimal" step="0.01" value={rawDiscVal} onChange={e => updateItem(it.tempId, 'discount_unit_amount', e.target.value)} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} className={`mx-auto block h-8 w-[5.5rem] rounded-md border bg-white px-1.5 text-right text-xs text-[#322D29] focus:outline-none focus:ring-2 ${isDiscExceeded ? 'border-amber-500 focus:ring-amber-300' : 'border-[#D1C7BD] focus:border-[#72383D] focus:ring-[#72383D]/15'}`} />
                                 {isDiscExceeded && <span className="block mt-0.5 text-[10px] font-semibold text-amber-600">Máx. 2 decimales</span>}
                               </td>
-                             </>
-                           })()}
-                           <td className="px-2 py-1.5 text-center">
-                             <input type="number" min="0" max="100" step="0.01" value={it.tax_rate} onChange={e => updateItem(it.tempId, 'tax_rate', parseFloat(e.target.value) || 0)} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} className="mx-auto block h-8 w-[4rem] rounded-md border border-[#D1C7BD] bg-white px-1.5 text-right text-xs text-[#322D29] focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/15" />
-                        </td>
+                            </>
+                          })()}
+                          <td className="px-2 py-1.5 text-center">
+                            <input type="number" min="0" max="100" step="0.01" value={it.tax_rate} onChange={e => updateItem(it.tempId, 'tax_rate', parseFloat(e.target.value) || 0)} onFocus={handleSelectInputContent} onClick={handleSelectInputContent} className="mx-auto block h-8 w-[4rem] rounded-md border border-[#D1C7BD] bg-white px-1.5 text-right text-xs text-[#322D29] focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/15" />
+                          </td>
                           {(() => {
                             const lineTotals = showCommercialColumns ? calculateCommercialDraftLineTotals(it) : calculatePurchaseOrderLineTotals(it)
                             return <>
@@ -3160,70 +3318,71 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
                               </td>
                             </>
                           })()}
-                           <td className="px-2 py-1.5 text-center"><div className="flex h-8 items-center justify-center">
-                           <button type="button" onClick={() => removeItem(it.tempId)} className="rounded-md p-1 text-[#AC9C8D] transition-colors hover:bg-red-500/10 hover:text-red-500">
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                         </div></td>
-                      </tr>
-                    ))}
+                          <td className="px-2 py-1.5 text-center"><div className="flex h-8 items-center justify-center">
+                            <button type="button" onClick={() => removeItem(it.tempId)} className="rounded-md p-1 text-[#AC9C8D] transition-colors hover:bg-red-500/10 hover:text-red-500">
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div></td>
+                        </tr>
+                      )
+                    })}
                   </tbody>
                 </table>
               </div>
 
-                <div className="mt-3 grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1.8fr)_minmax(280px,.9fr)]">
-                  <div className="min-w-0 rounded-xl border border-[#D1C7BD] bg-white p-4 shadow-sm">
-                    <h3 className="mb-2 text-sm font-bold text-[#322D29]">Notas de la orden</h3>
-                    <textarea value={form.notes} onChange={e => setForm(p => ({ ...p, notes: e.target.value }))} rows={4} placeholder="Agregar notas adicionales..." className={`${textareaClass} min-h-[112px] bg-white`} />
-                  </div>
-                  <div className="min-w-0 rounded-xl border border-[#D1C7BD] bg-white p-4 shadow-sm">
-                   <h3 className="mb-2 text-sm font-bold text-[#322D29]">Resumen de la orden</h3>
-                   <div className="space-y-1 text-xs">
-                     <div className="flex justify-between py-1">
-                       <span className="text-[#6D625B]">Subtotal bruto</span>
-                       <span className="font-mono font-medium text-[#322D29]">{formatCurrency(grossTotal, form.currency)}</span>
-                   </div>
-                     <div className="flex justify-between py-1">
-                       <span className="text-[#6D625B]">Descuentos</span>
-                       <span className="font-mono font-semibold text-red-600">-{formatCurrency(discountTotal, form.currency)}</span>
-                     </div>
-                   <div className="flex justify-between py-1">
-                     <span className="text-[#6D625B]">Neto final</span>
-                     <span className="font-mono font-medium text-[#322D29]">{formatCurrency(netTotal, form.currency)}</span>
-                   </div>
-                   <div className="flex justify-between py-1">
-                        <span className="text-[#6D625B]">IVA</span>
-                        <span className="font-mono font-medium text-[#322D29]">{formatCurrency(taxTotal, form.currency)}</span>
-                   </div>
+              <div className="mt-3 grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1.8fr)_minmax(280px,.9fr)]">
+                <div className="min-w-0 rounded-xl border border-[#D1C7BD] bg-white p-4 shadow-sm">
+                  <h3 className="mb-2 text-sm font-bold text-[#322D29]">Notas de la orden</h3>
+                  <textarea value={form.notes} onChange={e => setForm(p => ({ ...p, notes: e.target.value }))} rows={4} placeholder="Agregar notas adicionales..." className={`${textareaClass} min-h-[112px] bg-white`} />
+                </div>
+                <div className="min-w-0 rounded-xl border border-[#D1C7BD] bg-white p-4 shadow-sm">
+                  <h3 className="mb-2 text-sm font-bold text-[#322D29]">Resumen de la orden</h3>
+                  <div className="space-y-1 text-xs">
+                    <div className="flex justify-between py-1">
+                      <span className="text-[#6D625B]">Subtotal bruto</span>
+                      <span className="font-mono font-medium text-[#322D29]">{formatCurrency(grossTotal, form.currency)}</span>
+                    </div>
+                    <div className="flex justify-between py-1">
+                      <span className="text-[#6D625B]">Descuentos</span>
+                      <span className="font-mono font-semibold text-red-600">-{formatCurrency(discountTotal, form.currency)}</span>
+                    </div>
+                    <div className="flex justify-between py-1">
+                      <span className="text-[#6D625B]">Neto final</span>
+                      <span className="font-mono font-medium text-[#322D29]">{formatCurrency(netTotal, form.currency)}</span>
+                    </div>
+                    <div className="flex justify-between py-1">
+                      <span className="text-[#6D625B]">IVA</span>
+                      <span className="font-mono font-medium text-[#322D29]">{formatCurrency(taxTotal, form.currency)}</span>
+                    </div>
                     <div className="mt-2 flex items-center justify-between rounded-lg border border-[#72383D]/25 bg-[#FAF7F4] px-3 py-2">
-                       <span className="font-bold text-[#322D29]">Total OC</span>
+                      <span className="font-bold text-[#322D29]">Total OC</span>
                       <span className="text-base font-bold font-mono text-[#72383D]">{formatCurrency(grandTotal, form.currency)}</span>
+                    </div>
                   </div>
-                 </div>
-               </div>
-               </div>
-               </section>
-             </div>
-          </fieldset>
-         </form>
-         {confirmSubmitModal}
-       </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </fieldset>
+      </form>
+        { confirmSubmitModal }
+      </div >
     )
   }
 
-   if (view === 'supplier-review' && supplierReview) {
-     return (
-       <PurchaseOrderSupplierReview
-          poId={supplierReview.poId}
-          commercial={supplierReview.commercial}
-          onBack={() => { setSupplierReview(null); setView('list'); setDetail(null); setSelectedPo(null) }}
-          onSaved={() => handleSupplierReviewSaved(supplierReview.poId)}
-          onConfirmed={() => handleSupplierReviewConfirmed(supplierReview.poId, supplierReview.commercial)}
-        />
-     )
-   }
+  if (view === 'supplier-review' && supplierReview) {
+    return (
+      <PurchaseOrderSupplierReview
+        poId={supplierReview.poId}
+        commercial={supplierReview.commercial}
+        onBack={() => { setSupplierReview(null); setView('list'); setDetail(null); setSelectedPo(null) }}
+        onSaved={() => handleSupplierReviewSaved(supplierReview.poId)}
+        onConfirmed={() => handleSupplierReviewConfirmed(supplierReview.poId, supplierReview.commercial)}
+      />
+    )
+  }
 
-   if (view === 'detail' && detail) {
+  if (view === 'detail' && detail) {
     return (
       <div className="flex flex-col h-full overflow-hidden bg-theme-surface animate-in fade-in zoom-in-95 duration-200">
         {message && <div className="shrink-0 bg-theme-accent-hover/10 border-b border-theme-accent/20 px-4 py-2.5 text-sm text-theme-text-accent">{message}</div>}
@@ -3267,8 +3426,8 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
                 <FileSpreadsheet className="w-3.5 h-3.5" /> {downloadingExcel ? 'Excel...' : 'Excel'}
               </button>
               {['ENVIADA_PROVEEDOR', 'CONFIRMADA'].includes(detail.po.status) && <><button onClick={() => void handleDownloadPDF('ORIGINAL_SENT')} disabled={downloadingPdf} className="px-3 py-2 rounded-xl border border-theme-border text-xs text-theme-text-muted disabled:opacity-50">PDF original</button><button onClick={() => void handleDownloadExcel('ORIGINAL_SENT')} disabled={downloadingExcel} className="px-3 py-2 rounded-xl border border-theme-border text-xs text-theme-text-muted disabled:opacity-50">Excel original</button></>}
-               {['BORRADOR', 'EMITIDA', 'PENDIENTE_APROBACION', 'APROBADA', 'ENVIADA_PROVEEDOR', 'CONFIRMADA'].includes(detail.po.status) && (
-                 <button onClick={() => requestCancellation(detail.po as PurchaseOrder)} className="px-4 py-2 rounded-xl border border-red-500/30 text-red-500 hover:bg-red-500/10 text-xs font-semibold transition-colors flex items-center gap-1.5">
+              {['BORRADOR', 'EMITIDA', 'PENDIENTE_APROBACION', 'APROBADA', 'ENVIADA_PROVEEDOR', 'CONFIRMADA'].includes(detail.po.status) && (
+                <button onClick={() => requestCancellation(detail.po as PurchaseOrder)} className="px-4 py-2 rounded-xl border border-red-500/30 text-red-500 hover:bg-red-500/10 text-xs font-semibold transition-colors flex items-center gap-1.5">
                   <Ban className="w-3.5 h-3.5" /> Cancelar
                 </button>
               )}
@@ -3390,13 +3549,13 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
               </div>
             </div>
           </div>
-         </div>
-         {cancellationModal}
-         </div>
-       )
-   }
+        </div>
+        {cancellationModal}
+      </div>
+    )
+  }
 
-   if (view === 'analysis') {
+  if (view === 'analysis') {
     return (
       <div className="flex flex-col h-full overflow-hidden bg-theme-surface">
         <ReplenishmentAnalysisPanel onBack={() => { setView('list'); load() }} />
@@ -3408,291 +3567,291 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
     <div className="relative flex h-full min-w-0 flex-col overflow-hidden bg-[#EFE9E1]">
       <div className="flex flex-1 overflow-hidden">
         <div className={`flex flex-col h-full overflow-hidden transition-all duration-300 ${selectedPo ? "w-full md:w-1/3 lg:w-1/4 border-r border-theme-border" : "w-full"}`}>
-      {message && <div className="shrink-0 bg-theme-accent-hover/10 border-b border-theme-accent/20 px-4 py-2.5 text-sm text-theme-text-accent">{message}</div>}
+          {message && <div className="shrink-0 bg-theme-accent-hover/10 border-b border-theme-accent/20 px-4 py-2.5 text-sm text-theme-text-accent">{message}</div>}
 
-       <div className="shrink-0 flex flex-col gap-2 border-b border-[#D1C7BD] bg-[#EFE9E1] px-3 py-2">
-          <div className="flex items-center gap-1 overflow-x-auto rounded-md border border-[#D1C7BD] bg-white p-1" aria-label="Vista operativa de órdenes de compra">
-            {PURCHASE_ORDER_OPERATIONAL_VIEWS.map(option => (
-             <button
-               key={option.value}
-               type="button"
-               aria-pressed={(filters.operational_view ?? 'PENDING') === option.value}
-               onClick={() => { cancelOperationalViewPrefetch(option.value); selectOperationalView(option.value); setFilters(previous => ({ ...previous, operational_view: option.value, page: 1 })) }}
-               onMouseEnter={() => scheduleOperationalViewPrefetch(option.value)}
-               onMouseLeave={() => cancelOperationalViewPrefetch(option.value)}
-               onFocus={() => scheduleOperationalViewPrefetch(option.value)}
-               onBlur={() => cancelOperationalViewPrefetch(option.value)}
-               className={`whitespace-nowrap rounded px-3 py-1.5 text-xs font-semibold transition-colors ${(filters.operational_view ?? 'PENDING') === option.value ? 'bg-[#72383D] text-white' : 'text-[#6D625B] hover:bg-[#F3EFE9] hover:text-[#322D29]'}`}
-             >
-               {option.label}
-             </button>
-            ))}
-            <div className="ml-auto flex shrink-0 items-center gap-1 border-l border-[#D1C7BD] pl-2 text-[10px] text-[#6D625B]" aria-label="Indicadores de órdenes de compra">
-              {indicatorsLoading && !indicators ? <Loader2 className="h-3 w-3 animate-spin" /> : indicators ? <>
-                <span className="whitespace-nowrap" title="Órdenes pendientes según la vista Pendientes">Pend. <strong className="text-[#322D29]">{indicators.pending_count}</strong></span>
-                <span className="whitespace-nowrap" title="Monto pendiente proporcional por líneas">Saldo <strong className="text-[#322D29]">{formatCurrency(indicators.pending_amount)}</strong></span>
-                <span className="whitespace-nowrap" title="Órdenes con recepción completada en los últimos 30 días">30d OC <strong className="text-[#322D29]">{indicators.received_order_count}</strong></span>
-                <span className="whitespace-nowrap" title="Monto bruto recibido en los últimos 30 días">30d $ <strong className="text-[#322D29]">{formatCurrency(indicators.received_amount)}</strong></span>
-              </> : <span className="whitespace-nowrap text-[#AC9C8D]">Indicadores no disponibles</span>}
-            </div>
-          </div>
-         <div className="flex flex-col md:flex-row items-center gap-2 w-full">
-          <div className="relative flex-1 w-full">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#AC9C8D]" />
-             <input type="text" value={searchInput} onChange={e => setSearchInput(e.target.value)}
-              placeholder="Buscar por N° OC, proveedor..."
-              className="h-8 w-full rounded-md border border-[#D1C7BD] bg-white pl-8 pr-3 text-xs text-[#322D29] placeholder:text-[#AC9C8D] transition-all focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/15" />
-          </div>
-
-           <div className="flex w-full items-center gap-1.5 md:w-auto">
-             <button onClick={() => setShowFilters(!showFilters)} className={`flex h-8 items-center justify-center gap-1.5 rounded-md border px-2.5 text-xs font-semibold transition-all ${showFilters ? 'border-[#72383D]/40 bg-[#72383D]/10 text-[#72383D]' : 'border-[#D1C7BD] bg-[#EFE9E1] text-[#6D625B] hover:bg-[#D1C7BD]/40 hover:text-[#322D29]'}`}>
-               <Filter className="h-3.5 w-3.5" />
-               <span>Filtros</span>
-             </button>
-              <button type="button" onClick={() => void handleDownloadPendingPurchaseOrdersPDF()} disabled={downloadingPendingPdf} className="flex h-8 items-center justify-center gap-1.5 rounded-md border border-[#D1C7BD] bg-[#EFE9E1] px-2.5 text-xs font-semibold text-[#6D625B] transition-all hover:bg-[#D1C7BD]/40 hover:text-[#322D29] disabled:cursor-not-allowed disabled:opacity-50" title="Descargar pendientes">
-                {downloadingPendingPdf ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileDown className="h-3.5 w-3.5" />}
-                <span className="hidden sm:inline">Descargar pendientes</span>
-              </button>
-             <button type="button" onClick={() => { invalidatePurchaseOrderListCache(); void load({ force: true }) }} className="flex h-8 items-center gap-1.5 rounded-md border border-[#D1C7BD] bg-[#EFE9E1] px-2.5 text-xs font-semibold text-[#6D625B] transition-all hover:bg-[#D1C7BD]/40 hover:text-[#322D29]" title="Actualizar listado">
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">Actualizar</span>
-            </button>
-            <button type="button" onClick={resetWidths} className="hidden h-8 rounded-md border border-[#D1C7BD] bg-[#EFE9E1] px-2.5 text-[11px] font-semibold text-[#6D625B] transition-all hover:bg-[#D1C7BD]/40 hover:text-[#322D29] lg:inline-flex lg:items-center">
-              Restablecer anchos
-            </button>
-
-            <button onClick={() => setView('analysis')} className="flex h-8 items-center justify-center gap-1.5 rounded-md border border-[#72383D]/35 px-2.5 text-xs font-semibold text-[#72383D] transition-all hover:bg-[#72383D]/10">
-              <BarChart3 className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Análisis de reposición</span>
-            </button>
-            <button type="button" onClick={() => excelImportInputRef.current?.click()} className="flex h-8 items-center justify-center gap-1.5 rounded-md border border-[#72383D]/35 px-2.5 text-xs font-semibold text-[#72383D] transition-all hover:bg-[#72383D]/10">
-              <FileSpreadsheet className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Crear OC desde archivo</span>
-            </button>
-            <button onClick={() => { resetForm(); setView('form') }} className="ml-auto flex h-8 items-center justify-center gap-1.5 rounded-md bg-[#72383D] px-3 text-xs font-bold text-[#EFE9E1] transition-all hover:bg-[#5D2E32] md:ml-0">
-              <Plus className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Crear OC</span>
-            </button>
-          </div>
-        </div>
-
-        {showFilters && (
-           <div className="border-t border-[#D1C7BD] pt-2 animate-in slide-in-from-top-2 duration-200">
-            <div className="flex items-center justify-between mb-4">
-                 <h4 className="text-[10px] font-bold uppercase tracking-[0.12em] text-[#AC9C8D]">Filtros avanzados</h4>
-               <button onClick={() => { setSearchInput(''); setFilters({ operational_view: 'PENDING', page: 1, pageSize: 50 }); setShowFilters(false) }} className="text-xs font-semibold text-theme-text-accent hover:text-theme-text flex items-center gap-1 transition-colors">
-                <X className="w-3 h-3" /> Limpiar filtros
-              </button>
-            </div>
-            <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-2">
-              <select value={filters.supplier_id ?? ''} onChange={e => setFilters(p => ({ ...p, supplier_id: e.target.value || undefined, page: 1 }))} className="h-9 rounded-lg border border-theme-border bg-theme-surface px-2 text-xs text-theme-text focus:outline-none focus:ring-1 focus:ring-theme-border-accent/40 appearance-none">
-                <option value="" className="bg-white dark:bg-emerald-900">Todos los proveedores</option>
-                {suppliers.filter(s => s.is_active).map(s => <option key={s.id} value={s.id} className="bg-white dark:bg-emerald-900">{s.business_name}</option>)}
-              </select>
-              <select value={filters.status ?? ''} onChange={e => setFilters(p => ({ ...p, status: e.target.value || undefined, page: 1 }))} className="h-9 rounded-lg border border-theme-border bg-theme-surface px-2 text-xs text-theme-text focus:outline-none focus:ring-1 focus:ring-theme-border-accent/40 appearance-none">
-                <option value="" className="bg-white dark:bg-emerald-900">Todos los estados</option>
-                {Object.keys(STATUS_BADGES).map(s => <option key={s} value={s} className="bg-white dark:bg-emerald-900">{statusLabel(s)}</option>)}
-              </select>
-              <select value={filters.po_type ?? ''} onChange={e => setFilters(p => ({ ...p, po_type: e.target.value || undefined, page: 1 }))} className="h-9 rounded-lg border border-theme-border bg-theme-surface px-2 text-xs text-theme-text focus:outline-none focus:ring-1 focus:ring-theme-border-accent/40 appearance-none">
-                <option value="" className="bg-white dark:bg-emerald-900">Todos los tipos</option>
-                <option value="PRODUCTOS" className="bg-white dark:bg-emerald-900">Productos</option>
-                <option value="SERVICIOS" className="bg-white dark:bg-emerald-900">Servicios</option>
-                <option value="MIXTA" className="bg-white dark:bg-emerald-900">Mixta</option>
-              </select>
-              <div className="space-y-1">
-                <label className="text-[10px] text-theme-text-muted/50">Desde</label>
-                <input type="date" value={filters.date_from ?? ''} onChange={e => setFilters(p => ({ ...p, date_from: e.target.value || undefined, page: 1 }))} className="w-full h-9 rounded-lg border border-theme-border bg-theme-surface px-2 text-xs text-theme-text focus:outline-none focus:ring-1 focus:ring-theme-border-accent/40" />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[10px] text-theme-text-muted/50">Hasta</label>
-                <input type="date" value={filters.date_to ?? ''} onChange={e => setFilters(p => ({ ...p, date_to: e.target.value || undefined, page: 1 }))} className="w-full h-9 rounded-lg border border-theme-border bg-theme-surface px-2 text-xs text-theme-text focus:outline-none focus:ring-1 focus:ring-theme-border-accent/40" />
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
-
-      <input ref={excelImportInputRef} type="file" accept=".xlsx,.xls" onChange={handleExcelImportChange} className="hidden" />
-      {excelImportPreview && (
-        <ReplenishmentExcelImportDialog
-          preview={excelImportPreview}
-          loading={excelImportLoading}
-          showAll={showAllExcelImportRows}
-          onShowAllChange={setShowAllExcelImportRows}
-          onClose={() => { setExcelImportPreview(null); setShowAllExcelImportRows(false) }}
-          onPrepare={handlePrepareExcelPurchaseOrder}
-        />
-      )}
-
-      {refreshing && <div role="status" aria-live="polite" className="pointer-events-none absolute left-1/2 top-20 z-50 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-theme-border bg-theme-surface/95 px-3 py-1.5 text-[11px] font-semibold text-theme-text-muted shadow-md">Actualizando...</div>}
-
-       {initialLoading && data.length === 0 ? (
-         <PurchaseOrderTableSkeleton widths={widths} />
-       ) : dataKey !== purchaseOrderListCacheKey(purchaseOrderCacheScope, filters) ? (
-         <PurchaseOrderTableSkeleton widths={widths} />
-       ) : data.length === 0 ? (
-         <div className="p-10 text-center">
-          <p className="text-theme-text-muted/50 text-sm">No hay órdenes de compra.</p>
-        </div>
-      ) : (
-         <div className="min-w-0 flex-1 overflow-x-auto overflow-y-auto overscroll-x-contain bg-white">
-            <table className="min-w-[1080px] w-full table-fixed whitespace-nowrap border-collapse text-sm">
-              <colgroup>{PURCHASE_ORDER_COLUMNS.map(column => <col key={column.id} style={{ width: widths[column.id] ?? column.defaultWidth }} />)}</colgroup>
-              <thead className="sticky top-0 z-10">
-                <tr className="border-b border-[#D1C7BD] bg-[#322D29] text-[9px] font-bold uppercase tracking-[0.08em] text-[#EFE9E1]">
-                  <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-left">N° OC{resizeHandle('correlative')}</th>
-                  <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-left">Fecha{resizeHandle('issueDate')}</th>
-                  <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-left">Proveedor{resizeHandle('supplier')}</th>
-                  <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-left">Solicitante{resizeHandle('requester')}</th>
-                  <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-left">Estado{resizeHandle('status')}</th>
-                  <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-right">Total{resizeHandle('total')}</th>
-                  <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-left">Recepción{resizeHandle('receipt')}</th>
-                  <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-left">Factura{resizeHandle('invoice')}</th>
-                  <th className="sticky right-0 z-20 border-l border-[#AC9C8D]/35 bg-[#322D29] px-2.5 py-2 text-right">Acciones</th>
-                </tr>
-             </thead>
-             <tbody>
-               {data.map(po => (
-                 <tr key={po.id} className={`cursor-pointer border-b border-[#E5DDD4] transition-colors hover:bg-[#F3EFE9] ${selectedPo?.id === po.id ? "bg-[#F5EDEE] border-l-2 border-l-[#72383D]" : "bg-white"}`} onClick={() => openDetail(po)} onDoubleClick={event => { if (!shouldIgnoreOperationalRowDoubleClick(event.target)) openDetail(po) }} onMouseEnter={() => prefetchDetail(po.id)}>
-                    <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5 text-xs font-mono font-semibold tabular-nums text-[#72383D]" title={po.correlative}>{shortCorrelative(po.correlative)}</td>
-                    <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5 text-xs tabular-nums text-[#322D29]" title={formatDate(po.issue_date)}>{formatDate(po.issue_date)}</td>
-                    <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5 text-xs text-[#322D29]" title={po.supplier_name}>{po.supplier_name}</td>
-                    <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5 text-xs text-[#6D625B]" title={po.requester_name}>{po.requester_name}</td>
-                    <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5"><Badge value={po.status} map={STATUS_BADGES} label={purchaseOrderStatusLabel(po)} /></td>
-                    <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5 text-right text-xs font-medium tabular-nums text-[#322D29]" title={formatCurrency(po.grand_total, po.currency)}>{formatCurrency(po.grand_total, po.currency)}</td>
-                   <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5"><Badge value={po.receipt_status} map={RECEIPT_BADGES} /></td>
-                   <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5"><PurchaseOrderInvoiceCell documents={invoiceSummaries[po.id]} loading={invoiceSummariesLoading} onView={() => setInvoiceViewerPo(po)} /></td>
-                    <td className="sticky right-0 z-[5] whitespace-nowrap border-l border-[#D1C7BD] bg-white px-2.5 py-1.5 text-right" onClick={e => e.stopPropagation()}>
-                    <button onClick={() => openDetail(po)} className="p-1.5 rounded-lg hover:bg-theme-text/5 text-theme-text-muted hover:text-theme-text transition-colors" title="Ver detalle">
-                      <Eye className="w-4 h-4" />
-                    </button>
-                    {(po.status === 'BORRADOR' || canEditPurchaseOrder(po)) && (
-                      <button onClick={() => editPO(po)} className="p-1.5 rounded-lg hover:bg-theme-text/5 text-theme-text-muted hover:text-theme-text transition-colors" title="Editar">
-                        <Edit className="w-4 h-4" />
-                      </button>
-                    )}
-                    {['BORRADOR', 'EMITIDA', 'PENDIENTE_APROBACION', 'APROBADA', 'ENVIADA_PROVEEDOR', 'CONFIRMADA'].includes(po.status) && (
-                       <button onClick={() => requestCancellation(po)} className="p-1.5 rounded-lg hover:bg-red-500/10 text-theme-text-muted hover:text-red-500 transition-colors" title="Cancelar">
-                        <Ban className="w-4 h-4" />
-                      </button>
-                    )}
-                    {po.status === 'RECEPCION_PARCIAL' && (
-                      <button onClick={() => requestCloseWithPending(po)} className="p-1.5 rounded-lg hover:bg-theme-text/10 text-theme-text-muted hover:text-theme-text transition-colors" title="Cerrar OC con saldo pendiente">
-                        <Lock className="w-4 h-4" />
-                      </button>
-                    )}
-                  </td>
-                </tr>
+          <div className="shrink-0 flex flex-col gap-2 border-b border-[#D1C7BD] bg-[#EFE9E1] px-3 py-2">
+            <div className="flex items-center gap-1 overflow-x-auto rounded-md border border-[#D1C7BD] bg-white p-1" aria-label="Vista operativa de órdenes de compra">
+              {PURCHASE_ORDER_OPERATIONAL_VIEWS.map(option => (
+                <button
+                  key={option.value}
+                  type="button"
+                  aria-pressed={(filters.operational_view ?? 'PENDING') === option.value}
+                  onClick={() => { cancelOperationalViewPrefetch(option.value); selectOperationalView(option.value); setFilters(previous => ({ ...previous, operational_view: option.value, page: 1 })) }}
+                  onMouseEnter={() => scheduleOperationalViewPrefetch(option.value)}
+                  onMouseLeave={() => cancelOperationalViewPrefetch(option.value)}
+                  onFocus={() => scheduleOperationalViewPrefetch(option.value)}
+                  onBlur={() => cancelOperationalViewPrefetch(option.value)}
+                  className={`whitespace-nowrap rounded px-3 py-1.5 text-xs font-semibold transition-colors ${(filters.operational_view ?? 'PENDING') === option.value ? 'bg-[#72383D] text-white' : 'text-[#6D625B] hover:bg-[#F3EFE9] hover:text-[#322D29]'}`}
+                >
+                  {option.label}
+                </button>
               ))}
-            </tbody>
-          </table>
-      </div>
-      )}
+              <div className="ml-auto flex shrink-0 items-center gap-1 border-l border-[#D1C7BD] pl-2 text-[10px] text-[#6D625B]" aria-label="Indicadores de órdenes de compra">
+                {indicatorsLoading && !indicators ? <Loader2 className="h-3 w-3 animate-spin" /> : indicators ? <>
+                  <span className="whitespace-nowrap" title="Órdenes pendientes según la vista Pendientes">Pend. <strong className="text-[#322D29]">{indicators.pending_count}</strong></span>
+                  <span className="whitespace-nowrap" title="Monto pendiente proporcional por líneas">Saldo <strong className="text-[#322D29]">{formatCurrency(indicators.pending_amount)}</strong></span>
+                  <span className="whitespace-nowrap" title="Órdenes con recepción completada en los últimos 30 días">30d OC <strong className="text-[#322D29]">{indicators.received_order_count}</strong></span>
+                  <span className="whitespace-nowrap" title="Monto bruto recibido en los últimos 30 días">30d $ <strong className="text-[#322D29]">{formatCurrency(indicators.received_amount)}</strong></span>
+                </> : <span className="whitespace-nowrap text-[#AC9C8D]">Indicadores no disponibles</span>}
+              </div>
+            </div>
+            <div className="flex flex-col md:flex-row items-center gap-2 w-full">
+              <div className="relative flex-1 w-full">
+                <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#AC9C8D]" />
+                <input type="text" value={searchInput} onChange={e => setSearchInput(e.target.value)}
+                  placeholder="Buscar por N° OC, proveedor..."
+                  className="h-8 w-full rounded-md border border-[#D1C7BD] bg-white pl-8 pr-3 text-xs text-[#322D29] placeholder:text-[#AC9C8D] transition-all focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/15" />
+              </div>
 
-      {totalPages > 1 && (
-        <div className="shrink-0 flex items-center justify-between text-xs p-3 border-t border-theme-border/60 bg-theme-text/[0.01]">
-          <div className="flex items-center gap-2">
-            <span className="text-theme-text-muted/50">Mostrar</span>
-             <select value={filters.pageSize} onChange={e => setFilters(p => ({ ...p, pageSize: parseInt(e.target.value) as 25 | 50 | 100, page: 1 }))} className="h-8 rounded-lg border border-theme-border bg-theme-text/5 px-2 text-xs text-theme-text focus:outline-none focus:ring-1 focus:ring-theme-border-accent/40">
-              <option value={25} className="bg-white dark:bg-emerald-900">25</option>
-              <option value={50} className="bg-white dark:bg-emerald-900">50</option>
-              <option value={100} className="bg-white dark:bg-emerald-900">100</option>
-            </select>
-            <span className="text-theme-text-muted/50">de {total} registros</span>
+              <div className="flex w-full items-center gap-1.5 md:w-auto">
+                <button onClick={() => setShowFilters(!showFilters)} className={`flex h-8 items-center justify-center gap-1.5 rounded-md border px-2.5 text-xs font-semibold transition-all ${showFilters ? 'border-[#72383D]/40 bg-[#72383D]/10 text-[#72383D]' : 'border-[#D1C7BD] bg-[#EFE9E1] text-[#6D625B] hover:bg-[#D1C7BD]/40 hover:text-[#322D29]'}`}>
+                  <Filter className="h-3.5 w-3.5" />
+                  <span>Filtros</span>
+                </button>
+                <button type="button" onClick={() => void handleDownloadPendingPurchaseOrdersPDF()} disabled={downloadingPendingPdf} className="flex h-8 items-center justify-center gap-1.5 rounded-md border border-[#D1C7BD] bg-[#EFE9E1] px-2.5 text-xs font-semibold text-[#6D625B] transition-all hover:bg-[#D1C7BD]/40 hover:text-[#322D29] disabled:cursor-not-allowed disabled:opacity-50" title="Descargar pendientes">
+                  {downloadingPendingPdf ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileDown className="h-3.5 w-3.5" />}
+                  <span className="hidden sm:inline">Descargar pendientes</span>
+                </button>
+                <button type="button" onClick={() => { invalidatePurchaseOrderListCache(); void load({ force: true }) }} className="flex h-8 items-center gap-1.5 rounded-md border border-[#D1C7BD] bg-[#EFE9E1] px-2.5 text-xs font-semibold text-[#6D625B] transition-all hover:bg-[#D1C7BD]/40 hover:text-[#322D29]" title="Actualizar listado">
+                  <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                  <span className="hidden sm:inline">Actualizar</span>
+                </button>
+                <button type="button" onClick={resetWidths} className="hidden h-8 rounded-md border border-[#D1C7BD] bg-[#EFE9E1] px-2.5 text-[11px] font-semibold text-[#6D625B] transition-all hover:bg-[#D1C7BD]/40 hover:text-[#322D29] lg:inline-flex lg:items-center">
+                  Restablecer anchos
+                </button>
+
+                <button onClick={() => setView('analysis')} className="flex h-8 items-center justify-center gap-1.5 rounded-md border border-[#72383D]/35 px-2.5 text-xs font-semibold text-[#72383D] transition-all hover:bg-[#72383D]/10">
+                  <BarChart3 className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Análisis de reposición</span>
+                </button>
+                <button type="button" onClick={() => excelImportInputRef.current?.click()} className="flex h-8 items-center justify-center gap-1.5 rounded-md border border-[#72383D]/35 px-2.5 text-xs font-semibold text-[#72383D] transition-all hover:bg-[#72383D]/10">
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Crear OC desde archivo</span>
+                </button>
+                <button onClick={() => { resetForm(); setView('form') }} className="ml-auto flex h-8 items-center justify-center gap-1.5 rounded-md bg-[#72383D] px-3 text-xs font-bold text-[#EFE9E1] transition-all hover:bg-[#5D2E32] md:ml-0">
+                  <Plus className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Crear OC</span>
+                </button>
+              </div>
+            </div>
+
+            {showFilters && (
+              <div className="border-t border-[#D1C7BD] pt-2 animate-in slide-in-from-top-2 duration-200">
+                <div className="flex items-center justify-between mb-4">
+                  <h4 className="text-[10px] font-bold uppercase tracking-[0.12em] text-[#AC9C8D]">Filtros avanzados</h4>
+                  <button onClick={() => { setSearchInput(''); setFilters({ operational_view: 'PENDING', page: 1, pageSize: 50 }); setShowFilters(false) }} className="text-xs font-semibold text-theme-text-accent hover:text-theme-text flex items-center gap-1 transition-colors">
+                    <X className="w-3 h-3" /> Limpiar filtros
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-2">
+                  <select value={filters.supplier_id ?? ''} onChange={e => setFilters(p => ({ ...p, supplier_id: e.target.value || undefined, page: 1 }))} className="h-9 rounded-lg border border-theme-border bg-theme-surface px-2 text-xs text-theme-text focus:outline-none focus:ring-1 focus:ring-theme-border-accent/40 appearance-none">
+                    <option value="" className="bg-white dark:bg-emerald-900">Todos los proveedores</option>
+                    {suppliers.filter(s => s.is_active).map(s => <option key={s.id} value={s.id} className="bg-white dark:bg-emerald-900">{s.business_name}</option>)}
+                  </select>
+                  <select value={filters.status ?? ''} onChange={e => setFilters(p => ({ ...p, status: e.target.value || undefined, page: 1 }))} className="h-9 rounded-lg border border-theme-border bg-theme-surface px-2 text-xs text-theme-text focus:outline-none focus:ring-1 focus:ring-theme-border-accent/40 appearance-none">
+                    <option value="" className="bg-white dark:bg-emerald-900">Todos los estados</option>
+                    {Object.keys(STATUS_BADGES).map(s => <option key={s} value={s} className="bg-white dark:bg-emerald-900">{statusLabel(s)}</option>)}
+                  </select>
+                  <select value={filters.po_type ?? ''} onChange={e => setFilters(p => ({ ...p, po_type: e.target.value || undefined, page: 1 }))} className="h-9 rounded-lg border border-theme-border bg-theme-surface px-2 text-xs text-theme-text focus:outline-none focus:ring-1 focus:ring-theme-border-accent/40 appearance-none">
+                    <option value="" className="bg-white dark:bg-emerald-900">Todos los tipos</option>
+                    <option value="PRODUCTOS" className="bg-white dark:bg-emerald-900">Productos</option>
+                    <option value="SERVICIOS" className="bg-white dark:bg-emerald-900">Servicios</option>
+                    <option value="MIXTA" className="bg-white dark:bg-emerald-900">Mixta</option>
+                  </select>
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-theme-text-muted/50">Desde</label>
+                    <input type="date" value={filters.date_from ?? ''} onChange={e => setFilters(p => ({ ...p, date_from: e.target.value || undefined, page: 1 }))} className="w-full h-9 rounded-lg border border-theme-border bg-theme-surface px-2 text-xs text-theme-text focus:outline-none focus:ring-1 focus:ring-theme-border-accent/40" />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-theme-text-muted/50">Hasta</label>
+                    <input type="date" value={filters.date_to ?? ''} onChange={e => setFilters(p => ({ ...p, date_to: e.target.value || undefined, page: 1 }))} className="w-full h-9 rounded-lg border border-theme-border bg-theme-surface px-2 text-xs text-theme-text focus:outline-none focus:ring-1 focus:ring-theme-border-accent/40" />
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
-          <div className="flex items-center gap-2">
-            <button disabled={(filters.page ?? 1) <= 1} onClick={() => setFilters(p => ({ ...p, page: (p.page ?? 1) - 1 }))} className="px-3 py-1.5 rounded-lg border border-theme-border text-theme-text-muted/70 hover:text-theme-text disabled:opacity-30 disabled:cursor-not-allowed">Anterior</button>
-            <span className="text-theme-text-muted/50">Pág. {filters.page ?? 1} de {totalPages}</span>
-            <button disabled={(filters.page ?? 1) >= totalPages} onClick={() => setFilters(p => ({ ...p, page: (p.page ?? 1) + 1 }))} className="px-3 py-1.5 rounded-lg border border-theme-border text-theme-text-muted/70 hover:text-theme-text disabled:opacity-30 disabled:cursor-not-allowed">Siguiente</button>
-          </div>
+
+          <input ref={excelImportInputRef} type="file" accept=".xlsx,.xls" onChange={handleExcelImportChange} className="hidden" />
+          {excelImportPreview && (
+            <ReplenishmentExcelImportDialog
+              preview={excelImportPreview}
+              loading={excelImportLoading}
+              showAll={showAllExcelImportRows}
+              onShowAllChange={setShowAllExcelImportRows}
+              onClose={() => { setExcelImportPreview(null); setShowAllExcelImportRows(false) }}
+              onPrepare={handlePrepareExcelPurchaseOrder}
+            />
+          )}
+
+          {refreshing && <div role="status" aria-live="polite" className="pointer-events-none absolute left-1/2 top-20 z-50 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-theme-border bg-theme-surface/95 px-3 py-1.5 text-[11px] font-semibold text-theme-text-muted shadow-md">Actualizando...</div>}
+
+          {initialLoading && data.length === 0 ? (
+            <PurchaseOrderTableSkeleton widths={widths} />
+          ) : dataKey !== purchaseOrderListCacheKey(purchaseOrderCacheScope, filters) ? (
+            <PurchaseOrderTableSkeleton widths={widths} />
+          ) : data.length === 0 ? (
+            <div className="p-10 text-center">
+              <p className="text-theme-text-muted/50 text-sm">No hay órdenes de compra.</p>
+            </div>
+          ) : (
+            <div className="min-w-0 flex-1 overflow-x-auto overflow-y-auto overscroll-x-contain bg-white">
+              <table className="min-w-[1080px] w-full table-fixed whitespace-nowrap border-collapse text-sm">
+                <colgroup>{PURCHASE_ORDER_COLUMNS.map(column => <col key={column.id} style={{ width: widths[column.id] ?? column.defaultWidth }} />)}</colgroup>
+                <thead className="sticky top-0 z-10">
+                  <tr className="border-b border-[#D1C7BD] bg-[#322D29] text-[9px] font-bold uppercase tracking-[0.08em] text-[#EFE9E1]">
+                    <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-left">N° OC{resizeHandle('correlative')}</th>
+                    <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-left">Fecha{resizeHandle('issueDate')}</th>
+                    <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-left">Proveedor{resizeHandle('supplier')}</th>
+                    <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-left">Solicitante{resizeHandle('requester')}</th>
+                    <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-left">Estado{resizeHandle('status')}</th>
+                    <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-right">Total{resizeHandle('total')}</th>
+                    <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-left">Recepción{resizeHandle('receipt')}</th>
+                    <th className="relative border-r border-[#AC9C8D]/35 px-2.5 py-2 text-left">Factura{resizeHandle('invoice')}</th>
+                    <th className="sticky right-0 z-20 border-l border-[#AC9C8D]/35 bg-[#322D29] px-2.5 py-2 text-right">Acciones</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.map(po => (
+                    <tr key={po.id} className={`cursor-pointer border-b border-[#E5DDD4] transition-colors hover:bg-[#F3EFE9] ${selectedPo?.id === po.id ? "bg-[#F5EDEE] border-l-2 border-l-[#72383D]" : "bg-white"}`} onClick={() => openDetail(po)} onDoubleClick={event => { if (!shouldIgnoreOperationalRowDoubleClick(event.target)) openDetail(po) }} onMouseEnter={() => prefetchDetail(po.id)}>
+                      <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5 text-xs font-mono font-semibold tabular-nums text-[#72383D]" title={po.correlative}>{shortCorrelative(po.correlative)}</td>
+                      <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5 text-xs tabular-nums text-[#322D29]" title={formatDate(po.issue_date)}>{formatDate(po.issue_date)}</td>
+                      <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5 text-xs text-[#322D29]" title={po.supplier_name}>{po.supplier_name}</td>
+                      <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5 text-xs text-[#6D625B]" title={po.requester_name}>{po.requester_name}</td>
+                      <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5"><Badge value={po.status} map={STATUS_BADGES} label={purchaseOrderStatusLabel(po)} /></td>
+                      <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5 text-right text-xs font-medium tabular-nums text-[#322D29]" title={formatCurrency(po.grand_total, po.currency)}>{formatCurrency(po.grand_total, po.currency)}</td>
+                      <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5"><Badge value={po.receipt_status} map={RECEIPT_BADGES} /></td>
+                      <td className="border-r border-[#E5DDD4] truncate px-2.5 py-1.5"><PurchaseOrderInvoiceCell documents={invoiceSummaries[po.id]} loading={invoiceSummariesLoading} onView={() => setInvoiceViewerPo(po)} /></td>
+                      <td className="sticky right-0 z-[5] whitespace-nowrap border-l border-[#D1C7BD] bg-white px-2.5 py-1.5 text-right" onClick={e => e.stopPropagation()}>
+                        <button onClick={() => openDetail(po)} className="p-1.5 rounded-lg hover:bg-theme-text/5 text-theme-text-muted hover:text-theme-text transition-colors" title="Ver detalle">
+                          <Eye className="w-4 h-4" />
+                        </button>
+                        {(po.status === 'BORRADOR' || canEditPurchaseOrder(po)) && (
+                          <button onClick={() => editPO(po)} className="p-1.5 rounded-lg hover:bg-theme-text/5 text-theme-text-muted hover:text-theme-text transition-colors" title="Editar">
+                            <Edit className="w-4 h-4" />
+                          </button>
+                        )}
+                        {['BORRADOR', 'EMITIDA', 'PENDIENTE_APROBACION', 'APROBADA', 'ENVIADA_PROVEEDOR', 'CONFIRMADA'].includes(po.status) && (
+                          <button onClick={() => requestCancellation(po)} className="p-1.5 rounded-lg hover:bg-red-500/10 text-theme-text-muted hover:text-red-500 transition-colors" title="Cancelar">
+                            <Ban className="w-4 h-4" />
+                          </button>
+                        )}
+                        {po.status === 'RECEPCION_PARCIAL' && (
+                          <button onClick={() => requestCloseWithPending(po)} className="p-1.5 rounded-lg hover:bg-theme-text/10 text-theme-text-muted hover:text-theme-text transition-colors" title="Cerrar OC con saldo pendiente">
+                            <Lock className="w-4 h-4" />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {totalPages > 1 && (
+            <div className="shrink-0 flex items-center justify-between text-xs p-3 border-t border-theme-border/60 bg-theme-text/[0.01]">
+              <div className="flex items-center gap-2">
+                <span className="text-theme-text-muted/50">Mostrar</span>
+                <select value={filters.pageSize} onChange={e => setFilters(p => ({ ...p, pageSize: parseInt(e.target.value) as 25 | 50 | 100, page: 1 }))} className="h-8 rounded-lg border border-theme-border bg-theme-text/5 px-2 text-xs text-theme-text focus:outline-none focus:ring-1 focus:ring-theme-border-accent/40">
+                  <option value={25} className="bg-white dark:bg-emerald-900">25</option>
+                  <option value={50} className="bg-white dark:bg-emerald-900">50</option>
+                  <option value={100} className="bg-white dark:bg-emerald-900">100</option>
+                </select>
+                <span className="text-theme-text-muted/50">de {total} registros</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button disabled={(filters.page ?? 1) <= 1} onClick={() => setFilters(p => ({ ...p, page: (p.page ?? 1) - 1 }))} className="px-3 py-1.5 rounded-lg border border-theme-border text-theme-text-muted/70 hover:text-theme-text disabled:opacity-30 disabled:cursor-not-allowed">Anterior</button>
+                <span className="text-theme-text-muted/50">Pág. {filters.page ?? 1} de {totalPages}</span>
+                <button disabled={(filters.page ?? 1) >= totalPages} onClick={() => setFilters(p => ({ ...p, page: (p.page ?? 1) + 1 }))} className="px-3 py-1.5 rounded-lg border border-theme-border text-theme-text-muted/70 hover:text-theme-text disabled:opacity-30 disabled:cursor-not-allowed">Siguiente</button>
+              </div>
+            </div>
+          )}
         </div>
-      )}
-        </div>
-        
+
         {selectedPo && (
           <div className="hidden md:flex flex-col flex-1 bg-theme-surface animate-in slide-in-from-right-4 duration-300 overflow-hidden">
-             <div className="flex items-center justify-between gap-4 px-5 py-3 bg-theme-text/[0.02] border-b border-theme-border/70 shrink-0">
-               <div className="flex items-center gap-3">
-                 <div className="w-7 h-7 rounded-lg bg-theme-accent/10 flex items-center justify-center shrink-0"><PackageOpen className="w-4 h-4 text-theme-accent" /></div>
-                 <div>
-                   <div className="flex items-center gap-2"><span className="font-mono text-sm font-bold text-theme-accent">{selectedPo.correlative}</span><Badge value={selectedPo.status} map={STATUS_BADGES} label={purchaseOrderStatusLabel(selectedPo)} /></div>
-                    <p className="text-xs text-theme-text-muted truncate">{selectedPo.supplier_name}</p>
-                  </div>
-               </div>
-               <div className="flex items-center gap-2 shrink-0">
-                 <button onClick={() => setSelectedPo(null)} className="p-1.5 rounded-lg hover:bg-theme-text/10 text-theme-text-muted transition-colors"><X className="w-3.5 h-3.5" /></button>
-               </div>
-             </div>
-             <div className="flex-1 overflow-auto p-6 lg:p-8">
-               {detail ? (
-                  <div className="space-y-8">
-                    {detail.po.status === 'CONFIRMADA' && detail.po.commercial_managed && detail.po.commercial_receipt_enabled === false && <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-700">La recepción de órdenes comerciales aún no está disponible.</div>}
-                    <div className="flex gap-2">
-                       <button onClick={() => void handleDownloadPDF()} disabled={downloadingPdf} className="px-4 py-2 rounded-xl border border-theme-border text-xs text-theme-text-muted hover:text-theme-text hover:bg-theme-text/5 transition-colors font-semibold flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50"><Download className="w-3.5 h-3.5" /> {downloadingPdf ? 'PDF...' : 'PDF'}</button>
-                        <button onClick={() => void handleDownloadExcel()} disabled={downloadingExcel} className="px-4 py-2 rounded-xl border border-theme-border text-xs text-theme-text-muted hover:text-theme-text hover:bg-theme-text/5 transition-colors font-semibold flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50"><FileSpreadsheet className="w-3.5 h-3.5" /> {downloadingExcel ? 'Excel...' : 'Excel'}</button>
-                       {['ENVIADA_PROVEEDOR', 'CONFIRMADA'].includes(detail.po.status) && <><button onClick={() => void handleDownloadPDF('ORIGINAL_SENT')} disabled={downloadingPdf} className="px-3 py-2 rounded-xl border border-theme-border text-xs text-theme-text-muted disabled:opacity-50">PDF original</button><button onClick={() => void handleDownloadExcel('ORIGINAL_SENT')} disabled={downloadingExcel} className="px-3 py-2 rounded-xl border border-theme-border text-xs text-theme-text-muted disabled:opacity-50">Excel original</button></>}
-                       {canEditPurchaseOrder(detail.po as PurchaseOrder) && (
-                         <button onClick={() => editPO(detail.po as PurchaseOrder)} className="px-4 py-2 rounded-xl border border-[#72383D]/35 text-[#72383D] hover:bg-[#72383D]/10 text-xs font-semibold transition-colors flex items-center gap-1.5">
-                           <Edit className="w-3.5 h-3.5" /> Editar OC
-                         </button>
-                       )}
-                      {detail.po.status === 'EMITIDA' && <button onClick={() => void handleMarkSentToSupplier(detail.po.id)} disabled={isMarkingSent || detail.po.commercial_managed == null} title={detail.po.commercial_managed == null ? 'No se pudo verificar la configuración comercial' : undefined} className="px-4 py-2 rounded-xl border border-[#72383D]/35 text-[#72383D] hover:bg-[#72383D]/10 text-xs font-semibold transition-colors flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50">{isMarkingSent ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}{isMarkingSent ? 'Marcando...' : 'Marcar enviada al proveedor'}</button>}
-                       {detail.po.status === 'ENVIADA_PROVEEDOR' && <button onClick={() => openSupplierReview(detail.po.id)} disabled={detail.po.commercial_managed == null} title={detail.po.commercial_managed == null ? 'No se pudo verificar la configuración comercial' : undefined} className="px-4 py-2 rounded-xl bg-[#72383D] text-[#EFE9E1] hover:bg-[#5D2E32] text-xs font-semibold transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"><ClipboardCheck className="w-3.5 h-3.5" /> Revisar confirmación</button>}
-                       {detail.po.status === 'RECEPCION_PARCIAL' && <button onClick={() => requestCloseWithPending(detail.po as PurchaseOrder)} className="px-4 py-2 rounded-xl border border-theme-border text-xs text-theme-text-muted hover:text-theme-text hover:bg-theme-text/5 transition-colors font-semibold flex items-center gap-1.5"><Lock className="w-3.5 h-3.5" /> Cerrar OC</button>}
-                       {['BORRADOR', 'EMITIDA', 'PENDIENTE_APROBACION', 'APROBADA', 'ENVIADA_PROVEEDOR', 'CONFIRMADA'].includes(detail.po.status) && <button onClick={() => requestCancellation(detail.po as PurchaseOrder)} className="px-4 py-2 rounded-xl border border-red-500/30 text-red-500 hover:bg-red-500/10 text-xs font-semibold transition-colors flex items-center gap-1.5"><Ban className="w-3.5 h-3.5" /> Anular</button>}
-                    </div>
-                   {detail.po.status === 'CERRADA' && detail.po.closed_with_pending && (
-                     <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-700 dark:text-amber-200">
-                       <p className="font-semibold">Cerrada con saldo pendiente</p>
-                       {detail.po.closure_reason && <p className="mt-1">Motivo: {detail.po.closure_reason}</p>}
-                       {detail.po.closed_at && <p className="mt-1 opacity-80">Cerrada el {formatDate(detail.po.closed_at)}</p>}
-                     </div>
-                   )}
-                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-x-6 gap-y-5">
-                     <div><p className="text-xs text-theme-text-muted/70 mb-0.5">Fecha emisión</p><p className="text-sm text-theme-text">{formatDate(selectedPo.issue_date)}</p></div>
-                     <div><p className="text-xs text-theme-text-muted/70 mb-0.5">Total Neto</p><p className="text-sm text-theme-text">{formatCurrency(selectedPo.net_total, selectedPo.currency)}</p></div>
-                     <div><p className="text-xs text-theme-text-muted/70 mb-0.5">Total IVA</p><p className="text-sm text-theme-text">{formatCurrency(selectedPo.tax_total, selectedPo.currency)}</p></div>
-                     <div><p className="text-xs text-theme-text-muted/70 mb-0.5">Total Compra</p><p className="text-sm text-theme-text font-bold">{formatCurrency(selectedPo.grand_total, selectedPo.currency)}</p></div>
-                     <div><p className="text-xs text-theme-text-muted/70 mb-0.5">Bodega destino</p><p className="text-sm text-theme-text">{selectedPo.warehouse_name || "—"}</p></div>
-                   </div>
-                   <h3 className="text-sm font-bold text-theme-text mb-4 mt-8">Líneas de la orden</h3>
-                   <div className="overflow-x-auto rounded-xl border border-theme-border">
-                      <table className="w-full text-sm">
-                        <thead><tr className="border-b border-theme-border text-xs text-theme-text-muted/70 uppercase tracking-wider"><th className="text-left py-3 px-4">Producto/Servicio</th><th className="text-right py-3 px-4">Cantidad</th>{detail.po.commercial_managed && detail.po.status === 'CONFIRMADA' && <><th className="text-left py-3 px-4">Presentación</th><th className="text-right py-3 px-4">Cantidad comercial</th><th className="text-right py-3 px-4">Precio unitario</th><th className="text-right py-3 px-4">Precio comercial</th><th className="text-right py-3 px-4">Descuento</th><th className="text-right py-3 px-4">IVA</th></>}<th className="text-right py-3 px-4">Total</th></tr></thead>
-                       <tbody>
-                         {detail.items.map(it => (
-                           <tr key={it.id} className="border-b border-theme-border hover:bg-theme-text/5 transition-colors">
-                             <td className="py-3 px-4 text-xs text-theme-text">{it.product_description}</td>
-                              <td className="py-3 px-4 text-xs text-theme-text text-right">{it.quantity}</td>
-                              {detail.po.commercial_managed && detail.po.status === 'CONFIRMADA' && <><td className="py-3 px-4 text-xs">{it.purchase_unit_factor_snapshot != null ? `${it.purchase_unit_snapshot || 'Unidad'} de ${it.purchase_unit_factor_snapshot} unidades` : '—'}</td><td className="py-3 px-4 text-xs text-right">{it.purchase_unit_factor_snapshot ? convertedDisplay(String(it.quantity), it.purchase_unit_factor_snapshot, 'divide') : '—'}</td><td className="py-3 px-4 text-xs text-right">{Number(it.unit_price).toLocaleString('es-CL', { maximumFractionDigits: 4 })}</td><td className="py-3 px-4 text-xs text-right">{it.commercial_unit_price_snapshot != null ? Number(it.commercial_unit_price_snapshot).toLocaleString('es-CL', { maximumFractionDigits: 4 }) : '—'}</td><td className="py-3 px-4 text-xs text-right">{it.discount_percent > 0 ? `${it.discount_percent}%` : (it.discount_unit_amount ?? 0) > 0 ? `${it.discount_unit_amount}/u` : '—'}</td><td className="py-3 px-4 text-xs text-right">{it.tax_rate}%</td></>}
-                             <td className="py-3 px-4 text-xs text-theme-text font-semibold text-right">{formatCurrency(it.line_total, detail.po.currency)}</td>
-                           </tr>
-                         ))}
-                       </tbody>
-                     </table>
-                   </div>
-                 </div>
-               ) : (
-                 <div className="animate-pulse flex flex-col items-center justify-center h-40">
-                   <div className="w-8 h-8 border-4 border-theme-text/10 border-t-theme-accent rounded-full animate-spin mb-4" />
-                   <p className="text-sm font-medium text-theme-text-muted">Cargando detalle de orden de compra...</p>
-                 </div>
-                )}
+            <div className="flex items-center justify-between gap-4 px-5 py-3 bg-theme-text/[0.02] border-b border-theme-border/70 shrink-0">
+              <div className="flex items-center gap-3">
+                <div className="w-7 h-7 rounded-lg bg-theme-accent/10 flex items-center justify-center shrink-0"><PackageOpen className="w-4 h-4 text-theme-accent" /></div>
+                <div>
+                  <div className="flex items-center gap-2"><span className="font-mono text-sm font-bold text-theme-accent">{selectedPo.correlative}</span><Badge value={selectedPo.status} map={STATUS_BADGES} label={purchaseOrderStatusLabel(selectedPo)} /></div>
+                  <p className="text-xs text-theme-text-muted truncate">{selectedPo.supplier_name}</p>
+                </div>
               </div>
-           </div>
-         )}
-       </div>
-
-        {cancellationModal}
-        {invoiceViewerPo && (
-          <PurchaseOrderInvoiceViewerModal
-            correlative={invoiceViewerPo.correlative}
-            supplierName={invoiceViewerPo.supplier_name}
-            documents={invoiceSummaries[invoiceViewerPo.id] ?? []}
-            onClose={() => setInvoiceViewerPo(null)}
-          />
+              <div className="flex items-center gap-2 shrink-0">
+                <button onClick={() => setSelectedPo(null)} className="p-1.5 rounded-lg hover:bg-theme-text/10 text-theme-text-muted transition-colors"><X className="w-3.5 h-3.5" /></button>
+              </div>
+            </div>
+            <div className="flex-1 overflow-auto p-6 lg:p-8">
+              {detail ? (
+                <div className="space-y-8">
+                  {detail.po.status === 'CONFIRMADA' && detail.po.commercial_managed && detail.po.commercial_receipt_enabled === false && <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-700">La recepción de órdenes comerciales aún no está disponible.</div>}
+                  <div className="flex gap-2">
+                    <button onClick={() => void handleDownloadPDF()} disabled={downloadingPdf} className="px-4 py-2 rounded-xl border border-theme-border text-xs text-theme-text-muted hover:text-theme-text hover:bg-theme-text/5 transition-colors font-semibold flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50"><Download className="w-3.5 h-3.5" /> {downloadingPdf ? 'PDF...' : 'PDF'}</button>
+                    <button onClick={() => void handleDownloadExcel()} disabled={downloadingExcel} className="px-4 py-2 rounded-xl border border-theme-border text-xs text-theme-text-muted hover:text-theme-text hover:bg-theme-text/5 transition-colors font-semibold flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50"><FileSpreadsheet className="w-3.5 h-3.5" /> {downloadingExcel ? 'Excel...' : 'Excel'}</button>
+                    {['ENVIADA_PROVEEDOR', 'CONFIRMADA'].includes(detail.po.status) && <><button onClick={() => void handleDownloadPDF('ORIGINAL_SENT')} disabled={downloadingPdf} className="px-3 py-2 rounded-xl border border-theme-border text-xs text-theme-text-muted disabled:opacity-50">PDF original</button><button onClick={() => void handleDownloadExcel('ORIGINAL_SENT')} disabled={downloadingExcel} className="px-3 py-2 rounded-xl border border-theme-border text-xs text-theme-text-muted disabled:opacity-50">Excel original</button></>}
+                    {canEditPurchaseOrder(detail.po as PurchaseOrder) && (
+                      <button onClick={() => editPO(detail.po as PurchaseOrder)} className="px-4 py-2 rounded-xl border border-[#72383D]/35 text-[#72383D] hover:bg-[#72383D]/10 text-xs font-semibold transition-colors flex items-center gap-1.5">
+                        <Edit className="w-3.5 h-3.5" /> Editar OC
+                      </button>
+                    )}
+                    {detail.po.status === 'EMITIDA' && <button onClick={() => void handleMarkSentToSupplier(detail.po.id)} disabled={isMarkingSent || detail.po.commercial_managed == null} title={detail.po.commercial_managed == null ? 'No se pudo verificar la configuración comercial' : undefined} className="px-4 py-2 rounded-xl border border-[#72383D]/35 text-[#72383D] hover:bg-[#72383D]/10 text-xs font-semibold transition-colors flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50">{isMarkingSent ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}{isMarkingSent ? 'Marcando...' : 'Marcar enviada al proveedor'}</button>}
+                    {detail.po.status === 'ENVIADA_PROVEEDOR' && <button onClick={() => openSupplierReview(detail.po.id)} disabled={detail.po.commercial_managed == null} title={detail.po.commercial_managed == null ? 'No se pudo verificar la configuración comercial' : undefined} className="px-4 py-2 rounded-xl bg-[#72383D] text-[#EFE9E1] hover:bg-[#5D2E32] text-xs font-semibold transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"><ClipboardCheck className="w-3.5 h-3.5" /> Revisar confirmación</button>}
+                    {detail.po.status === 'RECEPCION_PARCIAL' && <button onClick={() => requestCloseWithPending(detail.po as PurchaseOrder)} className="px-4 py-2 rounded-xl border border-theme-border text-xs text-theme-text-muted hover:text-theme-text hover:bg-theme-text/5 transition-colors font-semibold flex items-center gap-1.5"><Lock className="w-3.5 h-3.5" /> Cerrar OC</button>}
+                    {['BORRADOR', 'EMITIDA', 'PENDIENTE_APROBACION', 'APROBADA', 'ENVIADA_PROVEEDOR', 'CONFIRMADA'].includes(detail.po.status) && <button onClick={() => requestCancellation(detail.po as PurchaseOrder)} className="px-4 py-2 rounded-xl border border-red-500/30 text-red-500 hover:bg-red-500/10 text-xs font-semibold transition-colors flex items-center gap-1.5"><Ban className="w-3.5 h-3.5" /> Anular</button>}
+                  </div>
+                  {detail.po.status === 'CERRADA' && detail.po.closed_with_pending && (
+                    <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-700 dark:text-amber-200">
+                      <p className="font-semibold">Cerrada con saldo pendiente</p>
+                      {detail.po.closure_reason && <p className="mt-1">Motivo: {detail.po.closure_reason}</p>}
+                      {detail.po.closed_at && <p className="mt-1 opacity-80">Cerrada el {formatDate(detail.po.closed_at)}</p>}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-x-6 gap-y-5">
+                    <div><p className="text-xs text-theme-text-muted/70 mb-0.5">Fecha emisión</p><p className="text-sm text-theme-text">{formatDate(selectedPo.issue_date)}</p></div>
+                    <div><p className="text-xs text-theme-text-muted/70 mb-0.5">Total Neto</p><p className="text-sm text-theme-text">{formatCurrency(selectedPo.net_total, selectedPo.currency)}</p></div>
+                    <div><p className="text-xs text-theme-text-muted/70 mb-0.5">Total IVA</p><p className="text-sm text-theme-text">{formatCurrency(selectedPo.tax_total, selectedPo.currency)}</p></div>
+                    <div><p className="text-xs text-theme-text-muted/70 mb-0.5">Total Compra</p><p className="text-sm text-theme-text font-bold">{formatCurrency(selectedPo.grand_total, selectedPo.currency)}</p></div>
+                    <div><p className="text-xs text-theme-text-muted/70 mb-0.5">Bodega destino</p><p className="text-sm text-theme-text">{selectedPo.warehouse_name || "—"}</p></div>
+                  </div>
+                  <h3 className="text-sm font-bold text-theme-text mb-4 mt-8">Líneas de la orden</h3>
+                  <div className="overflow-x-auto rounded-xl border border-theme-border">
+                    <table className="w-full text-sm">
+                      <thead><tr className="border-b border-theme-border text-xs text-theme-text-muted/70 uppercase tracking-wider"><th className="text-left py-3 px-4">Producto/Servicio</th><th className="text-right py-3 px-4">Cantidad</th>{detail.po.commercial_managed && detail.po.status === 'CONFIRMADA' && <><th className="text-left py-3 px-4">Presentación</th><th className="text-right py-3 px-4">Cantidad comercial</th><th className="text-right py-3 px-4">Precio unitario</th><th className="text-right py-3 px-4">Precio comercial</th><th className="text-right py-3 px-4">Descuento</th><th className="text-right py-3 px-4">IVA</th></>}<th className="text-right py-3 px-4">Total</th></tr></thead>
+                      <tbody>
+                        {detail.items.map(it => (
+                          <tr key={it.id} className="border-b border-theme-border hover:bg-theme-text/5 transition-colors">
+                            <td className="py-3 px-4 text-xs text-theme-text">{it.product_description}</td>
+                            <td className="py-3 px-4 text-xs text-theme-text text-right">{it.quantity}</td>
+                            {detail.po.commercial_managed && detail.po.status === 'CONFIRMADA' && <><td className="py-3 px-4 text-xs">{it.purchase_unit_factor_snapshot != null ? `${it.purchase_unit_snapshot || 'Unidad'} de ${it.purchase_unit_factor_snapshot} unidades` : '—'}</td><td className="py-3 px-4 text-xs text-right">{it.purchase_unit_factor_snapshot ? convertedDisplay(String(it.quantity), it.purchase_unit_factor_snapshot, 'divide') : '—'}</td><td className="py-3 px-4 text-xs text-right">{Number(it.unit_price).toLocaleString('es-CL', { maximumFractionDigits: 4 })}</td><td className="py-3 px-4 text-xs text-right">{it.commercial_unit_price_snapshot != null ? Number(it.commercial_unit_price_snapshot).toLocaleString('es-CL', { maximumFractionDigits: 4 }) : '—'}</td><td className="py-3 px-4 text-xs text-right">{it.discount_percent > 0 ? `${it.discount_percent}%` : (it.discount_unit_amount ?? 0) > 0 ? `${it.discount_unit_amount}/u` : '—'}</td><td className="py-3 px-4 text-xs text-right">{it.tax_rate}%</td></>}
+                            <td className="py-3 px-4 text-xs text-theme-text font-semibold text-right">{formatCurrency(it.line_total, detail.po.currency)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ) : (
+                <div className="animate-pulse flex flex-col items-center justify-center h-40">
+                  <div className="w-8 h-8 border-4 border-theme-text/10 border-t-theme-accent rounded-full animate-spin mb-4" />
+                  <p className="text-sm font-medium text-theme-text-muted">Cargando detalle de orden de compra...</p>
+                </div>
+              )}
+            </div>
+          </div>
         )}
-        {closePendingPo && (
+      </div>
+
+      {cancellationModal}
+      {invoiceViewerPo && (
+        <PurchaseOrderInvoiceViewerModal
+          correlative={invoiceViewerPo.correlative}
+          supplierName={invoiceViewerPo.supplier_name}
+          documents={invoiceSummaries[invoiceViewerPo.id] ?? []}
+          onClose={() => setInvoiceViewerPo(null)}
+        />
+      )}
+      {closePendingPo && (
         <div className="fixed inset-0 z-[1300] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Cerrar orden de compra con saldo pendiente">
           <div className="w-full max-w-lg rounded-2xl border border-theme-border bg-theme-surface p-5 shadow-xl">
             <div className="flex items-start justify-between gap-4">
