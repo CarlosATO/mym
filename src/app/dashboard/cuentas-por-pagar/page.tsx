@@ -32,6 +32,7 @@ export default async function CuentasPorPagarPage() {
       report={reconciliationResult.data}
       financialByKey={reconciliationResult.financialByKey}
       financialCounts={reconciliationResult.financialCounts}
+      initialSyncStatus={reconciliationResult.syncStatus}
     />
   )
 }

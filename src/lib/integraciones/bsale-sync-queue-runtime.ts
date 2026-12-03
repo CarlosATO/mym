@@ -1053,6 +1053,18 @@ export function ensureBsaleSyncQueueRuntimeRegistered(): BsaleSyncQueueManager {
   manager.registerExecutor('INCIDENT_SYNC', executeReconciledCardSync)
   manager.registerExecutor('AUDIT_SYNC', executeReconciledCardSync)
 
+  manager.registerExecutor('CXP_THIRD_PARTY_DOCUMENTS_SYNC', async (request) => {
+    await assertQueuedScopeAndUserAuthorization({
+      companyId: request.companyId,
+      requestedBy: request.requestedBy,
+      requireUser: request.triggerType === 'MANUAL' && Boolean(request.requestedBy),
+    })
+    const { executeCxpThirdPartyDocumentsSyncJob } = await import(
+      '@/modules/cuentas-por-pagar/cxp-bsale-sync-service'
+    )
+    return executeCxpThirdPartyDocumentsSyncJob(request)
+  })
+
   return manager
 }
 
@@ -1074,16 +1086,27 @@ export function startBsaleSyncQueueServerSupervisor() {
       stopBsaleSyncQueueServerSupervisor()
       return
     }
-    void manager.drain().catch(error => {
-      if (isMissingMigrationError(error)) {
-        if (!state.migrationMissingLogged) {
-          state.migrationMissingLogged = true
-          console.warn('[bsale-sync-queue-supervisor] Migración de cola Bsale aún no aplicada; supervisor en espera pasiva.')
+    void import('@/modules/cuentas-por-pagar/cxp-bsale-sync-service')
+      .then(({ maybeScheduleCxpThirdPartyDocumentsSync }) =>
+        maybeScheduleCxpThirdPartyDocumentsSync(manager),
+      )
+      .catch(error => {
+        if (!isMissingMigrationError(error)) {
+          console.error('[cxp-bsale-sync-scheduler] Error al evaluar programación periódica:', error)
         }
-        return
-      }
-      console.error('[bsale-sync-queue-supervisor] Error en barrido periódico:', error)
-    })
+      })
+      .finally(() => {
+        void manager.drain().catch(error => {
+          if (isMissingMigrationError(error)) {
+            if (!state.migrationMissingLogged) {
+              state.migrationMissingLogged = true
+              console.warn('[bsale-sync-queue-supervisor] Migración de cola Bsale aún no aplicada; supervisor en espera pasiva.')
+            }
+            return
+          }
+          console.error('[bsale-sync-queue-supervisor] Error en barrido periódico:', error)
+        })
+      })
   }
 
   state.bootTimer = setTimeout(() => {

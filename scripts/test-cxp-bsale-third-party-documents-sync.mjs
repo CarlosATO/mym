@@ -410,6 +410,149 @@ async function runUnitTests() {
     /exclusivamente a Caylo/
   )
 
+  // 1.8 CxP-02: Coordinación, incompatibilidad bidireccional, prioridad, períodos y cambio de año
+  const {
+    BsaleRateLimitError,
+    getDefaultLockNameForOperation,
+    getIncompatibleLockNames,
+    PRIORITY_WEIGHT_BY_OPERATION,
+  } = await import('@/lib/integraciones/bsale-sync-coordinator')
+  const { QUEUEABLE_BSALE_SYNC_OPERATIONS } = await import(
+    '@/lib/integraciones/bsale-sync-queue'
+  )
+  const {
+    buildAllBsaleThirdPartyPeriodsSince2026,
+    buildRecentBsaleThirdPartyPeriods,
+    selectNextHistoricalPeriodsBlock,
+  } = await import(
+    '@/modules/cuentas-por-pagar/bsale-third-party-documents-sync'
+  )
+
+  assert.equal(
+    QUEUEABLE_BSALE_SYNC_OPERATIONS.has('CXP_THIRD_PARTY_DOCUMENTS_SYNC'),
+    true,
+  )
+  assert.equal(
+    getDefaultLockNameForOperation('CXP_THIRD_PARTY_DOCUMENTS_SYNC'),
+    'bsale_cxp_third_party_documents_sync',
+  )
+  assert.ok(
+    PRIORITY_WEIGHT_BY_OPERATION.CXP_THIRD_PARTY_DOCUMENTS_SYNC <
+      PRIORITY_WEIGHT_BY_OPERATION.WAREHOUSE_INCREMENTAL,
+  )
+  assert.ok(
+    PRIORITY_WEIGHT_BY_OPERATION.CXP_THIRD_PARTY_DOCUMENTS_SYNC <
+      PRIORITY_WEIGHT_BY_OPERATION.OPERATIONAL_PREP_SYNC,
+  )
+  assert.ok(
+    PRIORITY_WEIGHT_BY_OPERATION.CXP_THIRD_PARTY_DOCUMENTS_SYNC <
+      PRIORITY_WEIGHT_BY_OPERATION.AUDIT_SYNC,
+  )
+
+  const cxpIncompatible = getIncompatibleLockNames('CXP_THIRD_PARTY_DOCUMENTS_SYNC')
+  assert.ok(cxpIncompatible.includes('bsale_operational_prep_sync'))
+  assert.ok(cxpIncompatible.includes('bsale_replenishment_sync'))
+  assert.ok(cxpIncompatible.includes('bsale_warehouse_full_refresh'))
+  assert.ok(cxpIncompatible.includes('bsale_cobranza_manual_dispatch'))
+  for (const op of [
+    'REPLENISHMENT_SYNC',
+    'OPERATIONAL_PREP_SYNC',
+    'WAREHOUSE_INCREMENTAL',
+    'WAREHOUSE_OPERATIONAL',
+    'WAREHOUSE_MANUAL',
+    'WAREHOUSE_FULL_REFRESH',
+    'CARD_SYNC',
+    'INCIDENT_SYNC',
+    'AUDIT_SYNC',
+    'COBRANZA_SNAPSHOT',
+  ]) {
+    assert.ok(
+      getIncompatibleLockNames(op).includes('bsale_cxp_third_party_documents_sync'),
+      `${op} debe ser incompatible bidireccionalmente con bsale_cxp_third_party_documents_sync`,
+    )
+  }
+
+  // Cambio de año (enero -> diciembre año anterior + enero año actual) y corte 2026-01
+  assert.deepEqual(
+    buildRecentBsaleThirdPartyPeriods(new Date('2027-01-05T15:00:00Z')),
+    [
+      { year: 2026, month: 12 },
+      { year: 2027, month: 1 },
+    ],
+  )
+  assert.deepEqual(
+    buildRecentBsaleThirdPartyPeriods(new Date('2026-01-15T15:00:00Z')),
+    [{ year: 2026, month: 1 }],
+  )
+  const all2026 = buildAllBsaleThirdPartyPeriodsSince2026(
+    new Date('2026-12-03T15:00:00Z'),
+  )
+  assert.equal(all2026.length, 12)
+  assert.deepEqual(
+    selectNextHistoricalPeriodsBlock({
+      allPeriods: all2026,
+      coveredPeriodKeys: new Set(['2026-01', '2026-02']),
+      blockSize: 2,
+    }),
+    {
+      periods: [
+        { year: 2026, month: 3 },
+        { year: 2026, month: 4 },
+      ],
+      isInitialRecovery: true,
+    },
+  )
+  assert.deepEqual(
+    selectNextHistoricalPeriodsBlock({
+      allPeriods: all2026,
+      coveredPeriodKeys: new Set(
+        all2026.map(p => `${p.year}-${String(p.month).padStart(2, '0')}`),
+      ),
+      blockSize: 2,
+      cursorAfterKey: '2026-12',
+    }),
+    {
+      periods: [
+        { year: 2026, month: 1 },
+        { year: 2026, month: 2 },
+      ],
+      isInitialRecovery: false,
+    },
+  )
+
+  // Paginación por year+month y ejecución completa sin documentos nuevos -> SUCCESS
+  const queriedPeriods = []
+  const emptyMonthRun = await syncBsaleThirdPartyDocumentsForCaylo({
+    periods: [
+      { year: 2026, month: 11 },
+      { year: 2026, month: 12 },
+    ],
+    fetchPage: async ({ year, month, offset }) => {
+      queriedPeriods.push({ year, month, offset })
+      return { count: 0, limit: 50, offset, items: [] }
+    },
+    upsertBatch: mockUpsertBatch,
+  })
+  assert.equal(emptyMonthRun.status, 'SUCCESS')
+  assert.equal(emptyMonthRun.eligibleCount, 0)
+  assert.deepEqual(queriedPeriods, [
+    { year: 2026, month: 11, offset: 0 },
+    { year: 2026, month: 12, offset: 0 },
+  ])
+
+  // Propagación de BsaleRateLimitError (HTTP 429) para activar cooldown compartido
+  await assert.rejects(
+    () =>
+      syncBsaleThirdPartyDocumentsForCaylo({
+        periods: [{ year: 2026, month: 12 }],
+        dryRun: true,
+        fetchPage: async () => {
+          throw new BsaleRateLimitError('429', 45)
+        },
+      }),
+    err => err instanceof BsaleRateLimitError && err.retryAfterSeconds === 45,
+  )
+
   console.log('   ✓ Pruebas unitarias y de paginación/idempotencia completadas.')
 }
 

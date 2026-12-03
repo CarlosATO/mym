@@ -809,9 +809,14 @@ async function bootstrapFullIsolatedSchema(pool) {
     new URL('../supabase/migrations/20261127151858_integraciones_bsale_sync_queue.sql', import.meta.url),
     'utf8',
   )
+  const migCxpQueue = readFileSync(
+    new URL('../supabase/migrations/20261203150000_integraciones_cxp_third_party_sync_queue.sql', import.meta.url),
+    'utf8',
+  )
 
   await pool.query(migCoordinator)
   await pool.query(migQueue)
+  await pool.query(migCxpQueue)
 }
 
 function createPg15Stores(pool, options = {}) {
@@ -1897,5 +1902,105 @@ test('SYNC-02 Correcciones Finales de Seguridad y Concurrencia sobre PostgreSQL 
       `SELECT count(*)::int AS c FROM integraciones.bsale_sync_locks WHERE credential_scope LIKE 'cred:mw-%'`,
     )).rows[0].c
     assert.equal(leftoverLocks, 0)
+  })
+
+  await t.test('12. Migración CxP-02: contrato intacto de enqueue_bsale_sync_request_v1 y deduplicación separada RECENT vs HISTORICAL_BLOCK', async () => {
+    await pg15.pool.query('TRUNCATE integraciones.bsale_sync_queue, integraciones.bsale_sync_locks, integraciones.bsale_sync_scope_cooldowns')
+    const { queueStore } = createPg15Stores(pg15.pool)
+    const scope = 'cred:cxp02-test'
+
+    // 1) Encolar RECENT y HISTORICAL_BLOCK: dedupeKey distinto, ambos PENDING sin colisionar
+    const recent1 = await queueStore.enqueue({
+      companyId: COMPANY_CAYLO,
+      credentialScope: scope,
+      operationKind: 'CXP_THIRD_PARTY_DOCUMENTS_SYNC',
+      lockName: 'bsale_cxp_third_party_documents_sync',
+      incompatibleLockNames: ['bsale_operational_prep_sync', 'bsale_cxp_third_party_documents_sync'],
+      resourceKey: 'RECENT',
+      priority: 'LOW',
+      priorityWeight: 80,
+      ttlSeconds: 600,
+      maxAttempts: 3,
+      triggerType: 'SCHEDULED',
+      requestedBy: null,
+      payload: { mode: 'RECENT', periods: [{ year: 2026, month: 11 }, { year: 2026, month: 12 }] },
+    })
+    assert.equal(recent1.enqueued, true)
+    assert.equal(recent1.deduplicated, false)
+    assert.equal(recent1.coalescedCount, 1)
+    assert.equal(recent1.dedupeKey, `${COMPANY_CAYLO}:CXP_THIRD_PARTY_DOCUMENTS_SYNC:RECENT`)
+
+    // 2) Segunda solicitud RECENT deduplica (coalescedCount = 2)
+    const recent2 = await queueStore.enqueue({
+      companyId: COMPANY_CAYLO,
+      credentialScope: scope,
+      operationKind: 'CXP_THIRD_PARTY_DOCUMENTS_SYNC',
+      lockName: 'bsale_cxp_third_party_documents_sync',
+      incompatibleLockNames: ['bsale_operational_prep_sync', 'bsale_cxp_third_party_documents_sync'],
+      resourceKey: 'RECENT',
+      priority: 'LOW',
+      priorityWeight: 80,
+      ttlSeconds: 600,
+      maxAttempts: 3,
+      triggerType: 'MANUAL',
+      requestedBy: '11111111-1111-4111-8111-111111111111',
+      payload: { mode: 'RECENT', periods: [{ year: 2026, month: 11 }, { year: 2026, month: 12 }] },
+    })
+    assert.equal(recent2.enqueued, true)
+    assert.equal(recent2.deduplicated, true)
+    assert.equal(recent2.coalescedCount, 2)
+    assert.equal(recent2.requestId, recent1.requestId)
+
+    // 3) Reclamar RECENT (pasa a RUNNING) y encolar HISTORICAL_BLOCK: no se confunden ni se descartan períodos históricos
+    const claimRecent = await queueStore.claimNext({ workerId: 'w-cxp-1', credentialScope: scope })
+    assert.equal(claimRecent.claimed, true)
+    assert.equal(claimRecent.request.id, recent1.requestId)
+    assert.equal(claimRecent.request.attemptCount, 1)
+
+    const hist1 = await queueStore.enqueue({
+      companyId: COMPANY_CAYLO,
+      credentialScope: scope,
+      operationKind: 'CXP_THIRD_PARTY_DOCUMENTS_SYNC',
+      lockName: 'bsale_cxp_third_party_documents_sync',
+      incompatibleLockNames: ['bsale_operational_prep_sync', 'bsale_cxp_third_party_documents_sync'],
+      resourceKey: 'HISTORICAL',
+      priority: 'LOW',
+      priorityWeight: 80,
+      ttlSeconds: 600,
+      maxAttempts: 3,
+      triggerType: 'SCHEDULED',
+      requestedBy: null,
+      payload: { mode: 'HISTORICAL_BLOCK', isInitialRecovery: true, periods: [{ year: 2026, month: 1 }, { year: 2026, month: 2 }] },
+    })
+    assert.equal(hist1.enqueued, true)
+    assert.equal(hist1.deduplicated, false)
+    assert.equal(hist1.status, 'PENDING')
+    assert.equal(hist1.dedupeKey, `${COMPANY_CAYLO}:CXP_THIRD_PARTY_DOCUMENTS_SYNC:HISTORICAL`)
+
+    const rows = (await pg15.pool.query(
+      `SELECT id, resource_key, status, attempt_count, coalesced_count, payload
+         FROM integraciones.bsale_sync_queue
+        ORDER BY enqueued_at ASC`,
+    )).rows
+    assert.equal(rows.length, 2)
+    assert.equal(rows[0].resource_key, 'RECENT')
+    assert.equal(rows[0].status, 'RUNNING')
+    assert.equal(rows[0].attempt_count, 1)
+    assert.equal(rows[0].coalesced_count, 2)
+    assert.equal(rows[1].resource_key, 'HISTORICAL')
+    assert.equal(rows[1].status, 'PENDING')
+    assert.equal(rows[1].attempt_count, 0)
+    assert.deepEqual(rows[1].payload.periods, [{ year: 2026, month: 1 }, { year: 2026, month: 2 }])
+
+    const doneRecent = await queueStore.complete({
+      requestId: recent1.requestId,
+      companyId: COMPANY_CAYLO,
+      lockName: 'bsale_cxp_third_party_documents_sync',
+      credentialScope: scope,
+      ownerToken: claimRecent.lease.ownerToken,
+      durationMs: 12,
+      resultSummary: { mode: 'RECENT', periodsQueried: ['2026-11', '2026-12'] },
+    })
+    assert.equal(doneRecent.completed, true)
   })
 })

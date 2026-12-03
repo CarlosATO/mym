@@ -23,6 +23,10 @@ export async function POST(request: Request) {
 
   try {
     const manager = ensureBsaleSyncQueueRuntimeRegistered()
+    const { maybeScheduleCxpThirdPartyDocumentsSync } = await import(
+      '@/modules/cuentas-por-pagar/cxp-bsale-sync-service'
+    )
+    await maybeScheduleCxpThirdPartyDocumentsSync(manager).catch(() => undefined)
     const summary = await manager.drain()
     return NextResponse.json({ success: true, ...summary }, { status: 200 })
   } catch (error) {

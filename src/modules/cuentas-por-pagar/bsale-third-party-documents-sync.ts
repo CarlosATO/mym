@@ -4,6 +4,11 @@ import {
   getBsaleHeadersForCompany,
   KNOWN_COMPANY_IDS,
 } from '@/lib/bsale/company-config'
+import { OPERATIONAL_TIME_ZONE } from '@/lib/datetime'
+import {
+  BsaleRateLimitError,
+  parseBsaleRetryAfterSeconds,
+} from '@/lib/integraciones/bsale-sync-coordinator'
 
 export const CAYLO_COMPANY_ID = KNOWN_COMPANY_IDS.CAYLO
 export const BSALE_THIRD_PARTY_DOCUMENTS_PATH = '/third_party_documents.json'
@@ -133,9 +138,15 @@ export type NormalizeBsaleThirdPartyDocumentOutcome =
       reason: string
     }
 
+export interface BsaleThirdPartyPeriod {
+  year: number
+  month: number
+}
+
 export interface BsaleThirdPartySyncErrorEntry {
   phase: 'FETCH_PAGE' | 'PAGINATION_INTEGRITY' | 'NORMALIZE' | 'UPSERT_BATCH'
   year?: number
+  month?: number
   offset?: number
   bsaleDocumentId?: number | null
   message: string
@@ -152,6 +163,7 @@ export interface BsaleThirdPartyDocumentsSyncSummary {
   companyId: string
   cutoffEmissionDate: string
   yearsQueried: number[]
+  periodsQueried?: BsaleThirdPartyPeriod[]
   dryRun: boolean
   status: 'SUCCESS' | 'PARTIAL_ERROR' | 'INCOMPLETE_RESPONSE' | 'FAILED'
   pagesFetched: number
@@ -183,6 +195,7 @@ export interface BsaleThirdPartyDocumentsSyncSummary {
 export type FetchBsaleThirdPartyPageFn = (params: {
   companyId: string
   year: number
+  month?: number
   limit: number
   offset: number
   signal?: AbortSignal
@@ -197,6 +210,7 @@ export type UpsertBsaleThirdPartyBatchFn = (params: {
 export interface SyncBsaleThirdPartyDocumentsOptions {
   companyId?: string
   years?: number[]
+  periods?: BsaleThirdPartyPeriod[]
   cutoffEmissionDate?: string
   pageLimit?: number
   upsertBatchSize?: number
@@ -624,9 +638,104 @@ export function normalizeBsaleThirdPartyDocument(
   }
 }
 
+export function formatBsaleThirdPartyPeriodKey(period: BsaleThirdPartyPeriod): string {
+  return `${period.year}-${String(period.month).padStart(2, '0')}`
+}
+
+export function getSantiagoYearMonth(now: Date = new Date()): BsaleThirdPartyPeriod {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: OPERATIONAL_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(now)
+  const values = Object.fromEntries(
+    parts.filter(p => p.type !== 'literal').map(p => [p.type, p.value]),
+  )
+  return {
+    year: Number(values.year),
+    month: Number(values.month),
+  }
+}
+
+/**
+ * Retorna los períodos correspondientes al mes anterior y mes actual en America/Santiago,
+ * respetando el corte histórico (>= 2026-01) y el cambio de año (ej. enero -> diciembre del año anterior).
+ */
+export function buildRecentBsaleThirdPartyPeriods(
+  now: Date = new Date(),
+): BsaleThirdPartyPeriod[] {
+  const current = getSantiagoYearMonth(now)
+  const prev: BsaleThirdPartyPeriod =
+    current.month === 1
+      ? { year: current.year - 1, month: 12 }
+      : { year: current.year, month: current.month - 1 }
+
+  const periods: BsaleThirdPartyPeriod[] = []
+  if (prev.year >= 2026) {
+    periods.push(prev)
+  }
+  if (current.year >= 2026) {
+    periods.push(current)
+  }
+  return periods
+}
+
+export function buildAllBsaleThirdPartyPeriodsSince2026(
+  now: Date = new Date(),
+): BsaleThirdPartyPeriod[] {
+  const current = getSantiagoYearMonth(now)
+  const periods: BsaleThirdPartyPeriod[] = []
+  for (let year = 2026; year <= current.year; year++) {
+    const maxMonth = year === current.year ? current.month : 12
+    for (let month = 1; month <= maxMonth; month++) {
+      periods.push({ year, month })
+    }
+  }
+  return periods
+}
+
+export function selectNextHistoricalPeriodsBlock(params: {
+  allPeriods: BsaleThirdPartyPeriod[]
+  coveredPeriodKeys: Set<string>
+  blockSize?: number
+  cursorAfterKey?: string | null
+}): { periods: BsaleThirdPartyPeriod[]; isInitialRecovery: boolean } {
+  const blockSize = Math.max(1, params.blockSize ?? 2)
+  const uncovered = params.allPeriods.filter(
+    p => !params.coveredPeriodKeys.has(formatBsaleThirdPartyPeriodKey(p)),
+  )
+  if (uncovered.length > 0) {
+    return {
+      periods: uncovered.slice(0, blockSize),
+      isInitialRecovery: true,
+    }
+  }
+
+  if (params.allPeriods.length === 0) {
+    return { periods: [], isInitialRecovery: false }
+  }
+
+  let startIndex = 0
+  if (params.cursorAfterKey) {
+    const idx = params.allPeriods.findIndex(
+      p => formatBsaleThirdPartyPeriodKey(p) === params.cursorAfterKey,
+    )
+    if (idx >= 0) {
+      startIndex = (idx + 1) % params.allPeriods.length
+    }
+  }
+
+  const selected: BsaleThirdPartyPeriod[] = []
+  for (let i = 0; i < Math.min(blockSize, params.allPeriods.length); i++) {
+    selected.push(params.allPeriods[(startIndex + i) % params.allPeriods.length])
+  }
+  return { periods: selected, isInitialRecovery: false }
+}
+
 const defaultFetchBsaleThirdPartyPage: FetchBsaleThirdPartyPageFn = async ({
   companyId,
   year,
+  month,
   limit,
   offset,
   signal,
@@ -635,6 +744,9 @@ const defaultFetchBsaleThirdPartyPage: FetchBsaleThirdPartyPageFn = async ({
   const headers = getBsaleHeadersForCompany(companyId)
   const url = new URL(`${baseUrl}${BSALE_THIRD_PARTY_DOCUMENTS_PATH}`)
   url.searchParams.set('year', String(year))
+  if (month !== undefined) {
+    url.searchParams.set('month', String(month))
+  }
   url.searchParams.set('limit', String(limit))
   url.searchParams.set('offset', String(offset))
 
@@ -644,6 +756,20 @@ const defaultFetchBsaleThirdPartyPage: FetchBsaleThirdPartyPageFn = async ({
     signal,
     cache: 'no-store',
   })
+
+  if (response.status === 429) {
+    const body = await response.text().catch(() => '')
+    const retryAfterSeconds = parseBsaleRetryAfterSeconds(
+      response.headers.get('retry-after'),
+      body,
+      60,
+    )
+    throw new BsaleRateLimitError(
+      `Bsale API rate limit 429 en third_party_documents (Retry-After ${retryAfterSeconds}s)`,
+      retryAfterSeconds,
+      body,
+    )
+  }
 
   if (!response.ok) {
     const body = await response.text().catch(() => '')
@@ -675,18 +801,46 @@ export async function syncBsaleThirdPartyDocumentsForCaylo(
 
   const cutoffEmissionDate =
     options?.cutoffEmissionDate ?? BSALE_THIRD_PARTY_DOCUMENTS_CUTOFF_DATE
-  const years =
-    options?.years && options.years.length > 0
-      ? Array.from(new Set(options.years)).sort((a, b) => a - b)
-      : [2026]
 
-  for (const year of years) {
-    if (!Number.isInteger(year) || year < 2026) {
-      throw new Error(
-        `Año tributario inválido para sincronización (${year}): solo se permiten años >= 2026`
-      )
+  let periodsQueried: BsaleThirdPartyPeriod[] | undefined
+  let queryTargets: Array<{ year: number; month?: number }>
+
+  if (options?.periods && options.periods.length > 0) {
+    const dedupMap = new Map<string, BsaleThirdPartyPeriod>()
+    for (const p of options.periods) {
+      if (!Number.isInteger(p.year) || p.year < 2026) {
+        throw new Error(
+          `Año tributario inválido para sincronización (${p.year}): solo se permiten años >= 2026`
+        )
+      }
+      if (!Number.isInteger(p.month) || p.month < 1 || p.month > 12) {
+        throw new Error(
+          `Mes tributario inválido para sincronización (${p.month}): debe estar entre 1 y 12`
+        )
+      }
+      dedupMap.set(formatBsaleThirdPartyPeriodKey(p), { year: p.year, month: p.month })
     }
+    periodsQueried = Array.from(dedupMap.values()).sort((a, b) =>
+      a.year !== b.year ? a.year - b.year : a.month - b.month,
+    )
+    queryTargets = periodsQueried
+  } else {
+    const rawYears =
+      options?.years && options.years.length > 0
+        ? Array.from(new Set(options.years)).sort((a, b) => a - b)
+        : [2026]
+
+    for (const year of rawYears) {
+      if (!Number.isInteger(year) || year < 2026) {
+        throw new Error(
+          `Año tributario inválido para sincronización (${year}): solo se permiten años >= 2026`
+        )
+      }
+    }
+    queryTargets = rawYears.map(year => ({ year }))
   }
+
+  const years = Array.from(new Set(queryTargets.map(t => t.year))).sort((a, b) => a - b)
 
   const pageLimit = options?.pageLimit ?? BSALE_THIRD_PARTY_DOCUMENTS_PAGE_LIMIT
   if (!Number.isInteger(pageLimit) || pageLimit <= 0 || pageLimit > 50) {
@@ -735,31 +889,41 @@ export async function syncBsaleThirdPartyDocumentsForCaylo(
   let withSpecificTaxCount = 0
   let incompleteResponseDetected = false
 
-  for (const year of years) {
+  for (const target of queryTargets) {
+    const { year, month } = target
+    const targetLabel = month !== undefined ? `year=${year}, month=${month}` : `year=${year}`
     let offset = 0
-    let expectedYearCount: number | null = null
-    let fetchedForYear = 0
+    let expectedTargetCount: number | null = null
+    let fetchedForTarget = 0
 
-    while (expectedYearCount === null || offset < expectedYearCount) {
+    while (expectedTargetCount === null || offset < expectedTargetCount) {
       let pageResponse: BsaleResponse<BsaleThirdPartyDocumentRaw>
       try {
         pageResponse = await fetchPage({
           companyId,
           year,
+          month,
           limit: pageLimit,
           offset,
           signal: options?.signal,
         })
       } catch (err) {
+        if (err instanceof BsaleRateLimitError) {
+          throw err
+        }
+        if (options?.signal?.aborted) {
+          throw err instanceof Error ? err : new Error('Sincronización cancelada por señal de aborto')
+        }
         incompleteResponseDetected = true
         errors.push({
           phase: 'FETCH_PAGE',
           year,
+          month,
           offset,
           message:
             err instanceof Error
               ? err.message
-              : `Error al consultar página de Bsale (year=${year}, offset=${offset})`,
+              : `Error al consultar página de Bsale (${targetLabel}, offset=${offset})`,
         })
         break
       }
@@ -777,37 +941,40 @@ export async function syncBsaleThirdPartyDocumentsForCaylo(
         errors.push({
           phase: 'PAGINATION_INTEGRITY',
           year,
+          month,
           offset,
-          message: `Respuesta malformada de Bsale en year=${year}, offset=${offset}: falta count o items`,
+          message: `Respuesta malformada de Bsale en ${targetLabel}, offset=${offset}: falta count o items`,
         })
         break
       }
 
-      if (expectedYearCount === null) {
-        expectedYearCount = pageResponse.count
-        totalReportedByBsale += expectedYearCount
-      } else if (pageResponse.count !== expectedYearCount) {
+      if (expectedTargetCount === null) {
+        expectedTargetCount = pageResponse.count
+        totalReportedByBsale += expectedTargetCount
+      } else if (pageResponse.count !== expectedTargetCount) {
         incompleteResponseDetected = true
         errors.push({
           phase: 'PAGINATION_INTEGRITY',
           year,
+          month,
           offset,
-          message: `El total reportado por Bsale cambió durante la paginación de year=${year}: esperado ${expectedYearCount}, recibido ${pageResponse.count}`,
+          message: `El total reportado por Bsale cambió durante la paginación de ${targetLabel}: esperado ${expectedTargetCount}, recibido ${pageResponse.count}`,
         })
         break
       }
 
       const items = pageResponse.items
       totalFetchedRaw += items.length
-      fetchedForYear += items.length
+      fetchedForTarget += items.length
 
-      if (expectedYearCount > 0 && items.length === 0) {
+      if (expectedTargetCount > 0 && items.length === 0) {
         incompleteResponseDetected = true
         errors.push({
           phase: 'PAGINATION_INTEGRITY',
           year,
+          month,
           offset,
-          message: `Página vacía prematura en year=${year}, offset=${offset}: recibidos ${fetchedForYear} de ${expectedYearCount}`,
+          message: `Página vacía prematura en ${targetLabel}, offset=${offset}: recibidos ${fetchedForTarget} de ${expectedTargetCount}`,
         })
         break
       }
@@ -848,6 +1015,7 @@ export async function syncBsaleThirdPartyDocumentsForCaylo(
           errors.push({
             phase: 'NORMALIZE',
             year,
+            month,
             offset,
             bsaleDocumentId: outcome.bsaleDocumentId,
             message: outcome.reason,
@@ -878,13 +1046,14 @@ export async function syncBsaleThirdPartyDocumentsForCaylo(
       }
 
       if (items.length < pageLimit) {
-        if (fetchedForYear < expectedYearCount) {
+        if (fetchedForTarget < expectedTargetCount) {
           incompleteResponseDetected = true
           errors.push({
             phase: 'PAGINATION_INTEGRITY',
             year,
+            month,
             offset,
-            message: `Respuesta incompleta de Bsale en year=${year}: recibidos ${fetchedForYear} de ${expectedYearCount}`,
+            message: `Respuesta incompleta de Bsale en ${targetLabel}: recibidos ${fetchedForTarget} de ${expectedTargetCount}`,
           })
         }
         break
@@ -895,15 +1064,16 @@ export async function syncBsaleThirdPartyDocumentsForCaylo(
 
     if (
       !incompleteResponseDetected &&
-      expectedYearCount !== null &&
-      fetchedForYear < expectedYearCount
+      expectedTargetCount !== null &&
+      fetchedForTarget < expectedTargetCount
     ) {
       incompleteResponseDetected = true
       errors.push({
         phase: 'PAGINATION_INTEGRITY',
         year,
+        month,
         offset,
-        message: `Respuesta incompleta de Bsale al finalizar year=${year}: recibidos ${fetchedForYear} de ${expectedYearCount}`,
+        message: `Respuesta incompleta de Bsale al finalizar ${targetLabel}: recibidos ${fetchedForTarget} de ${expectedTargetCount}`,
       })
     }
   }
@@ -954,6 +1124,7 @@ export async function syncBsaleThirdPartyDocumentsForCaylo(
     companyId,
     cutoffEmissionDate,
     yearsQueried: years,
+    periodsQueried,
     dryRun,
     status,
     pagesFetched,

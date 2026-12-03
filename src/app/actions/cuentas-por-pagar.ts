@@ -5,6 +5,12 @@ import { revalidatePath } from 'next/cache'
 import { createClient as createSupabaseClient } from '@supabase/supabase-js'
 import { getActiveCompanyId } from '@/app/actions/companies'
 import { createClient } from '@/lib/supabase/server'
+import { ensureBsaleSyncQueueRuntimeRegistered } from '@/lib/integraciones/bsale-sync-queue-runtime'
+import {
+  enqueueManualCxpThirdPartySync,
+  getCxpBsaleSyncStatus,
+  type CxpBsaleSyncStatusSummary,
+} from '@/modules/cuentas-por-pagar/cxp-bsale-sync-service'
 import type {
   CreateServiceInvoiceResult,
   GetInvoicePaymentsResult,
@@ -941,6 +947,7 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
       data: BsaleBodegaReconciliationReport
       financialByKey: Record<string, InvoiceFinancialStatusOverlay>
       financialCounts: BsaleFinancialSummaryCounts
+      syncStatus: CxpBsaleSyncStatusSummary
     }
   | { ok: false; error: string }
 > {
@@ -957,6 +964,7 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
       suppliersRes,
       historicalPaidExcelMatches,
       historicalPendingExcelMatches,
+      syncStatus,
     ] = await Promise.all([
       fetchAndReconcileBsaleBodegaForCaylo(admin),
       getReceiptInvoiceCandidates().catch(() => []),
@@ -973,6 +981,15 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
         .select('id, business_name, rut, rut_normalized, payment_terms, credit_days'),
       fetchHistoricalPaidExcelExactMatchesForCaylo(supabase),
       fetchHistoricalPendingExcelExactMatchesForCaylo(supabase),
+      getCxpBsaleSyncStatus(admin).catch(
+        (): CxpBsaleSyncStatusSummary => ({
+          lastSuccessfulSyncAt: null,
+          activeStatus: null,
+          lastErrorMessage: null,
+          lastErrorAt: null,
+          isStaleOver2Hours: true,
+        }),
+      ),
     ])
 
     const incorporatedInvoiceIds = cxpSummaries.map(s => s.id)
@@ -1009,6 +1026,7 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
       data: report,
       financialByKey: financialView.financialByKey,
       financialCounts: financialView.financialCounts,
+      syncStatus,
     }
   } catch (error) {
     return {
@@ -1251,6 +1269,68 @@ export async function getCxpWarehouseReceiptDocumentSignedUrl(
         error instanceof Error
           ? error.message
           : 'No se pudo obtener el respaldo de Bodega.',
+    }
+  }
+}
+
+export async function getCxpBsaleSyncStatusAction(): Promise<
+  | { ok: true; syncStatus: CxpBsaleSyncStatusSummary }
+  | { ok: false; error: string }
+> {
+  try {
+    await verifyCxpCayloUserAccess()
+    const admin = storageAdminClient()
+    const syncStatus = await getCxpBsaleSyncStatus(admin)
+    return { ok: true, syncStatus }
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'No se pudo consultar el estado de sincronización Bsale.',
+    }
+  }
+}
+
+export async function syncCxpBsaleThirdPartyDocumentsAction(): Promise<
+  | {
+      ok: true
+      enqueueStatus: string
+      syncStatus: CxpBsaleSyncStatusSummary
+    }
+  | { ok: false; error: string }
+> {
+  try {
+    const supabase = await verifyCxpCayloUserAccess()
+    const {
+      data: { user },
+    } = await supabase.auth.getUser()
+    if (!user) {
+      return { ok: false, error: 'Sesión no válida.' }
+    }
+
+    const manager = ensureBsaleSyncQueueRuntimeRegistered()
+    const enqueueRes = await enqueueManualCxpThirdPartySync({
+      manager,
+      userId: user.id,
+    })
+
+    const admin = storageAdminClient()
+    const syncStatus = await getCxpBsaleSyncStatus(admin)
+
+    return {
+      ok: true,
+      enqueueStatus: enqueueRes.status,
+      syncStatus,
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'No se pudo encolar la sincronización de Bsale.',
     }
   }
 }

@@ -1,6 +1,7 @@
 'use client'
 
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useRouter } from 'next/navigation'
 import {
   AlertTriangle,
   CalendarDays,
@@ -12,16 +13,21 @@ import {
   FileText,
   FilterX,
   PackageCheck,
+  RefreshCw,
   RotateCcw,
   Search,
 } from 'lucide-react'
+import {
+  getCxpBsaleSyncStatusAction,
+  syncCxpBsaleThirdPartyDocumentsAction,
+} from '@/app/actions/cuentas-por-pagar'
 import {
   OperationalTableResizeHandle,
   OperationalTableSortIndicator,
   useOperationalTableWidths,
   type OperationalTableColumn,
 } from '@/components/ui/operational-table'
-import { formatCivilDate } from '@/lib/datetime'
+import { formatCivilDate, formatInstantInSantiago } from '@/lib/datetime'
 import { erpInputClass, erpSelectClass } from '@/lib/form-styles'
 import { cn } from '@/lib/utils'
 import type {
@@ -32,6 +38,7 @@ import type {
   BsaleFinancialSummaryCounts,
   InvoiceFinancialStatusOverlay,
 } from './bsale-financial-balance-resolver'
+import type { CxpBsaleSyncStatusSummary } from './cxp-bsale-sync-service'
 import { BsaleReconciliationDetailPanel } from './bsale-reconciliation-detail-panel'
 import {
   buildBsaleSupplierFilterOptions,
@@ -179,11 +186,25 @@ export function InvoiceInbox({
   report,
   financialByKey,
   financialCounts,
+  initialSyncStatus,
 }: {
   report: BsaleBodegaReconciliationReport
   financialByKey?: Record<string, InvoiceFinancialStatusOverlay>
   financialCounts?: BsaleFinancialSummaryCounts
+  initialSyncStatus?: CxpBsaleSyncStatusSummary
 }) {
+  const router = useRouter()
+  const [syncStatus, setSyncStatus] = useState<CxpBsaleSyncStatusSummary>(
+    initialSyncStatus ?? {
+      lastSuccessfulSyncAt: null,
+      activeStatus: null,
+      lastErrorMessage: null,
+      lastErrorAt: null,
+      isStaleOver2Hours: true,
+    },
+  )
+  const [isTriggeringSync, setIsTriggeringSync] = useState(false)
+  const [syncActionError, setSyncActionError] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
   const [supplierRut, setSupplierRut] = useState('ALL')
   const [folioQuery, setFolioQuery] = useState('')
@@ -367,6 +388,50 @@ export function InvoiceInbox({
 
   const { counts } = report
 
+  useEffect(() => {
+    if (
+      syncStatus.activeStatus !== 'RUNNING' &&
+      syncStatus.activeStatus !== 'PENDING'
+    ) {
+      return
+    }
+    const timer = setInterval(async () => {
+      const res = await getCxpBsaleSyncStatusAction().catch(() => null)
+      if (res?.ok) {
+        setSyncStatus(res.syncStatus)
+        if (res.syncStatus.activeStatus === null) {
+          router.refresh()
+        }
+      }
+    }, 4000)
+    return () => clearInterval(timer)
+  }, [syncStatus.activeStatus, router])
+
+  const handleTriggerBsaleSync = useCallback(async () => {
+    if (isTriggeringSync) return
+    setIsTriggeringSync(true)
+    setSyncActionError(null)
+    try {
+      const res = await syncCxpBsaleThirdPartyDocumentsAction()
+      if (!res.ok) {
+        setSyncActionError(res.error)
+      } else {
+        setSyncStatus(res.syncStatus)
+        if (res.syncStatus.activeStatus === null) {
+          router.refresh()
+        }
+      }
+    } catch (err) {
+      setSyncActionError(
+        err instanceof Error
+          ? err.message
+          : 'Error al solicitar sincronización de Bsale.',
+      )
+    } finally {
+      setIsTriggeringSync(false)
+    }
+  }, [isTriggeringSync, router])
+
   return (
     <div className="flex w-full flex-col gap-2.5 md:h-[calc(100vh-7.5rem)]">
       {/* Cabecera compacta enfocada en obligaciones financieras */}
@@ -381,6 +446,72 @@ export function InvoiceInbox({
           <span className="text-[11px] text-theme-text-muted">
             {financialSummary.totalInvoices} facturas SII 33/34 ({counts.deferredBsaleNotesTotal} notas 61/56 fuera de deuda)
           </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+          <span
+            className="tabular-nums text-theme-text-muted"
+            title={
+              syncStatus.lastSuccessfulSyncAt
+                ? `Última sincronización Bsale exitosa: ${formatInstantInSantiago(syncStatus.lastSuccessfulSyncAt)}`
+                : 'Aún no se registra una sincronización Bsale exitosa'
+            }
+          >
+            Bsale:{' '}
+            {syncStatus.lastSuccessfulSyncAt
+              ? formatInstantInSantiago(syncStatus.lastSuccessfulSyncAt)
+              : 'Sin sincronizar'}
+          </span>
+
+          {(syncStatus.activeStatus === 'RUNNING' ||
+            syncStatus.activeStatus === 'PENDING') && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+              <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+              {syncStatus.activeStatus === 'RUNNING'
+                ? 'Sincronizando…'
+                : 'En espera…'}
+            </span>
+          )}
+
+          {(syncActionError || syncStatus.lastErrorMessage) && (
+            <span
+              className="inline-flex items-center gap-1 rounded-md border border-red-500/30 bg-red-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-red-700 dark:text-red-300"
+              title={syncActionError || syncStatus.lastErrorMessage || undefined}
+            >
+              <AlertTriangle className="h-2.5 w-2.5" />
+              Error sync
+            </span>
+          )}
+
+          {!syncActionError &&
+            !syncStatus.lastErrorMessage &&
+            !syncStatus.activeStatus &&
+            syncStatus.isStaleOver2Hours && (
+              <span
+                className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300"
+                title="Última sincronización Bsale con más de 2 horas de antigüedad"
+              >
+                <Clock className="h-2.5 w-2.5" />
+                Desactualizado (&gt;2 h)
+              </span>
+            )}
+
+          <button
+            type="button"
+            onClick={handleTriggerBsaleSync}
+            disabled={isTriggeringSync || syncStatus.activeStatus === 'RUNNING'}
+            className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-theme-border bg-theme-surface px-2.5 text-[11px] font-semibold text-theme-text transition-colors hover:bg-theme-surface-hover disabled:cursor-not-allowed disabled:opacity-60"
+            title="Encolar sincronización de documentos de terceros (mes actual y anterior) desde Bsale"
+          >
+            <RefreshCw
+              className={cn(
+                'h-3 w-3 text-theme-accent',
+                (isTriggeringSync || syncStatus.activeStatus === 'RUNNING') &&
+                  'animate-spin',
+              )}
+            />
+            <span>Sincronizar Bsale</span>
+          </button>
         </div>
       </header>
 

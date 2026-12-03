@@ -15,12 +15,14 @@ export type BsaleSyncOperationKind =
   | 'INCIDENT_SYNC'
   | 'AUDIT_SYNC'
   | 'COBRANZA_SNAPSHOT'
+  | 'CXP_THIRD_PARTY_DOCUMENTS_SYNC'
 
 export type BsaleSyncLockName =
   | 'bsale_replenishment_sync'
   | 'bsale_operational_prep_sync'
   | 'bsale_warehouse_full_refresh'
   | 'bsale_cobranza_manual_dispatch'
+  | 'bsale_cxp_third_party_documents_sync'
 
 export type BsaleSyncPriority = 'CRITICAL' | 'HIGH' | 'NORMAL' | 'LOW'
 export type BsaleSyncWaitPolicy = 'FAIL_FAST' | 'ENQUEUE_WHEN_BUSY'
@@ -361,19 +363,27 @@ const ALLOWED_REENTRANT_CHILDREN: Record<BsaleSyncOperationKind, BsaleSyncOperat
   INCIDENT_SYNC: ['INCIDENT_SYNC'],
   AUDIT_SYNC: ['AUDIT_SYNC'],
   COBRANZA_SNAPSHOT: ['COBRANZA_SNAPSHOT'],
+  CXP_THIRD_PARTY_DOCUMENTS_SYNC: ['CXP_THIRD_PARTY_DOCUMENTS_SYNC'],
 }
 
 const INCOMPATIBLE_LOCKS_BY_OPERATION: Record<BsaleSyncOperationKind, string[]> = {
-  REPLENISHMENT_SYNC: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh'],
-  OPERATIONAL_PREP_SYNC: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh'],
-  WAREHOUSE_INCREMENTAL: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh'],
-  WAREHOUSE_OPERATIONAL: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh'],
-  WAREHOUSE_MANUAL: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh'],
-  WAREHOUSE_FULL_REFRESH: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh'],
-  CARD_SYNC: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh'],
-  INCIDENT_SYNC: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh'],
-  AUDIT_SYNC: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh'],
-  COBRANZA_SNAPSHOT: ['bsale_replenishment_sync', 'bsale_cobranza_manual_dispatch'],
+  REPLENISHMENT_SYNC: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh', 'bsale_cxp_third_party_documents_sync'],
+  OPERATIONAL_PREP_SYNC: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh', 'bsale_cxp_third_party_documents_sync'],
+  WAREHOUSE_INCREMENTAL: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh', 'bsale_cxp_third_party_documents_sync'],
+  WAREHOUSE_OPERATIONAL: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh', 'bsale_cxp_third_party_documents_sync'],
+  WAREHOUSE_MANUAL: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh', 'bsale_cxp_third_party_documents_sync'],
+  WAREHOUSE_FULL_REFRESH: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh', 'bsale_cxp_third_party_documents_sync'],
+  CARD_SYNC: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh', 'bsale_cxp_third_party_documents_sync'],
+  INCIDENT_SYNC: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh', 'bsale_cxp_third_party_documents_sync'],
+  AUDIT_SYNC: ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh', 'bsale_cxp_third_party_documents_sync'],
+  COBRANZA_SNAPSHOT: ['bsale_replenishment_sync', 'bsale_cobranza_manual_dispatch', 'bsale_cxp_third_party_documents_sync'],
+  CXP_THIRD_PARTY_DOCUMENTS_SYNC: [
+    'bsale_replenishment_sync',
+    'bsale_operational_prep_sync',
+    'bsale_warehouse_full_refresh',
+    'bsale_cobranza_manual_dispatch',
+    'bsale_cxp_third_party_documents_sync',
+  ],
 }
 
 const DEFAULT_PRIORITY_BY_OPERATION: Record<BsaleSyncOperationKind, BsaleSyncPriority> = {
@@ -387,6 +397,7 @@ const DEFAULT_PRIORITY_BY_OPERATION: Record<BsaleSyncOperationKind, BsaleSyncPri
   WAREHOUSE_FULL_REFRESH: 'NORMAL',
   REPLENISHMENT_SYNC: 'LOW',
   COBRANZA_SNAPSHOT: 'LOW',
+  CXP_THIRD_PARTY_DOCUMENTS_SYNC: 'LOW',
 }
 
 export const PRIORITY_WEIGHT_BY_OPERATION: Record<BsaleSyncOperationKind, number> = {
@@ -400,16 +411,18 @@ export const PRIORITY_WEIGHT_BY_OPERATION: Record<BsaleSyncOperationKind, number
   WAREHOUSE_FULL_REFRESH: 150,
   REPLENISHMENT_SYNC: 100,
   COBRANZA_SNAPSHOT: 100,
+  CXP_THIRD_PARTY_DOCUMENTS_SYNC: 80,
 }
 
 export function getIncompatibleLockNames(operationKind: BsaleSyncOperationKind): string[] {
-  return [...(INCOMPATIBLE_LOCKS_BY_OPERATION[operationKind] ?? ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh'])]
+  return [...(INCOMPATIBLE_LOCKS_BY_OPERATION[operationKind] ?? ['bsale_replenishment_sync', 'bsale_operational_prep_sync', 'bsale_warehouse_full_refresh', 'bsale_cxp_third_party_documents_sync'])]
 }
 
 export function getDefaultLockNameForOperation(operationKind: BsaleSyncOperationKind): BsaleSyncLockName {
   if (operationKind === 'REPLENISHMENT_SYNC') return 'bsale_replenishment_sync'
   if (operationKind === 'WAREHOUSE_FULL_REFRESH') return 'bsale_warehouse_full_refresh'
   if (operationKind === 'COBRANZA_SNAPSHOT') return 'bsale_cobranza_manual_dispatch'
+  if (operationKind === 'CXP_THIRD_PARTY_DOCUMENTS_SYNC') return 'bsale_cxp_third_party_documents_sync'
   return 'bsale_operational_prep_sync'
 }
 
