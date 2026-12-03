@@ -55,6 +55,7 @@ export type BsaleInvoiceSortColumn =
   | 'siiAmount'
   | 'receivedAmount'
   | 'difference'
+  | 'pendingBalance'
   | 'monetaryStatus'
   | 'receptionStatus'
   | 'financialStatus'
@@ -453,6 +454,34 @@ export function hasConfirmedPayableDueDate(
   )
 }
 
+export function resolvePendingBalanceClp(
+  overlay: InvoiceFinancialStatusOverlay | undefined,
+): number | null {
+  if (!overlay) return null
+  const { accreditationStatus, currentBalanceClp, historicalPendingExcelEvidence } =
+    overlay.financialBalance
+
+  if (
+    accreditationStatus === 'HISTORICAL_EXCEL_PAID' ||
+    accreditationStatus === 'ACCREDITED_PAID'
+  ) {
+    return 0
+  }
+
+  if (accreditationStatus === 'HISTORICAL_EXCEL_PENDING') {
+    return historicalPendingExcelEvidence?.pendingBalanceClp ?? null
+  }
+
+  if (
+    accreditationStatus === 'ACCREDITED_PARTIAL_BALANCE' ||
+    accreditationStatus === 'ACCREDITED_OPEN_BALANCE'
+  ) {
+    return currentBalanceClp ?? null
+  }
+
+  return null
+}
+
 /**
  * Resuelve el badge de Estado Financiero / Saldo acreditado, sin clasificar nunca
  * una factura no acreditada como impaga.
@@ -746,6 +775,21 @@ function compareEntries(
           : -1
       return (diffA - diffB) * factor
     }
+    case 'pendingBalance': {
+      const balA = resolvePendingBalanceClp(
+        financialByKey?.[a.reconciliationKey],
+      )
+      const balB = resolvePendingBalanceClp(
+        financialByKey?.[b.reconciliationKey],
+      )
+      if (balA === null && balB === null) {
+        return (Number(a.documentFolio ?? 0) - Number(b.documentFolio ?? 0)) * factor
+      }
+      if (balA === null) return 1
+      if (balB === null) return -1
+      if (balA !== balB) return (balA - balB) * factor
+      return (Number(a.documentFolio ?? 0) - Number(b.documentFolio ?? 0)) * factor
+    }
     case 'monetaryStatus': {
       const rank = (e: ReconciledInvoiceEntry) =>
         e.monetary.status === 'EXACT_MATCH'
@@ -928,4 +972,64 @@ export function filterAndPaginateBsaleInvoices(
     startIndex: totalItems === 0 ? 0 : startOffset + 1,
     endIndex: totalItems === 0 ? 0 : startOffset + items.length,
   }
+}
+
+/**
+ * Filtra en memoria las incidencias de Bodega (FA sin par SII y GD pendientes)
+ * sin generar consultas adicionales.
+ */
+export function filterBodegaIncidents(
+  incidents: ReconciledInvoiceEntry[],
+  params?: Pick<
+    BsaleInvoiceFilterParams,
+    'searchQuery' | 'supplierRut' | 'folioQuery' | 'receiptDateFrom' | 'receiptDateTo'
+  >,
+): ReconciledInvoiceEntry[] {
+  const searchQuery = (params?.searchQuery ?? '')
+    .toLocaleLowerCase('es-CL')
+    .trim()
+  const supplierRut = (params?.supplierRut ?? 'ALL').trim()
+  const folioQuery = (params?.folioQuery ?? '').trim()
+  const receiptDateFrom = (params?.receiptDateFrom ?? '').trim()
+  const receiptDateTo = (params?.receiptDateTo ?? '').trim()
+
+  return incidents.filter(incident => {
+    if (
+      supplierRut !== 'ALL' &&
+      incident.issuerRutNormalized !== supplierRut
+    ) {
+      return false
+    }
+
+    if (folioQuery) {
+      const cleanFolioQuery = folioQuery.replace(/^0+([0-9])/, '$1')
+      const entryFolio = incident.documentFolio ?? ''
+      if (!entryFolio.includes(cleanFolioQuery)) {
+        return false
+      }
+    }
+
+    if (receiptDateFrom || receiptDateTo) {
+      const latestReceiptDate = getLatestReceiptReceivedDate(incident)
+      if (!latestReceiptDate) return false
+      if (receiptDateFrom && latestReceiptDate < receiptDateFrom) return false
+      if (receiptDateTo && latestReceiptDate > receiptDateTo) return false
+    }
+
+    if (!searchQuery) return true
+
+    const haystack = [
+      incident.bodegaSupplierName ?? '',
+      incident.bsaleSupplierName ?? '',
+      incident.issuerRutNormalized ?? '',
+      formatRut(incident.issuerRutNormalized),
+      incident.documentFolio ?? '',
+      `${incident.bodegaDocumentType ?? ''} ${incident.documentFolio ?? ''}`,
+      ...incident.purchaseOrderCorrelatives,
+    ]
+      .join(' ')
+      .toLocaleLowerCase('es-CL')
+
+    return haystack.includes(searchQuery)
+  })
 }
