@@ -81,6 +81,15 @@ function extractDetails(value: unknown): { items: BsaleRawDetail[]; complete: bo
   return { items: page.items as BsaleRawDetail[], complete: count == null || page.items.length >= count }
 }
 
+function formatNormalizedProductName(productName: string | null | undefined, variantDescription: string | null | undefined): string {
+  const pName = (productName ?? '').trim()
+  const vDesc = (variantDescription ?? '').trim()
+  if (!vDesc) return pName || 'Producto Desconocido'
+  if (!pName) return vDesc || 'Producto Desconocido'
+  if (vDesc.toLowerCase() === pName.toLowerCase()) return pName
+  return `${pName} ${vDesc}`.trim()
+}
+
 async function resolveNormalizedProductNames(companyId: string, nvBsaleId: number, variantIds: number[], signal: AbortSignal): Promise<NormalizedProductNames> {
   if (variantIds.length === 0) return {}
   if (signal.aborted) throw providerError('UNAVAILABLE', 'Se canceló la resolución de nombres normalizados.')
@@ -93,12 +102,53 @@ async function resolveNormalizedProductNames(companyId: string, nvBsaleId: numbe
     .eq('nv_bsale_id', nvBsaleId)
     .in('variant_id', variantIds)
   if (error) throw providerError('INCOMPLETE', `No se pudo resolver el nombre normalizado de los productos: ${error.message}`)
-  const names = Object.fromEntries(
+  const names: NormalizedProductNames = Object.fromEntries(
     (data ?? [])
       .filter(row => Number.isFinite(Number(row.variant_id)) && typeof row.product_name === 'string' && row.product_name.trim())
       .map(row => [Number(row.variant_id), row.product_name.trim()]),
   )
-  const missingVariantIds = variantIds.filter(variantId => !names[variantId])
+  let missingVariantIds = variantIds.filter(variantId => !names[variantId])
+  if (missingVariantIds.length > 0) {
+    // Si la versión física vigente en Bsale aún no está en el espejo local de documentos,
+    // resolver desde el catálogo local (bsale_variants + bsale_products) con la misma regla de la vista.
+    const { data: variantsData, error: variantsError } = await db.schema('integraciones')
+      .from('bsale_variants')
+      .select('bsale_id, description, bsale_product_id')
+      .eq('company_id', companyId)
+      .in('bsale_id', missingVariantIds)
+    if (variantsError) {
+      throw providerError('INCOMPLETE', `No se pudo resolver el catálogo de variantes Bsale: ${variantsError.message}`)
+    }
+    const productIds = [...new Set(
+      (variantsData ?? [])
+        .map(row => Number(row.bsale_product_id))
+        .filter(id => Number.isFinite(id)),
+    )]
+    const productsById = new Map<number, string>()
+    if (productIds.length > 0) {
+      const { data: productsData, error: productsError } = await db.schema('integraciones')
+        .from('bsale_products')
+        .select('bsale_id, name')
+        .eq('company_id', companyId)
+        .in('bsale_id', productIds)
+      if (productsError) {
+        throw providerError('INCOMPLETE', `No se pudo resolver el catálogo de productos Bsale: ${productsError.message}`)
+      }
+      for (const prod of productsData ?? []) {
+        const id = Number(prod.bsale_id)
+        if (Number.isFinite(id) && typeof prod.name === 'string') {
+          productsById.set(id, prod.name)
+        }
+      }
+    }
+    for (const variant of variantsData ?? []) {
+      const variantId = Number(variant.bsale_id)
+      if (!Number.isFinite(variantId)) continue
+      const productName = variant.bsale_product_id != null ? productsById.get(Number(variant.bsale_product_id)) : null
+      names[variantId] = formatNormalizedProductName(productName, variant.description as string | null | undefined)
+    }
+    missingVariantIds = variantIds.filter(variantId => !names[variantId])
+  }
   if (missingVariantIds.length > 0) {
     throw providerError('INCOMPLETE', `Faltan nombres normalizados para las variantes Bsale: ${missingVariantIds.join(', ')}.`)
   }

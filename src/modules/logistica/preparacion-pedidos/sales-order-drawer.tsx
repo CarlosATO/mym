@@ -2,7 +2,7 @@
 
 import { X, MapPin, Package, User, FileText, Printer, Building2, Hash, AlertTriangle, LockKeyhole, CheckCircle2, Loader2, CheckCheck, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
-import { SalesOrderPreparationCardInfo, SalesOrderPreparationItem, SalesOrderPreparationLine, confirmSalesOrderPreparationLine, getSalesOrderClientData, SalesOrderClientData, getSalesOrderPreparationLines, getSalesOrderPreparationMovements, SalesOrderPreparationMovement } from '@/app/actions/logistica/sales-order-preparation'
+import { SalesOrderPreparationCardInfo, SalesOrderPreparationItem, SalesOrderPreparationLine, confirmSalesOrderPreparationLine, getSalesOrderClientData, SalesOrderClientData, getSalesOrderPreparationLines, getSalesOrderPreparationMovements, getSalesOrderPreparationPrintData, SalesOrderPreparationMovement } from '@/app/actions/logistica/sales-order-preparation'
 import { acceptSalesOrderPreparationCommercialChanges, type CommercialAcceptanceResult } from '@/app/actions/logistica/sales-order-preparation-commercial-acceptance'
 import type { PreparationCardSyncResult } from '@/app/actions/logistica/sales-order-preparation-incident-sync'
 import { generatePreparationOrdersPdf, openPreparationOrdersPdf } from '@/lib/pdf/generate-preparation-orders-pdf'
@@ -36,7 +36,7 @@ interface SalesOrderDrawerProps {
   onTakePreparation: (card: SalesOrderPreparationCardInfo) => void | Promise<void>
   onOwnershipConflict: () => void | Promise<void>
   onClose: () => void
-  onTransition: (card: SalesOrderPreparationCardInfo, toStatus: string, observation?: string) => Promise<{ ok: boolean; error?: string }>
+  onTransition: (card: SalesOrderPreparationCardInfo, toStatus: string, observation?: string) => Promise<{ ok: boolean; data?: unknown; error?: string }>
   commercialAlert?: PreparationCommercialAlert | null
   openCommercialIncidentCount?: number
   onCommercialAcceptanceSuccess?: (cardId: string) => void
@@ -680,9 +680,8 @@ export function SalesOrderDrawer({
     setIsPrinting(true)
     setPrintError(null)
 
+    let movedToPreparation = false
     try {
-      // El documento se construye antes de mover la tarjeta: si falla, no cambia el estado.
-      const blob = generatePreparationOrdersPdf([{ card, items, clientData }])
       const moveResult = await onTransition(card, 'IN_PREPARATION')
 
       if (!moveResult.ok) {
@@ -691,16 +690,42 @@ export function SalesOrderDrawer({
         reportLockConflict(moveResult.error)
         return
       }
+      movedToPreparation = true
 
-      openPreparationOrdersPdf(blob, printWindow, `preparacion-nv-${card.nv_folio}.pdf`)
-      const lines = await getSalesOrderPreparationLines(card.company_id, card.card_id)
+      const verifiedNvId = (
+        moveResult.data && typeof moveResult.data === 'object' && 'current_bsale_nv_id' in moveResult.data
+        && typeof (moveResult.data as { current_bsale_nv_id?: unknown }).current_bsale_nv_id === 'number'
+      )
+        ? (moveResult.data as { current_bsale_nv_id: number }).current_bsale_nv_id
+        : card.nv_bsale_id
+
+      const [lines, printData] = await Promise.all([
+        getSalesOrderPreparationLines(card.company_id, card.card_id),
+        getSalesOrderPreparationPrintData(card.company_id, [verifiedNvId]),
+      ])
       onPreparationLinesChange(lines.data)
       if (movementsLoaded) {
         await loadMovements()
       }
+
+      if (printData.error || !printData.data) {
+        throw new Error(printData.error || 'No se pudieron cargar los datos verificados de impresión.')
+      }
+
+      const verifiedCard = { ...card, nv_bsale_id: verifiedNvId }
+      const verifiedItems = printData.data.itemsByNv[String(verifiedNvId)] ?? items
+      const verifiedClientData = printData.data.clientByNv[String(verifiedNvId)] ?? clientData
+      const blob = generatePreparationOrdersPdf([{ card: verifiedCard, items: verifiedItems, preparationLines: lines.data, clientData: verifiedClientData }])
+
+      openPreparationOrdersPdf(blob, printWindow, `preparacion-nv-${card.nv_folio}.pdf`)
     } catch (err) {
       closePdfWindow(printWindow)
-      setPrintError(err instanceof Error ? err.message : 'No se pudo generar el PDF de preparación.')
+      const baseMsg = err instanceof Error ? err.message : 'No se pudo generar el PDF de preparación.'
+      setPrintError(
+        movedToPreparation
+          ? `La NV pasó a En preparación, pero falló la impresión (${baseMsg}). Puedes reimprimir desde el botón Imprimir sin reiniciar ni perder la preparación.`
+          : baseMsg,
+      )
     } finally {
       setIsPrinting(false)
     }

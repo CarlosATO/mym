@@ -243,7 +243,7 @@ const COLUMNS: KanbanColumn[] = [
 
 type PreparationLockPatch = Partial<Pick<
   SalesOrderPreparationCardInfo,
-  'assigned_user_id' | 'assigned_user_name' | 'locked_by_user_id' | 'locked_by_user_name' | 'locked_at'
+  'assigned_user_id' | 'assigned_user_name' | 'locked_by_user_id' | 'locked_by_user_name' | 'locked_at' | 'nv_bsale_id'
 >>
 
 function readPreparationLockPatch(value: unknown): PreparationLockPatch | null {
@@ -255,6 +255,9 @@ function readPreparationLockPatch(value: unknown): PreparationLockPatch | null {
   if ('locked_by_user_id' in source) patch.locked_by_user_id = (source.locked_by_user_id as string | null) ?? null
   if ('locked_by_user_name' in source) patch.locked_by_user_name = (source.locked_by_user_name as string | null) ?? null
   if ('locked_at' in source) patch.locked_at = (source.locked_at as string | null) ?? null
+  if (typeof source.current_bsale_nv_id === 'number' && Number.isFinite(source.current_bsale_nv_id)) {
+    patch.nv_bsale_id = source.current_bsale_nv_id
+  }
   return Object.keys(patch).length > 0 ? patch : null
 }
 
@@ -2092,7 +2095,7 @@ export function SalesOrderPreparationPanel({
     }
   }, [loadBoard, refreshAuditLocks, refreshSyncQueueSnapshot, trackQueueRequestId])
 
-  const transitionCard = async (card: SalesOrderPreparationCardInfo, toStatus: string, observation?: string): Promise<{ ok: boolean; error?: string }> => {
+  const transitionCard = async (card: SalesOrderPreparationCardInfo, toStatus: string, observation?: string): Promise<{ ok: boolean; data?: unknown; error?: string }> => {
     if (pendingCardIds.has(card.card_id) || card.status === toStatus) {
       return { ok: false, error: 'La tarjeta ya está siendo procesada o ya se encuentra en ese estado.' }
     }
@@ -2133,7 +2136,7 @@ export function SalesOrderPreparationPanel({
       })
       toast.success(`NV #${card.nv_folio} movida exitosamente`)
       setPendingMovement(null)
-      return { ok: true }
+      return { ok: true, data: res.data }
     } catch (cause) {
       pendingStatusByCardRef.current.delete(card.card_id)
       boardRequestSeqRef.current += 1
@@ -2242,7 +2245,12 @@ export function SalesOrderPreparationPanel({
     }
     boardRequestSeqRef.current += 1
 
-    const moved = results.filter(result => result.ok).map(result => result.card)
+    const moved = results
+      .filter(result => result.ok)
+      .map(result => {
+        const patch = readPreparationLockPatch(result.data)
+        return patch ? { ...result.card, ...patch } : result.card
+      })
     const failed = results
       .filter(result => !result.ok)
       .map(result => ({ card: result.card, error: result.error }))
@@ -2314,34 +2322,47 @@ export function SalesOrderPreparationPanel({
     setIsBulkPrinting(true)
     setBulkPrintError(null)
 
+    let movedCardsCount = 0
     try {
+      const moveResult = mode === 'prepare'
+        ? await moveCardsToPreparation(targets)
+        : { moved: targets, failed: [] as Array<{ card: SalesOrderPreparationCardInfo; error: string }> }
+
+      const printableCards = mode === 'prepare' ? moveResult.moved : targets
+      movedCardsCount = mode === 'prepare' ? moveResult.moved.length : 0
+      if (printableCards.length === 0) {
+        closePrintWindow(printWindow)
+        if (moveResult.failed.length > 0) {
+          const message = moveResult.failed
+            .map(failure => `NV #${failure.card.nv_folio}: ${failure.error}`)
+            .join(' · ')
+          setBulkPrintError(message)
+        }
+        return
+      }
+
       const printData = await getSalesOrderPreparationPrintData(
         companyId,
-        targets.map(card => card.nv_bsale_id),
+        printableCards.map(card => card.nv_bsale_id),
       )
       if (printData.error || !printData.data) {
         throw new Error(printData.error || 'No se pudieron cargar los datos de impresión.')
       }
 
-      const entries = targets.map(card => ({
+      const entries = printableCards.map(card => ({
         card,
         items: printData.data?.itemsByNv[String(card.nv_bsale_id)] ?? [],
         clientData: printData.data?.clientByNv[String(card.nv_bsale_id)] ?? null,
       }))
 
-      // Primero se construye el documento. Si falla, ninguna tarjeta se mueve.
       const blob = generatePreparationOrdersPdf(entries)
-
-      const moveResult = mode === 'prepare'
-        ? await moveCardsToPreparation(targets)
-        : { moved: [], failed: [] as Array<{ card: SalesOrderPreparationCardInfo; error: string }> }
 
       openPreparationOrdersPdf(
         blob,
         printWindow,
-        targets.length === 1
-          ? `preparacion-nv-${targets[0].nv_folio}.pdf`
-          : `preparacion-${targets.length}-notas-venta.pdf`,
+        printableCards.length === 1
+          ? `preparacion-nv-${printableCards[0].nv_folio}.pdf`
+          : `preparacion-${printableCards.length}-notas-venta.pdf`,
       )
 
       if (moveResult.failed.length > 0) {
@@ -2351,20 +2372,23 @@ export function SalesOrderPreparationPanel({
         setBulkPrintError(message)
       } else if (mode === 'prepare') {
         toast.success(
-          targets.length === 1
-            ? `NV #${targets[0].nv_folio} impresa y en preparación`
-            : `${targets.length} Notas de Venta impresas y en preparación`,
+          printableCards.length === 1
+            ? `NV #${printableCards[0].nv_folio} impresa y en preparación`
+            : `${printableCards.length} Notas de Venta impresas y en preparación`,
         )
       } else {
         toast.success(
-          targets.length === 1
-            ? `NV #${targets[0].nv_folio} impresa sin cambiar estado`
-            : `${targets.length} Notas de Venta impresas sin cambiar estado`,
+          printableCards.length === 1
+            ? `NV #${printableCards[0].nv_folio} impresa sin cambiar estado`
+            : `${printableCards.length} Notas de Venta impresas sin cambiar estado`,
         )
       }
     } catch (err) {
       closePrintWindow(printWindow)
-      const message = err instanceof Error ? err.message : 'No se pudo generar el documento de preparación.'
+      const baseMsg = err instanceof Error ? err.message : 'No se pudo generar el documento de preparación.'
+      const message = mode === 'prepare' && movedCardsCount > 0
+        ? `${movedCardsCount} NV pasaron a En preparación, pero falló la impresión (${baseMsg}). Puedes reimprimir desde cada tarjeta sin reiniciar la preparación.`
+        : baseMsg
       setBulkPrintError(message)
       toast.error(message)
     } finally {

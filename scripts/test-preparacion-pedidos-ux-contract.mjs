@@ -72,13 +72,14 @@ test('detalle muestra encabezado, direcciones y líneas SKU/descripción/cantida
   assert.match(drawer, /item\.quantity/)
 })
 
-test('impresión individual: PDF antes de mover y opción sin cambiar estado', () => {
+test('impresión individual: mueve primero para verificar versión vigente, luego genera PDF y ofrece opción sin cambiar estado', () => {
   const start = drawer.indexOf('const handlePrintAndPrepare')
   const end = drawer.indexOf('return (', start)
   const block = drawer.slice(start, end)
 
   assert.ok(start >= 0 && end > start)
-  assert.ok(block.indexOf('generatePreparationOrdersPdf') < block.indexOf("onTransition(card, 'IN_PREPARATION')"))
+  assert.ok(block.indexOf("onTransition(card, 'IN_PREPARATION')") < block.indexOf('getSalesOrderPreparationPrintData('))
+  assert.ok(block.indexOf('getSalesOrderPreparationPrintData(') < block.indexOf('generatePreparationOrdersPdf('))
   assert.match(drawer, /Imprimir y preparar/)
   assert.match(drawer, /Imprimir sin cambiar estado/)
   assert.match(drawer, /No se movió la NV/)
@@ -99,30 +100,32 @@ test('impresión masiva reutiliza una carga batch y no N+1', () => {
   assert.match(actions, /\.in\('nv_bsale_id', nvIds\)/)
   assert.match(actions, /\.in\('bsale_id', nvIds\)/)
   assert.match(actions, /\.in\('bsale_client_id', clientIds\)/)
-  assert.match(panel, /getSalesOrderPreparationPrintData\(\s*companyId,\s*targets\.map/)
+  assert.match(panel, /getSalesOrderPreparationPrintData\(\s*companyId,\s*printableCards\.map/)
   assert.match(panel, /generatePreparationOrdersPdf\(entries\)/)
 })
 
-test('lote genera primero el documento y mueve después con rollback individual', () => {
+test('lote mueve primero con verificación vigente y luego imprime con rollback individual', () => {
   const start = panel.indexOf('const handleBulkPrint = async')
   const end = panel.indexOf('const handleDragStart', start)
   const block = panel.slice(start, end)
 
   assert.ok(start >= 0 && end > start)
-  assert.ok(block.indexOf('generatePreparationOrdersPdf(entries)') < block.indexOf('moveCardsToPreparation(targets)'))
+  assert.ok(block.indexOf('moveCardsToPreparation(targets)') < block.indexOf('getSalesOrderPreparationPrintData('))
+  assert.ok(block.indexOf('getSalesOrderPreparationPrintData(') < block.indexOf('generatePreparationOrdersPdf(entries)'))
   assert.match(block, /mode === 'prepare'/)
   assert.match(panel, /const moveResult = mode === 'prepare'/)
   assert.match(panel, /failedIds[\s\S]*status: 'PENDING_ROUTE_PREP'/)
   assert.match(panel, /setTransitionError\(message\)/)
 })
 
-test('fallo de PDF no mueve tarjetas y fallo server no deja UI falsa', () => {
+test('fallo de movimiento no imprime y fallo de impresión tras mover permite reimprimir', () => {
   const start = drawer.indexOf('const handlePrintAndPrepare')
   const end = drawer.indexOf('return (', start)
   const block = drawer.slice(start, end)
 
-  assert.ok(block.indexOf('generatePreparationOrdersPdf') < block.indexOf("onTransition(card, 'IN_PREPARATION')"))
+  assert.ok(block.indexOf("onTransition(card, 'IN_PREPARATION')") < block.indexOf('generatePreparationOrdersPdf'))
   assert.match(block, /closePdfWindow\(printWindow\)/)
+  assert.match(block, /Puedes reimprimir desde el botón Imprimir sin reiniciar ni perder la preparación/)
   assert.match(panel, /status: 'PENDING_ROUTE_PREP'/)
   assert.match(panel, /setBulkPrintError\(message\)/)
 })

@@ -11,6 +11,7 @@ import { extractBsaleRelationIdFromHref, parseCommerciallyBlocked } from '@/lib/
 import { getSafeHttpsHostname, validateBsalePdfResponseUrl, validateBsalePdfUrl, validateBsaleRedirectUrl } from '@/lib/integraciones/invoice-print-assistant'
 import { requirePreparationCardAccess, requirePreparationCardMoveAuthorization, requirePreparationLineConfirmationAuthorization, requireWmsPermission, type WmsAuthorization } from './authorization'
 import { getSalesOrderPreparationCommercialAlert } from './sales-order-preparation-commercial'
+import { prepareInitialCommercialVersionForStart, type InitialCommercialVersionPayload, type InitialPreparationCardRecord } from '@/lib/logistica/preparation-initial-commercial'
 import {
   PREPARATION_COMMERCIAL_CHANGE_AUDIT_BLOCK_MESSAGE,
   PREPARATION_COMMERCIAL_UNAVAILABLE_AUDIT_BLOCK_MESSAGE,
@@ -2129,6 +2130,51 @@ export async function moveSalesOrderPreparationCard(params: {
     const companyId = auth.companyId
 
     // -----------------------------------------------------------------------
+    // 4b. Si es un inicio nuevo de preparación (PENDING_ROUTE_PREP -> IN_PREPARATION
+    //     sin líneas ni versiones previas), verificar la versión vigente en Bsale
+    //     y asegurar el espejo local antes de materializar.
+    // -----------------------------------------------------------------------
+    let initialCommercialVersion: InitialCommercialVersionPayload | null = null
+    if (params.toStatus === 'IN_PREPARATION') {
+      const [cardRes, linesCountRes, versionsCountRes] = await Promise.all([
+        admin.schema('logistica')
+          .from('sales_order_preparation_cards')
+          .select('id, company_id, status, bsale_nv_id, bsale_nv_folio, canonical_bsale_token, current_bsale_nv_id')
+          .eq('id', params.cardId)
+          .eq('company_id', companyId)
+          .maybeSingle(),
+        admin.schema('logistica')
+          .from('sales_order_preparation_lines')
+          .select('id', { count: 'exact', head: true })
+          .eq('company_id', companyId)
+          .eq('card_id', params.cardId),
+        admin.schema('logistica')
+          .from('sales_order_preparation_commercial_versions')
+          .select('id', { count: 'exact', head: true })
+          .eq('company_id', companyId)
+          .eq('card_id', params.cardId),
+      ])
+
+      if (cardRes.error || !cardRes.data) {
+        return { ok: false, error: cardRes.error?.message || 'Tarjeta no encontrada o empresa invalida.' }
+      }
+      if (linesCountRes.error) {
+        return { ok: false, error: linesCountRes.error.message }
+      }
+      if (versionsCountRes.error) {
+        return { ok: false, error: versionsCountRes.error.message }
+      }
+
+      const initialResult = await prepareInitialCommercialVersionForStart({
+        companyId,
+        card: cardRes.data as InitialPreparationCardRecord,
+        hasExistingLines: (linesCountRes.count ?? 0) > 0,
+        hasExistingCommercialVersions: (versionsCountRes.count ?? 0) > 0,
+      })
+      initialCommercialVersion = initialResult.initialCommercialVersion
+    }
+
+    // -----------------------------------------------------------------------
     // 5. Invocar la RPC con service_role
     //    La RPC solo acepta GRANT EXECUTE TO service_role (post-000006)
     //    Se usa schema('logistica') explícito
@@ -2142,6 +2188,7 @@ export async function moveSalesOrderPreparationCard(params: {
         p_observation: params.observation?.trim() || null,
         p_user_id:     user.id,
         p_user_name:   userName,
+        ...(initialCommercialVersion ? { p_initial_commercial_version: initialCommercialVersion } : {}),
       })
 
     if (error) {
