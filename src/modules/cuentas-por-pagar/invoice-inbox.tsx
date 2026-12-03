@@ -39,6 +39,7 @@ import {
   extractSiiInvoicesFromReport,
   filterAndPaginateBsaleInvoices,
   formatSignedClpDifference,
+  getLatestReceiptReceivedDate,
   resolveFinancialAccreditationBadge,
   resolveFinancialInboxGroup,
   resolveMonetaryReconciliationBadge,
@@ -51,7 +52,7 @@ import {
 } from './bsale-reconciliation-view-model'
 import { formatClp, formatRut } from './validation-rules'
 
-const TABLE_PREFS_KEY = 'mym:cxp-bsale-reconciliation:table-v3'
+const TABLE_PREFS_KEY = 'mym:cxp-bsale-reconciliation:table-v4'
 
 const CXP_BSALE_COLUMNS: OperationalTableColumn[] = [
   {
@@ -61,6 +62,15 @@ const CXP_BSALE_COLUMNS: OperationalTableColumn[] = [
     maxWidth: 140,
     sortable: true,
     sortKey: 'emissionDate',
+    sortType: 'date',
+  },
+  {
+    id: 'receiptDate',
+    defaultWidth: 128,
+    minWidth: 104,
+    maxWidth: 170,
+    sortable: true,
+    sortKey: 'receiptDate',
     sortType: 'date',
   },
   {
@@ -179,6 +189,8 @@ export function InvoiceInbox({
   const [folioQuery, setFolioQuery] = useState('')
   const [dateFrom, setDateFrom] = useState('')
   const [dateTo, setDateTo] = useState('')
+  const [receiptDateFrom, setReceiptDateFrom] = useState('')
+  const [receiptDateTo, setReceiptDateTo] = useState('')
   const [financialPrimaryFilter, setFinancialPrimaryFilter] =
     useState<FinancialPrimaryFilterValue>('TO_PAY')
   const [reconciliationFilter, setReconciliationFilter] =
@@ -228,6 +240,8 @@ export function InvoiceInbox({
         folioQuery,
         dateFrom,
         dateTo,
+        receiptDateFrom,
+        receiptDateTo,
         financialPrimaryFilter,
         reconciliationFilter,
         sortColumn,
@@ -243,6 +257,8 @@ export function InvoiceInbox({
       folioQuery,
       dateFrom,
       dateTo,
+      receiptDateFrom,
+      receiptDateTo,
       financialPrimaryFilter,
       reconciliationFilter,
       sortColumn,
@@ -275,6 +291,8 @@ export function InvoiceInbox({
     folioQuery.trim() !== '' ||
     dateFrom !== '' ||
     dateTo !== '' ||
+    receiptDateFrom !== '' ||
+    receiptDateTo !== '' ||
     financialPrimaryFilter !== 'TO_PAY' ||
     reconciliationFilter !== 'ALL'
 
@@ -284,6 +302,8 @@ export function InvoiceInbox({
     setFolioQuery('')
     setDateFrom('')
     setDateTo('')
+    setReceiptDateFrom('')
+    setReceiptDateTo('')
     setFinancialPrimaryFilter('TO_PAY')
     setReconciliationFilter('ALL')
     setPage(1)
@@ -592,6 +612,7 @@ export function InvoiceInbox({
                 const isGd =
                   incident.category === 'GD_RECEIPT_WITHOUT_LINKED_INVOICE'
                 const docLabel = `${incident.bodegaDocumentType ?? 'DOC'} ${incident.documentFolio ?? 'S/F'}`
+                const latestReceivedDate = getLatestReceiptReceivedDate(incident)
                 const docDate = incident.dates.receiptDocumentDates[0] ?? null
                 return (
                   <div
@@ -640,8 +661,19 @@ export function InvoiceInbox({
                         {formatClp(incident.monetary.receivedGrossAmountClp)}
                       </p>
                       <p className="text-[10px] tabular-nums text-theme-text-muted">
-                        {formatCivilDate(docDate)}
+                        Recep.:{' '}
+                        {latestReceivedDate
+                          ? formatCivilDate(latestReceivedDate)
+                          : '—'}
                       </p>
+                      {docDate && docDate !== latestReceivedDate && (
+                        <p
+                          className="text-[9.5px] tabular-nums text-amber-600 dark:text-amber-400"
+                          title={`Fecha documento digitada en Bodega: ${incident.dates.receiptDocumentDates.map(d => formatCivilDate(d)).join(', ')}`}
+                        >
+                          Doc.: {formatCivilDate(docDate)}
+                        </p>
+                      )}
                     </div>
                   </div>
                 )
@@ -786,10 +818,10 @@ export function InvoiceInbox({
               />
             </label>
 
-            {/* Filtro de fecha desde / hasta */}
-            <label className="inline-flex items-center gap-1">
+            {/* Filtro de fecha de emisión desde / hasta */}
+            <div className="inline-flex items-center gap-1">
               <span className="text-[10.5px] font-medium text-theme-text-muted">
-                Desde
+                Emisión
               </span>
               <input
                 type="date"
@@ -801,12 +833,7 @@ export function InvoiceInbox({
                 aria-label="Fecha de emisión desde"
                 className={cn(erpInputClass, 'h-7 w-[124px] px-1.5 text-xs')}
               />
-            </label>
-
-            <label className="inline-flex items-center gap-1">
-              <span className="text-[10.5px] font-medium text-theme-text-muted">
-                Hasta
-              </span>
+              <span className="text-[10.5px] text-theme-text-muted">–</span>
               <input
                 type="date"
                 value={dateTo}
@@ -817,7 +844,35 @@ export function InvoiceInbox({
                 aria-label="Fecha de emisión hasta"
                 className={cn(erpInputClass, 'h-7 w-[124px] px-1.5 text-xs')}
               />
-            </label>
+            </div>
+
+            {/* Filtro de fecha de recepción en bodega desde / hasta */}
+            <div className="inline-flex items-center gap-1">
+              <span className="text-[10.5px] font-medium text-theme-text-muted">
+                Recep. bodega
+              </span>
+              <input
+                type="date"
+                value={receiptDateFrom}
+                onChange={e => {
+                  setReceiptDateFrom(e.target.value)
+                  setPage(1)
+                }}
+                aria-label="Fecha de recepción en bodega desde"
+                className={cn(erpInputClass, 'h-7 w-[124px] px-1.5 text-xs')}
+              />
+              <span className="text-[10.5px] text-theme-text-muted">–</span>
+              <input
+                type="date"
+                value={receiptDateTo}
+                onChange={e => {
+                  setReceiptDateTo(e.target.value)
+                  setPage(1)
+                }}
+                aria-label="Fecha de recepción en bodega hasta"
+                className={cn(erpInputClass, 'h-7 w-[124px] px-1.5 text-xs')}
+              />
+            </div>
 
             {/* Filtro por Estado de Conciliación */}
             <label>
@@ -906,6 +961,7 @@ export function InvoiceInbox({
             <thead className="text-[10.5px] font-semibold uppercase tracking-wide text-slate-500 dark:text-theme-text-muted [&_th]:sticky [&_th]:top-0 [&_th]:z-10 [&_th]:border-b [&_th]:border-theme-border [&_th]:bg-slate-50 dark:[&_th]:bg-theme-surface">
               <tr>
                 {renderSortableHeader('emissionDate', 'Emisión')}
+                {renderSortableHeader('receiptDate', 'Recepción bodega')}
                 {renderSortableHeader('supplier', 'Proveedor')}
                 {renderSortableHeader('folio', 'Folio')}
                 {renderSortableHeader('financialStatus', 'Estado financiero / Saldo')}
@@ -949,6 +1005,7 @@ export function InvoiceInbox({
                   const financialBadge =
                     resolveFinancialAccreditationBadge(financialOverlay)
                   const dueDateInfo = financialOverlay?.dueDateInfo
+                  const latestReceivedDate = getLatestReceiptReceivedDate(entry)
                   const supplierName =
                     entry.bodegaSupplierName ||
                     entry.bsaleSupplierName ||
@@ -971,26 +1028,46 @@ export function InvoiceInbox({
                       )}
                       title="Doble clic para abrir el panel lateral de conciliación y respaldos"
                     >
-                      {/* 1. Fecha de emisión */}
+                      {/* 1. Fecha de emisión oficial SII */}
                       <td className="px-2.5 py-1.5 whitespace-nowrap">
-                        <div className="flex items-center gap-1 font-medium tabular-nums text-theme-text">
-                          <CalendarDays className="h-3 w-3 shrink-0 text-theme-text-muted" />
-                          <span>
-                            {formatCivilDate(entry.dates.siiEmissionDate)}
-                          </span>
-                        </div>
-                        {entry.dates.hasDocumentDateMismatch &&
-                          entry.receiptCount > 0 && (
-                            <span
-                              className="mt-0.5 block truncate text-[10px] font-medium text-amber-600 dark:text-amber-400"
-                              title={`Fecha documento digitada en Bodega: ${entry.dates.receiptDocumentDates.join(', ')}`}
-                            >
-                              Doc. Bodega:{' '}
-                              {formatCivilDate(
-                                entry.dates.receiptDocumentDates[0],
-                              )}
+                        {entry.dates.siiEmissionDate ? (
+                          <div className="flex items-center gap-1 font-medium tabular-nums text-theme-text">
+                            <CalendarDays className="h-3 w-3 shrink-0 text-theme-text-muted" />
+                            <span>
+                              {formatCivilDate(entry.dates.siiEmissionDate)}
                             </span>
-                          )}
+                          </div>
+                        ) : (
+                          <span className="text-theme-text-muted">—</span>
+                        )}
+                      </td>
+
+                      {/* 2. Fecha física de recepción en Bodega */}
+                      <td
+                        className="px-2.5 py-1.5 whitespace-nowrap"
+                        title={
+                          entry.dates.receiptReceivedDates.length > 0
+                            ? `Recepciones en Bodega: ${entry.dates.receiptReceivedDates.map(d => formatCivilDate(d)).join(', ')}`
+                            : 'Sin recepción física registrada en Bodega'
+                        }
+                      >
+                        {latestReceivedDate ? (
+                          <div>
+                            <div className="flex items-center gap-1 font-medium tabular-nums text-theme-text">
+                              <CalendarDays className="h-3 w-3 shrink-0 text-theme-text-muted" />
+                              <span>
+                                {formatCivilDate(latestReceivedDate)}
+                              </span>
+                            </div>
+                            {entry.dates.receiptReceivedDates.length > 1 && (
+                              <span className="mt-0.5 block truncate text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                                {entry.dates.receiptReceivedDates.length} fechas
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-theme-text-muted">—</span>
+                        )}
                       </td>
 
                       {/* 2. Proveedor (tamaño destacado) */}
@@ -1198,6 +1275,21 @@ export function InvoiceInbox({
                             {monetaryBadge.detail}
                           </span>
                         )}
+                        {entry.dates.hasDocumentDateMismatch &&
+                          entry.receiptCount > 0 && (
+                            <span
+                              className="mt-0.5 inline-flex items-center gap-0.5 truncate text-[10px] font-medium text-amber-600 dark:text-amber-400"
+                              title={`Alerta documental: fecha de documento digitada en Bodega (${entry.dates.receiptDocumentDates.map(d => formatCivilDate(d)).join(', ') || 'Sin fecha'}) difiere de la emisión SII`}
+                            >
+                              <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                              Doc. Bodega:{' '}
+                              {entry.dates.receiptDocumentDates[0]
+                                ? formatCivilDate(
+                                    entry.dates.receiptDocumentDates[0],
+                                  )
+                                : 'Sin fecha'}
+                            </span>
+                          )}
                       </td>
 
                       {/* 10. Estado de recepción (Físico en Bodega) */}

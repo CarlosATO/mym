@@ -1,4 +1,5 @@
 import { KNOWN_COMPANY_IDS } from '@/lib/bsale/company-config'
+import { toSantiagoCivilDate } from '@/lib/datetime'
 
 export const CAYLO_COMPANY_ID = KNOWN_COMPANY_IDS.CAYLO
 
@@ -583,11 +584,7 @@ export function reconcileBsaleAndBodegaForCaylo(params: {
       return true
     })
 
-    const receivedDate = receipt.received_at
-      ? String(receipt.received_at).slice(0, 10)
-      : receipt.created_at
-        ? String(receipt.created_at).slice(0, 10)
-        : null
+    const receivedDate = toSantiagoCivilDate(receipt.received_at)
 
     const enriched: EnrichedWarehouseReceipt = {
       receipt,

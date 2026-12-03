@@ -1348,6 +1348,242 @@ async function runUnitTests() {
   assert.match(detailPanelSource, /getCxpBsaleDocumentSignedUrl/)
   assert.match(detailPanelSource, /getCxpWarehouseReceiptDocumentSignedUrl/)
 
+  // CxP-01: Separación de fechas de emisión SII y recepción de Bodega (America/Santiago)
+  const { toSantiagoCivilDate } = await import('@/lib/datetime')
+  const { getLatestReceiptReceivedDate } = await import(
+    '@/modules/cuentas-por-pagar/bsale-reconciliation-view-model'
+  )
+
+  assert.equal(toSantiagoCivilDate('2026-12-01T01:30:00Z'), '2026-11-30')
+  assert.equal(toSantiagoCivilDate('2026-11-30T15:00:00Z'), '2026-11-30')
+  assert.equal(toSantiagoCivilDate('2026-11-30'), '2026-11-30')
+  assert.equal(toSantiagoCivilDate(null), null)
+
+  const cxp01Report = reconcileBsaleAndBodegaForCaylo({
+    bsaleDocuments: [
+      {
+        bsale_document_id: 9001,
+        company_id: CAYLO_COMPANY_ID,
+        code_sii: '33',
+        document_number: 9001,
+        document_folio: '9001',
+        client_code: '76.111.111-1',
+        issuer_rut_normalized: '761111111',
+        client_activity: 'PROVEEDOR CXP01',
+        emission_date: '2026-11-25',
+        exempt_amount: 0,
+        net_amount: 1000,
+        iva_amount: 190,
+        specific_tax_amount: 0,
+        total_amount: 1190,
+      },
+      {
+        bsale_document_id: 9002,
+        company_id: CAYLO_COMPANY_ID,
+        code_sii: '33',
+        document_number: 9002,
+        document_folio: '9002',
+        client_code: '76.111.111-1',
+        issuer_rut_normalized: '761111111',
+        client_activity: 'PROVEEDOR CXP01',
+        emission_date: '2026-11-28',
+        exempt_amount: 0,
+        net_amount: 1000,
+        iva_amount: 190,
+        specific_tax_amount: 0,
+        total_amount: 1190,
+      },
+      {
+        bsale_document_id: 9003,
+        company_id: CAYLO_COMPANY_ID,
+        code_sii: '33',
+        document_number: 9003,
+        document_folio: '9003',
+        client_code: '76.111.111-1',
+        issuer_rut_normalized: '761111111',
+        client_activity: 'PROVEEDOR CXP01',
+        emission_date: '2026-11-29',
+        exempt_amount: 0,
+        net_amount: 1000,
+        iva_amount: 190,
+        specific_tax_amount: 0,
+        total_amount: 1190,
+      },
+    ],
+    suppliers: [
+      {
+        id: 'sup-cxp01',
+        company_id: CAYLO_COMPANY_ID,
+        business_name: 'PROVEEDOR CXP01',
+        rut: '76.111.111-1',
+        rut_normalized: '761111111',
+      },
+    ],
+    purchaseOrders: [
+      {
+        id: 'po-cxp01-1',
+        company_id: CAYLO_COMPANY_ID,
+        correlative: 'OC-9001',
+        supplier_id: 'sup-cxp01',
+        po_type: 'PRODUCTOS',
+        status: 'RECEPCION_TOTAL',
+        receipt_status: 'RECEPCION_TOTAL',
+        is_active: true,
+      },
+      {
+        id: 'po-cxp01-2',
+        company_id: CAYLO_COMPANY_ID,
+        correlative: 'OC-9002',
+        supplier_id: 'sup-cxp01',
+        po_type: 'PRODUCTOS',
+        status: 'RECEPCION_TOTAL',
+        receipt_status: 'RECEPCION_TOTAL',
+        is_active: true,
+      },
+    ],
+    receipts: [
+      // Múltiples recepciones para folio 9001: una cruza medianoche UTC (2026-12-01T01:30Z -> 2026-11-30)
+      {
+        id: 'rec-9001-a',
+        company_id: CAYLO_COMPANY_ID,
+        purchase_order_id: 'po-cxp01-1',
+        receipt_number: 'REC-9001-A',
+        receiving_type: 'WAREHOUSE',
+        status: 'COMPLETED',
+        document_type: 'FA',
+        document_number: '9001',
+        document_date: '2026-11-25',
+        received_at: '2026-11-26T15:00:00Z',
+        receipt_total_net: 500,
+        receipt_total_tax: 95,
+        receipt_total_gross: 595,
+      },
+      {
+        id: 'rec-9001-b',
+        company_id: CAYLO_COMPANY_ID,
+        purchase_order_id: 'po-cxp01-1',
+        receipt_number: 'REC-9001-B',
+        receiving_type: 'WAREHOUSE',
+        status: 'COMPLETED',
+        document_type: 'FA',
+        document_number: '9001',
+        document_date: '2026-11-25',
+        received_at: '2026-12-01T01:30:00Z',
+        receipt_total_net: 500,
+        receipt_total_tax: 95,
+        receipt_total_gross: 595,
+      },
+      // Folio 9002 recibido antes (2026-11-28)
+      {
+        id: 'rec-9002',
+        company_id: CAYLO_COMPANY_ID,
+        purchase_order_id: 'po-cxp01-2',
+        receipt_number: 'REC-9002',
+        receiving_type: 'WAREHOUSE',
+        status: 'COMPLETED',
+        document_type: 'FA',
+        document_number: '9002',
+        document_date: '2026-11-28',
+        received_at: '2026-11-28T16:00:00Z',
+        receipt_total_net: 1000,
+        receipt_total_tax: 190,
+        receipt_total_gross: 1190,
+      },
+      // Incidencia Bodega sin factura SII (document_date más antiguo pero received_at más reciente)
+      {
+        id: 'rec-inc-1',
+        company_id: CAYLO_COMPANY_ID,
+        purchase_order_id: 'po-cxp01-2',
+        receipt_number: 'REC-INC-1',
+        receiving_type: 'WAREHOUSE',
+        status: 'COMPLETED',
+        document_type: 'FA',
+        document_number: '9991',
+        document_date: '2026-11-10',
+        received_at: '2026-12-02T14:00:00Z',
+        receipt_total_net: 500,
+        receipt_total_tax: 95,
+        receipt_total_gross: 595,
+      },
+      {
+        id: 'rec-inc-2',
+        company_id: CAYLO_COMPANY_ID,
+        purchase_order_id: 'po-cxp01-2',
+        receipt_number: 'REC-INC-2',
+        receiving_type: 'WAREHOUSE',
+        status: 'COMPLETED',
+        document_type: 'GD',
+        document_number: '9992',
+        document_date: '2026-11-20',
+        received_at: '2026-11-21T14:00:00Z',
+        receipt_total_net: 500,
+        receipt_total_tax: 95,
+        receipt_total_gross: 595,
+      },
+    ],
+    receiptItems: [],
+    receiptDocuments: [],
+  })
+
+  const cxp01Invoices = extractSiiInvoicesFromReport(cxp01Report)
+  const inv9001 = cxp01Invoices.find(i => i.documentFolio === '9001')
+  const inv9002 = cxp01Invoices.find(i => i.documentFolio === '9002')
+  const inv9003 = cxp01Invoices.find(i => i.documentFolio === '9003')
+  assert.ok(inv9001 && inv9002 && inv9003)
+  assert.deepEqual(inv9001.dates.receiptReceivedDates, ['2026-11-26', '2026-11-30'])
+  assert.equal(getLatestReceiptReceivedDate(inv9001), '2026-11-30')
+  assert.equal(getLatestReceiptReceivedDate(inv9002), '2026-11-28')
+  assert.equal(getLatestReceiptReceivedDate(inv9003), null)
+
+  // Ordenar por fecha de recepción descendente y ascendente (sin recepción siempre al final)
+  const sortedDesc = filterAndPaginateBsaleInvoices(cxp01Invoices, {
+    sortColumn: 'receiptDate',
+    sortDirection: 'desc',
+  })
+  assert.deepEqual(
+    sortedDesc.items.map(i => i.documentFolio),
+    ['9001', '9002', '9003'],
+  )
+  const sortedAsc = filterAndPaginateBsaleInvoices(cxp01Invoices, {
+    sortColumn: 'receiptDate',
+    sortDirection: 'asc',
+  })
+  assert.deepEqual(
+    sortedAsc.items.map(i => i.documentFolio),
+    ['9002', '9001', '9003'],
+  )
+
+  // Filtrar independientemente por fecha de recepción vs emisión
+  const filteredByReceipt = filterAndPaginateBsaleInvoices(cxp01Invoices, {
+    receiptDateFrom: '2026-11-29',
+    receiptDateTo: '2026-11-30',
+  })
+  assert.deepEqual(
+    filteredByReceipt.items.map(i => i.documentFolio),
+    ['9001'],
+  )
+  const filteredByEmission = filterAndPaginateBsaleInvoices(cxp01Invoices, {
+    dateFrom: '2026-11-29',
+    dateTo: '2026-11-30',
+  })
+  assert.deepEqual(
+    filteredByEmission.items.map(i => i.documentFolio),
+    ['9003'],
+  )
+
+  // Incidencias ordenadas por received_at descendente
+  const cxp01Incidents = extractBodegaIncidentsFromReport(cxp01Report)
+  assert.deepEqual(
+    cxp01Incidents.map(i => i.documentFolio),
+    ['9991', '9992'],
+  )
+
+  // Contrato UI CxP-01
+  assert.match(inboxSource, /Recepción bodega/)
+  assert.match(inboxSource, /getLatestReceiptReceivedDate/)
+  assert.match(inboxSource, /receiptDateFrom/)
+  assert.match(inboxSource, /receiptDateTo/)
+
   console.log('   ✓ Pruebas unitarias de conciliación y modelo de vista superadas.')
 }
 

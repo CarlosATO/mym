@@ -48,6 +48,7 @@ export type BsaleReconciliationFilterValue =
 
 export type BsaleInvoiceSortColumn =
   | 'emissionDate'
+  | 'receiptDate'
   | 'dueDate'
   | 'supplier'
   | 'folio'
@@ -86,6 +87,8 @@ export interface BsaleInvoiceFilterParams {
   folioQuery?: string
   dateFrom?: string
   dateTo?: string
+  receiptDateFrom?: string
+  receiptDateTo?: string
   financialPrimaryFilter?: FinancialPrimaryFilterValue
   reconciliationFilter?: BsaleReconciliationFilterValue
   sortColumn?: BsaleInvoiceSortColumn
@@ -150,6 +153,17 @@ export function extractSiiInvoicesFromReport(
 }
 
 /**
+ * Retorna la última fecha física de recepción en Bodega (YYYY-MM-DD en America/Santiago)
+ * o null cuando la factura no tiene recepciones registradas.
+ */
+export function getLatestReceiptReceivedDate(
+  entry: ReconciledInvoiceEntry,
+): string | null {
+  const dates = entry.dates.receiptReceivedDates
+  return dates.length > 0 ? dates[dates.length - 1] : null
+}
+
+/**
  * Extrae las incidencias de Bodega (las 2 recepciones FA sin documento SII y la GD 147),
  * manteniéndolas separadas de las 777 facturas SII.
  */
@@ -163,9 +177,13 @@ export function extractBodegaIncidentsFromReport(
   ]
 
   return [...incidents].sort((a, b) => {
-    const dateA = a.dates.receiptDocumentDates[0] ?? ''
-    const dateB = b.dates.receiptDocumentDates[0] ?? ''
-    if (dateA !== dateB) return dateB.localeCompare(dateA)
+    const dateA = getLatestReceiptReceivedDate(a) ?? ''
+    const dateB = getLatestReceiptReceivedDate(b) ?? ''
+    if (dateA !== dateB) {
+      if (!dateA) return 1
+      if (!dateB) return -1
+      return dateB.localeCompare(dateA)
+    }
     return Number(b.documentFolio ?? 0) - Number(a.documentFolio ?? 0)
   })
 }
@@ -673,6 +691,16 @@ function compareEntries(
       if (dA !== dB) return dA.localeCompare(dB) * factor
       return (Number(a.documentFolio ?? 0) - Number(b.documentFolio ?? 0)) * factor
     }
+    case 'receiptDate': {
+      const dA = getLatestReceiptReceivedDate(a) ?? ''
+      const dB = getLatestReceiptReceivedDate(b) ?? ''
+      if (dA !== dB) {
+        if (!dA) return 1
+        if (!dB) return -1
+        return dA.localeCompare(dB) * factor
+      }
+      return (Number(a.documentFolio ?? 0) - Number(b.documentFolio ?? 0)) * factor
+    }
     case 'dueDate': {
       const dueA =
         financialByKey?.[a.reconciliationKey]?.dueDateInfo.dueDate ?? ''
@@ -780,6 +808,8 @@ export function filterAndPaginateBsaleInvoices(
   const folioQuery = (params?.folioQuery ?? '').trim()
   const dateFrom = (params?.dateFrom ?? '').trim()
   const dateTo = (params?.dateTo ?? '').trim()
+  const receiptDateFrom = (params?.receiptDateFrom ?? '').trim()
+  const receiptDateTo = (params?.receiptDateTo ?? '').trim()
   const financialPrimaryFilter = params?.financialPrimaryFilter ?? 'ALL'
   const reconciliationFilter = params?.reconciliationFilter ?? 'ALL'
   const sortColumn = params?.sortColumn ?? 'emissionDate'
@@ -808,6 +838,19 @@ export function filterAndPaginateBsaleInvoices(
     }
     if (dateTo && emissionDate > dateTo) {
       return false
+    }
+
+    if (receiptDateFrom || receiptDateTo) {
+      const latestReceiptDate = getLatestReceiptReceivedDate(entry)
+      if (!latestReceiptDate) {
+        return false
+      }
+      if (receiptDateFrom && latestReceiptDate < receiptDateFrom) {
+        return false
+      }
+      if (receiptDateTo && latestReceiptDate > receiptDateTo) {
+        return false
+      }
     }
 
     if (financialPrimaryFilter !== 'ALL') {

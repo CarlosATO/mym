@@ -45,6 +45,28 @@ export function todayInSantiago(): string {
   return `${values.year}-${values.month}-${values.day}`
 }
 
+/** Converts an ISO timestamp or civil date string to YYYY-MM-DD in America/Santiago. */
+export function toSantiagoCivilDate(value: string | null | undefined): string | null {
+  if (!value) return null
+  const trimmed = String(value).trim()
+  if (!trimmed) return null
+
+  const civil = parseCivilDate(trimmed)
+  if (civil) return trimmed
+
+  const instant = new globalThis.Date(trimmed)
+  if (Number.isNaN(instant.getTime())) return null
+
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: OPERATIONAL_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(instant)
+  const values = Object.fromEntries(parts.filter(part => part.type !== 'literal').map(part => [part.type, part.value]))
+  return `${values.year}-${values.month}-${values.day}`
+}
+
 /** Formats a timestamptz/ISO instant explicitly in Chile's operational timezone. */
 export function formatInstantInSantiago(value: string | null | undefined, options?: Intl.DateTimeFormatOptions): string {
   if (!value) return ''
