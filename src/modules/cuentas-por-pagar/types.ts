@@ -83,12 +83,17 @@ export interface ReceiptInvoiceCandidate {
 
 export interface InvoiceInboxSummary {
   id: string
+  issuer_rut?: string | null
+  document_type?: string | null
+  document_folio?: string | null
   validation_status: InvoiceValidationStatus
+  origin?: 'MANUAL' | 'RECEIPT' | 'HISTORICAL_IMPORT'
   issue_date: string
   due_date: string | null
   net_amount: number | null
   tax_amount: number | null
   total_amount: number | null
+  credit_note_amount_clp?: number
   prior_payment_status: PriorPaymentStatus
   historical_initial_balance: number | null
   historical_balance_cutoff_date: string | null
@@ -209,6 +214,7 @@ export interface SaveInvoiceValidationResult {
   net_amount: number | null
   tax_amount: number | null
   total_amount: number | null
+  credit_note_amount_clp?: number
   prior_payment_status: PriorPaymentStatus
   historical_initial_balance: number | null
   historical_balance_cutoff_date: string | null
@@ -297,6 +303,7 @@ export interface InvoicePaymentsHistory extends InvoicePaymentBalanceSummary {
 
 export interface RegisterInvoicePaymentInput {
   invoiceId: string
+  bsaleDocumentId?: number | null
   paymentDate: string
   amount: number
   reference?: string | null

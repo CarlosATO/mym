@@ -4,6 +4,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { useRouter } from 'next/navigation'
 import {
   AlertTriangle,
+  Calendar,
   CalendarDays,
   CheckCircle2,
   Clock,
@@ -19,12 +20,14 @@ import {
   X,
 } from 'lucide-react'
 import {
+  cancelCxpPaymentSchedules,
   getCxpBsaleDocumentSignedUrl,
   getCxpWarehouseReceiptDocuments,
   getCxpWarehouseReceiptDocumentSignedUrl,
   reopenInvoiceValidation,
   reverseInvoicePayment,
   setInvoiceDueDate,
+  upsertCxpPaymentSchedules,
 } from '@/app/actions/cuentas-por-pagar'
 import type { PurchaseOrderInvoiceDocument } from '@/app/actions/adquisiciones/purchase-orders'
 import { formatCivilDate } from '@/lib/datetime'
@@ -48,6 +51,7 @@ import {
   resolvePhysicalReceptionBadge,
   type BsaleBadgeTone,
 } from './bsale-reconciliation-view-model'
+import { InvoicePaymentForm } from './invoice-payment-form'
 import { formatClp, formatRut } from './validation-rules'
 
 function createClientOperationUuid(): string {
@@ -68,6 +72,11 @@ interface BsaleReconciliationDetailPanelProps {
   entry: ReconciledInvoiceEntry | null
   financial?: InvoiceFinancialStatusOverlay | null
   onClose: () => void
+  onFinancialUpdated?: () => void
+  onScheduleUpdated?: (
+    bsaleDocumentId: number,
+    next: { scheduledPaymentDate: string | null; status: 'ACTIVE' | 'CANCELLED' },
+  ) => void
 }
 
 type ViewerMode =
@@ -174,10 +183,17 @@ function BsaleReconciliationDetailPanelContent({
   entry,
   financial,
   onClose,
+  onFinancialUpdated,
+  onScheduleUpdated,
 }: {
   entry: ReconciledInvoiceEntry
   financial?: InvoiceFinancialStatusOverlay | null
   onClose: () => void
+  onFinancialUpdated?: () => void
+  onScheduleUpdated?: (
+    bsaleDocumentId: number,
+    next: { scheduledPaymentDate: string | null; status: 'ACTIVE' | 'CANCELLED' },
+  ) => void
 }) {
   const router = useRouter()
   const [viewer, setViewer] = useState<ViewerMode | null>(null)
@@ -203,6 +219,108 @@ function BsaleReconciliationDetailPanelContent({
   const [reversalNotice, setReversalNotice] = useState<string | null>(null)
   const [isSubmittingReversal, setIsSubmittingReversal] = useState(false)
   const reversalAttemptRef = useRef<OperationAttemptTracker | null>(null)
+  const [scheduleDateDraft, setScheduleDateDraft] = useState(
+    financial?.paymentSchedule.scheduledPaymentDate ?? '',
+  )
+  const [isSavingSchedule, setIsSavingSchedule] = useState(false)
+  const [scheduleFeedback, setScheduleFeedback] = useState<{
+    tone: 'emerald' | 'red'
+    message: string
+  } | null>(null)
+
+  const handlePaymentRegistered = useCallback(
+    ({
+      invoiceId: resolvedId,
+      payment,
+      balance,
+    }: {
+      invoiceId: string
+      payment: NonNullable<
+        InvoiceFinancialStatusOverlay['financialBalance']['paymentsHistory'][number]
+      >
+      balance: {
+        total_amount?: number | null
+        credit_note_amount_clp?: number | null
+        initial_balance?: number | null
+        prior_paid_amount?: number | null
+        module_paid_amount?: number | null
+        total_paid_amount?: number | null
+        current_balance?: number | null
+        is_fully_paid?: boolean
+        can_register_payment?: boolean
+      }
+    }) => {
+      setLocalFinancial(prev => {
+        if (!prev) return prev
+        const prevHistory = prev.financialBalance.paymentsHistory
+        const nextHistory = prevHistory.some(p => p.id === payment.id)
+          ? prevHistory
+          : [payment, ...prevHistory]
+        const totalClp = Math.round(
+          Number(balance.total_amount ?? prev.financialBalance.accreditedTotalAmountClp ?? 0),
+        )
+        const ncClp = Math.round(
+          Number(balance.credit_note_amount_clp ?? prev.financialBalance.creditNoteAmountClp ?? 0),
+        )
+        const currentClp = Math.round(Number(balance.current_balance ?? 0))
+        const totalPaidClp = Math.round(Number(balance.total_paid_amount ?? 0))
+        const priorPaidClp = Math.round(Number(balance.prior_paid_amount ?? 0))
+        const modulePaidClp = Math.round(Number(balance.module_paid_amount ?? 0))
+        const initialClp = Math.round(Number(balance.initial_balance ?? totalClp - ncClp))
+        const isFullyPaid = Boolean(balance.is_fully_paid) || currentClp === 0
+        const activeCount = nextHistory.filter(p => !p.is_reversed).length
+        const reversedCount = nextHistory.filter(p => p.is_reversed).length
+
+        return {
+          ...prev,
+          isIncorporatedInCxp: true,
+          cxpInvoiceId: resolvedId,
+          cxpValidationStatus: 'VALIDATED',
+          financialBalance: {
+            ...prev.financialBalance,
+            accreditationStatus: isFullyPaid
+              ? 'ACCREDITED_PAID'
+              : totalPaidClp > 0
+                ? 'ACCREDITED_PARTIAL_BALANCE'
+                : 'ACCREDITED_OPEN_BALANCE',
+            accreditationLabel: isFullyPaid
+              ? 'Pagada · Saldo $0'
+              : totalPaidClp > 0
+                ? 'Saldo con abonos'
+                : 'Saldo acreditado',
+            accreditationDetail: isFullyPaid
+              ? `${activeCount} pago(s) registrado(s)`
+              : `Validada · Pagado ${formatClp(totalPaidClp)}`,
+            isBalanceAccredited: true,
+            accreditedTotalAmountClp: totalClp,
+            creditNoteAmountClp: ncClp,
+            initialBalanceClp: initialClp,
+            priorPaidAmountClp: priorPaidClp,
+            modulePaidAmountClp: modulePaidClp,
+            totalPaidAmountClp: totalPaidClp,
+            currentBalanceClp: currentClp,
+            isFullyPaid,
+            activePaymentsCount: activeCount,
+            reversedPaymentsCount: reversedCount,
+            paymentsHistory: nextHistory,
+          },
+          paymentBlock: {
+            ...prev.paymentBlock,
+            isBlocked: isFullyPaid,
+            canRegisterPayment: !isFullyPaid && Boolean(balance.can_register_payment ?? true),
+            primaryReasonCode: isFullyPaid ? 'ALREADY_FULLY_PAID' : 'NONE',
+            primaryReasonLabel: isFullyPaid
+              ? 'Factura pagada (Saldo $0)'
+              : 'Habilitada para registro de pagos',
+          },
+          effectivePaymentDate: isFullyPaid ? payment.payment_date : prev.effectivePaymentDate,
+        }
+      })
+      onFinancialUpdated?.()
+      router.refresh()
+    },
+    [onFinancialUpdated, router],
+  )
 
   // Parte 2: Reapertura administrativa auditada de validación (independiente de la anulación de pagos)
   const [isReopeningValidation, setIsReopeningValidation] = useState(false)
@@ -969,6 +1087,23 @@ function BsaleReconciliationDetailPanelContent({
                     </p>
                   )}
                 </div>
+
+                {effectiveFinancial.paymentBlock.canRegisterPayment &&
+                  (effectiveFinancial.financialBalance.currentBalanceClp ?? 0) > 0 &&
+                  entry.bsaleDocumentId !== null && (
+                    <InvoicePaymentForm
+                      invoiceId={effectiveFinancial.cxpInvoiceId}
+                      bsaleDocumentId={entry.bsaleDocumentId}
+                      currentBalance={
+                        effectiveFinancial.financialBalance.currentBalanceClp ?? 0
+                      }
+                      priorPaymentStatus={effectiveFinancial.cxpPriorPaymentStatus}
+                      historicalBalanceCutoffDate={
+                        effectiveFinancial.cxpHistoricalBalanceCutoffDate
+                      }
+                      onPaymentRegistered={handlePaymentRegistered}
+                    />
+                  )}
               </div>
             ) : effectiveFinancial?.financialBalance.accreditationStatus ===
               'HISTORICAL_EXCEL_PAID' &&
@@ -1259,6 +1394,23 @@ function BsaleReconciliationDetailPanelContent({
                   </div>
                 )}
 
+                {/* REGISTRO DE PAGO TOTAL O ABONO PARCIAL */}
+                {effectiveFinancial.paymentBlock.canRegisterPayment &&
+                  (effectiveFinancial.financialBalance.currentBalanceClp ?? 0) > 0 && (
+                    <InvoicePaymentForm
+                      invoiceId={effectiveFinancial.cxpInvoiceId}
+                      bsaleDocumentId={entry.bsaleDocumentId}
+                      currentBalance={
+                        effectiveFinancial.financialBalance.currentBalanceClp ?? 0
+                      }
+                      priorPaymentStatus={effectiveFinancial.cxpPriorPaymentStatus}
+                      historicalBalanceCutoffDate={
+                        effectiveFinancial.cxpHistoricalBalanceCutoffDate
+                      }
+                      onPaymentRegistered={handlePaymentRegistered}
+                    />
+                  )}
+
                 {/* FUNCIÓN ADMINISTRATIVA INDEPENDIENTE: REABRIR VALIDACIÓN (0 PAGOS ACTIVOS) */}
                 {effectiveFinancial.cxpInvoiceId && (
                   <div className="rounded-lg border border-theme-border bg-theme-surface px-3 py-2">
@@ -1472,6 +1624,199 @@ function BsaleReconciliationDetailPanelContent({
                   )}
               </div>
             )}
+
+            {effectiveFinancial &&
+              effectiveFinancial.linkedAdjustments.length > 0 && (
+                <div className="rounded-lg border border-sky-500/30 bg-sky-500/[0.05] px-3 py-2 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-sky-900 dark:text-sky-200">
+                      Notas de crédito / débito vinculadas (
+                      {effectiveFinancial.linkedAdjustments.length})
+                    </span>
+                    {(effectiveFinancial.financialBalance.creditNoteAmountClp ??
+                      0) > 0 && (
+                      <span className="text-[10px] text-theme-text-muted">
+                        Reflejada en saldo acreditado · no se duplica descuento
+                      </span>
+                    )}
+                  </div>
+                  <div className="divide-y divide-sky-500/15">
+                    {effectiveFinancial.linkedAdjustments.map(adj => (
+                      <div
+                        key={adj.id}
+                        className="flex flex-wrap items-center justify-between gap-2 py-1 text-[11px]"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="font-semibold text-theme-text">
+                            {adj.adjustmentTypeLabel} · Folio{' '}
+                            {adj.adjustmentFolio}
+                          </span>
+                          <span
+                            className={cn(
+                              'inline-flex items-center rounded border px-1.5 py-0.5 text-[9.5px] font-semibold uppercase tracking-wider',
+                              adj.isCrosscheckedExcelBsale
+                                ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                                : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200',
+                            )}
+                          >
+                            {adj.evidenceLabel}
+                          </span>
+                        </div>
+                        <span className="font-bold tabular-nums text-theme-text">
+                          {adj.adjustmentCodeSii === '56' ? '+' : '-'}
+                          {formatClp(adj.effectiveAmountClp)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+            {/* PROGRAMACIÓN DE PAGO */}
+            {effectiveFinancial &&
+              entry.bsaleDocumentId !== null &&
+              (effectiveFinancial.paymentSchedule.isScheduledActive ||
+                effectiveFinancial.paymentBlock.canRegisterPayment) && (
+                <div className="rounded-lg border border-theme-border bg-theme-surface px-3 py-2 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-theme-text-muted">
+                      <Calendar className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                      <span>Programación de pago</span>
+                    </span>
+                    <span className="text-[11px] font-semibold tabular-nums text-theme-text">
+                      {effectiveFinancial.paymentSchedule.isScheduledActive &&
+                      effectiveFinancial.paymentSchedule.scheduledPaymentDate
+                        ? formatCivilDate(
+                            effectiveFinancial.paymentSchedule
+                              .scheduledPaymentDate,
+                          )
+                        : 'Sin programación activa'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <input
+                      type="date"
+                      value={scheduleDateDraft}
+                      onChange={e => {
+                        setScheduleDateDraft(e.target.value)
+                        setScheduleFeedback(null)
+                      }}
+                      aria-label="Fecha programada de pago"
+                      className={cn(erpInputClass, 'h-7 px-2 text-xs')}
+                    />
+                    <button
+                      type="button"
+                      disabled={isSavingSchedule || !scheduleDateDraft}
+                      onClick={async () => {
+                        if (entry.bsaleDocumentId === null) return
+                        setIsSavingSchedule(true)
+                        setScheduleFeedback(null)
+                        try {
+                          const res = await upsertCxpPaymentSchedules({
+                            bsaleDocumentIds: [entry.bsaleDocumentId],
+                            scheduledPaymentDate: scheduleDateDraft,
+                          })
+                          if (!res.ok) {
+                            setScheduleFeedback({
+                              tone: 'red',
+                              message: res.error,
+                            })
+                            return
+                          }
+                          setLocalFinancial(prev =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  paymentSchedule: {
+                                    ...prev.paymentSchedule,
+                                    scheduledPaymentDate: scheduleDateDraft,
+                                    status: 'ACTIVE',
+                                    isScheduledActive: true,
+                                  },
+                                }
+                              : prev,
+                          )
+                          onScheduleUpdated?.(entry.bsaleDocumentId, {
+                            scheduledPaymentDate: scheduleDateDraft,
+                            status: 'ACTIVE',
+                          })
+                          setScheduleFeedback({
+                            tone: 'emerald',
+                            message: 'Programación guardada.',
+                          })
+                        } finally {
+                          setIsSavingSchedule(false)
+                        }
+                      }}
+                      className="inline-flex h-7 items-center rounded bg-sky-600 px-2.5 text-[11px] font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                    >
+                      {isSavingSchedule ? 'Guardando…' : 'Guardar fecha'}
+                    </button>
+                    {effectiveFinancial.paymentSchedule.isScheduledActive && (
+                      <button
+                        type="button"
+                        disabled={isSavingSchedule}
+                        onClick={async () => {
+                          if (entry.bsaleDocumentId === null) return
+                          setIsSavingSchedule(true)
+                          setScheduleFeedback(null)
+                          try {
+                            const res = await cancelCxpPaymentSchedules({
+                              bsaleDocumentIds: [entry.bsaleDocumentId],
+                            })
+                            if (!res.ok) {
+                              setScheduleFeedback({
+                                tone: 'red',
+                                message: res.error,
+                              })
+                              return
+                            }
+                            setScheduleDateDraft('')
+                            setLocalFinancial(prev =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    paymentSchedule: {
+                                      ...prev.paymentSchedule,
+                                      scheduledPaymentDate: null,
+                                      status: 'CANCELLED',
+                                      isScheduledActive: false,
+                                    },
+                                  }
+                                : prev,
+                            )
+                            onScheduleUpdated?.(entry.bsaleDocumentId, {
+                              scheduledPaymentDate: null,
+                              status: 'CANCELLED',
+                            })
+                            setScheduleFeedback({
+                              tone: 'emerald',
+                              message: 'Programación cancelada.',
+                            })
+                          } finally {
+                            setIsSavingSchedule(false)
+                          }
+                        }}
+                        className="inline-flex h-7 items-center rounded border border-red-500/40 px-2 text-[11px] font-medium text-red-600 hover:bg-red-500/10 disabled:opacity-50 dark:text-red-400"
+                      >
+                        Cancelar programación
+                      </button>
+                    )}
+                  </div>
+                  {scheduleFeedback && (
+                    <p
+                      className={cn(
+                        'text-[11px] font-medium',
+                        scheduleFeedback.tone === 'emerald'
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-red-700 dark:text-red-300',
+                      )}
+                    >
+                      {scheduleFeedback.message}
+                    </p>
+                  )}
+                </div>
+              )}
 
             {/* VENCIMIENTO Y BLOQUEO DE PAGO */}
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -1860,14 +2205,18 @@ export function BsaleReconciliationDetailPanel({
   entry,
   financial,
   onClose,
+  onFinancialUpdated,
+  onScheduleUpdated,
 }: BsaleReconciliationDetailPanelProps) {
   if (!entry) return null
   return (
     <BsaleReconciliationDetailPanelContent
-      key={`${entry.reconciliationKey}:${financial?.dueDateInfo.dueDate ?? ''}`}
+      key={`${entry.reconciliationKey}:${financial?.dueDateInfo.dueDate ?? ''}:${financial?.paymentSchedule.scheduledPaymentDate ?? ''}`}
       entry={entry}
       financial={financial}
       onClose={onClose}
+      onFinancialUpdated={onFinancialUpdated}
+      onScheduleUpdated={onScheduleUpdated}
     />
   )
 }

@@ -33,10 +33,12 @@ import type {
 } from '@/modules/cuentas-por-pagar/types'
 import {
   classifyThrownPaymentError,
+  executeEnableHistoricalPreBodegaInvoice,
   executeRegisterInvoicePayment,
   executeReopenInvoiceValidation,
   executeReverseInvoicePayment,
   fetchInvoicePayments,
+  type EnableHistoricalPreBodegaResult,
 } from '@/modules/cuentas-por-pagar/payment-service'
 import {
   executeConfirmInvoiceFromPanel,
@@ -65,8 +67,10 @@ import {
   type HistoricalPaidExcelMatchInput,
   type HistoricalPendingExcelMatchInput,
   type InvoiceFinancialStatusOverlay,
+  type PaymentScheduleInput,
   type PurchaseOrderPaymentTermsInput,
   type SupplierCreditTermsInput,
+  type ThirdPartyAdjustmentLinkInput,
 } from '@/modules/cuentas-por-pagar/bsale-financial-balance-resolver'
 import type { InvoicePaymentsHistory } from '@/modules/cuentas-por-pagar/types'
 
@@ -275,6 +279,37 @@ export async function incorporateReceiptInvoices(ids: string[]): Promise<{ count
   if (error) throw new Error('No se pudieron incorporar las facturas. Actualice la bandeja y revise los datos.')
   revalidatePath('/dashboard/cuentas-por-pagar')
   return { count: Number(data) }
+}
+
+export async function enableHistoricalPreBodegaInvoice(
+  bsaleDocumentId: number,
+): Promise<EnableHistoricalPreBodegaResult> {
+  if (!Number.isInteger(bsaleDocumentId) || bsaleDocumentId <= 0) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      error: 'Identificador de documento Bsale inválido.',
+    }
+  }
+
+  try {
+    const db = await authorizedClient()
+    const result = await executeEnableHistoricalPreBodegaInvoice(db, bsaleDocumentId)
+    if (result.ok) {
+      revalidatePath('/dashboard/cuentas-por-pagar')
+    }
+    return result
+  } catch (error) {
+    const classified = classifyThrownPaymentError(
+      error,
+      'No se pudo habilitar la factura histórica pre-Bodega.',
+    )
+    return {
+      ok: false,
+      code: classified.code,
+      error: classified.error,
+    }
+  }
 }
 
 export async function getInvoiceValidationDetail(
@@ -724,7 +759,33 @@ export async function registerInvoicePayment(
   const operationId = typeof input?.operationId === 'string' ? input.operationId : ''
   try {
     const db = await authorizedClient()
-    return await executeRegisterInvoicePayment(db, input)
+    let targetInvoiceId = typeof input?.invoiceId === 'string' ? input.invoiceId.trim() : ''
+
+    if (!targetInvoiceId && typeof input?.bsaleDocumentId === 'number') {
+      const incorporated = await executeEnableHistoricalPreBodegaInvoice(
+        db,
+        input.bsaleDocumentId,
+      )
+      if (!incorporated.ok) {
+        return {
+          ok: false,
+          code: incorporated.code,
+          error: incorporated.error,
+          uncertainOutcome: false,
+          operationId,
+        }
+      }
+      targetInvoiceId = incorporated.invoiceId
+    }
+
+    const result = await executeRegisterInvoicePayment(db, {
+      ...input,
+      invoiceId: targetInvoiceId,
+    })
+    if (result.ok) {
+      revalidatePath('/dashboard/cuentas-por-pagar')
+    }
+    return result
   } catch (error) {
     const classified = classifyThrownPaymentError(
       error,
@@ -904,6 +965,155 @@ async function fetchHistoricalPendingExcelExactMatchesForCaylo(
   }
 }
 
+async function fetchThirdPartyAdjustmentLinksForCaylo(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+): Promise<ThirdPartyAdjustmentLinkInput[]> {
+  try {
+    const { data, error } = await supabase
+      .schema('public')
+      .rpc('cxp_third_party_adjustment_links')
+
+    if (error || !Array.isArray(data)) {
+      return []
+    }
+    return data as ThirdPartyAdjustmentLinkInput[]
+  } catch {
+    return []
+  }
+}
+
+async function fetchPaymentSchedulesForCaylo(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+): Promise<PaymentScheduleInput[]> {
+  try {
+    const { data, error } = await supabase
+      .schema('public')
+      .rpc('cxp_payment_schedules')
+
+    if (error || !Array.isArray(data)) {
+      return []
+    }
+    return data as PaymentScheduleInput[]
+  } catch {
+    return []
+  }
+}
+
+export async function upsertCxpPaymentSchedules(input: {
+  bsaleDocumentIds: number[]
+  scheduledPaymentDate: string
+}): Promise<
+  | { ok: true; data: PaymentScheduleInput[] }
+  | { ok: false; error: string }
+> {
+  try {
+    const supabase = await verifyCxpCayloUserAccess()
+    const scheduledDate = String(input?.scheduledPaymentDate ?? '').trim()
+    if (!CIVIL_DATE_RE.test(scheduledDate)) {
+      return {
+        ok: false,
+        error: 'Debe ingresar una fecha programada válida (AAAA-MM-DD).',
+      }
+    }
+
+    const cleanIds = Array.from(
+      new Set(
+        (input?.bsaleDocumentIds ?? []).filter(
+          id => typeof id === 'number' && Number.isSafeInteger(id) && id > 0,
+        ),
+      ),
+    )
+    if (cleanIds.length === 0) {
+      return {
+        ok: false,
+        error: 'Debe seleccionar al menos una factura válida para programar.',
+      }
+    }
+
+    const { data, error } = await supabase
+      .schema('public')
+      .rpc('cxp_upsert_payment_schedules', {
+        p_bsale_document_ids: cleanIds,
+        p_scheduled_payment_date: scheduledDate,
+      })
+
+    if (error) {
+      return {
+        ok: false,
+        error: extractSafeRpcError(
+          error,
+          'No se pudo guardar la programación de pago.',
+        ),
+      }
+    }
+
+    revalidatePath('/dashboard/cuentas-por-pagar')
+    return {
+      ok: true,
+      data: Array.isArray(data) ? (data as PaymentScheduleInput[]) : [],
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'No se pudo guardar la programación de pago.',
+    }
+  }
+}
+
+export async function cancelCxpPaymentSchedules(input: {
+  bsaleDocumentIds: number[]
+}): Promise<{ ok: true; cancelledCount: number } | { ok: false; error: string }> {
+  try {
+    const supabase = await verifyCxpCayloUserAccess()
+    const cleanIds = Array.from(
+      new Set(
+        (input?.bsaleDocumentIds ?? []).filter(
+          id => typeof id === 'number' && Number.isSafeInteger(id) && id > 0,
+        ),
+      ),
+    )
+    if (cleanIds.length === 0) {
+      return {
+        ok: false,
+        error: 'Debe seleccionar al menos una factura programada para cancelar.',
+      }
+    }
+
+    const { data, error } = await supabase
+      .schema('public')
+      .rpc('cxp_cancel_payment_schedules', {
+        p_bsale_document_ids: cleanIds,
+      })
+
+    if (error) {
+      return {
+        ok: false,
+        error: extractSafeRpcError(
+          error,
+          'No se pudo cancelar la programación de pago.',
+        ),
+      }
+    }
+
+    revalidatePath('/dashboard/cuentas-por-pagar')
+    return {
+      ok: true,
+      cancelledCount: Array.isArray(data) ? data.length : 0,
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'No se pudo cancelar la programación de pago.',
+    }
+  }
+}
+
 async function verifyCxpCayloUserAccess() {
   const supabase = await createClient()
   const {
@@ -964,6 +1174,8 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
       suppliersRes,
       historicalPaidExcelMatches,
       historicalPendingExcelMatches,
+      thirdPartyAdjustmentLinks,
+      paymentSchedules,
       syncStatus,
     ] = await Promise.all([
       fetchAndReconcileBsaleBodegaForCaylo(admin),
@@ -981,6 +1193,8 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
         .select('id, business_name, rut, rut_normalized, payment_terms, credit_days'),
       fetchHistoricalPaidExcelExactMatchesForCaylo(supabase),
       fetchHistoricalPendingExcelExactMatchesForCaylo(supabase),
+      fetchThirdPartyAdjustmentLinksForCaylo(supabase),
+      fetchPaymentSchedulesForCaylo(supabase),
       getCxpBsaleSyncStatus(admin).catch(
         (): CxpBsaleSyncStatusSummary => ({
           lastSuccessfulSyncAt: null,
@@ -992,19 +1206,65 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
       ),
     ])
 
+    const candidateInvoiceIds = new Set(
+      cxpCandidates
+        .map(c => c.invoice_id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    )
+
     const incorporatedInvoiceIds = cxpSummaries.map(s => s.id)
+    const orphanSummaryIds = incorporatedInvoiceIds.filter(
+      id => !candidateInvoiceIds.has(id),
+    )
 
     const cxpPaymentsByInvoiceId: Record<string, InvoicePaymentsHistory> = {}
+    const enrichedSummaries = [...cxpSummaries]
+
     if (incorporatedInvoiceIds.length > 0) {
-      const paymentResults = await Promise.all(
-        incorporatedInvoiceIds.map(async invoiceId => {
-          const res = await getInvoicePayments(invoiceId)
-          return { invoiceId, res }
-        }),
-      )
+      const [paymentResults, detailResults] = await Promise.all([
+        Promise.all(
+          incorporatedInvoiceIds.map(async invoiceId => {
+            const res = await getInvoicePayments(invoiceId)
+            return { invoiceId, res }
+          }),
+        ),
+        Promise.all(
+          orphanSummaryIds.map(async invoiceId => {
+            const res = await getInvoiceValidationDetail(invoiceId)
+            return { invoiceId, res }
+          }),
+        ),
+      ])
+
       for (const item of paymentResults) {
         if (item.res.ok) {
           cxpPaymentsByInvoiceId[item.invoiceId] = item.res.data
+        }
+      }
+
+      const detailByInvoiceId = new Map<
+        string,
+        { issuer_rut: string; document_type: string; document_folio: string }
+      >()
+      for (const item of detailResults) {
+        if (item.res.ok && item.res.data?.invoice) {
+          detailByInvoiceId.set(item.invoiceId, {
+            issuer_rut: item.res.data.invoice.issuer_rut,
+            document_type: item.res.data.invoice.document_type,
+            document_folio: item.res.data.invoice.document_folio,
+          })
+        }
+      }
+
+      for (let i = 0; i < enrichedSummaries.length; i++) {
+        const meta = detailByInvoiceId.get(enrichedSummaries[i].id)
+        if (meta) {
+          enrichedSummaries[i] = {
+            ...enrichedSummaries[i],
+            issuer_rut: meta.issuer_rut,
+            document_type: meta.document_type,
+            document_folio: meta.document_folio,
+          }
         }
       }
     }
@@ -1012,11 +1272,13 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
     const financialView = buildBsaleBodegaFinancialReconciliationView({
       report,
       cxpCandidates,
-      cxpSummaries,
+      cxpSummaries: enrichedSummaries,
       cxpDueDates,
       cxpPaymentsByInvoiceId,
       historicalPaidExcelMatches,
       historicalPendingExcelMatches,
+      thirdPartyAdjustmentLinks,
+      paymentSchedules,
       purchaseOrders: (posRes.data ?? []) as PurchaseOrderPaymentTermsInput[],
       suppliers: (suppliersRes.data ?? []) as SupplierCreditTermsInput[],
     })

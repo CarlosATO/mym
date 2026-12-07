@@ -19,6 +19,7 @@ export type FinancialInboxGroup =
 
 export type FinancialPrimaryFilterValue =
   | 'TO_PAY'
+  | 'SCHEDULED'
   | 'PAID'
   | 'UNCLASSIFIED'
   | 'ALL'
@@ -29,6 +30,8 @@ export interface FinancialInboxSummaryCounts {
   confirmedDebtTotalClp: number
   historicalExcelPendingCount: number
   historicalExcelPendingTotalClp: number
+  scheduledCount: number
+  scheduledTotalClp: number
   unclassifiedCount: number
   paidCount: number
   historicalExcelPaidCount: number
@@ -50,9 +53,12 @@ export type BsaleInvoiceSortColumn =
   | 'emissionDate'
   | 'receiptDate'
   | 'dueDate'
+  | 'scheduledPaymentDate'
+  | 'effectivePaymentDate'
   | 'supplier'
   | 'folio'
   | 'siiAmount'
+  | 'paidAmount'
   | 'receivedAmount'
   | 'difference'
   | 'pendingBalance'
@@ -401,10 +407,13 @@ export function summarizeFinancialInboxGroups(
   let confirmedDebtTotalClp = 0
   let historicalExcelPendingCount = 0
   let historicalExcelPendingTotalClp = 0
+  let scheduledCount = 0
+  let scheduledTotalClp = 0
   let unclassifiedCount = 0
   let paidCount = 0
   let historicalExcelPaidCount = 0
   let accreditedPaidCount = 0
+  const seenScheduledBsaleIds = new Set<number>()
 
   for (const entry of siiInvoices) {
     const overlay = financialByKey?.[entry.reconciliationKey]
@@ -430,6 +439,26 @@ export function summarizeFinancialInboxGroups(
     } else {
       unclassifiedCount++
     }
+
+    if (
+      (group === 'CONFIRMED_DEBT' || group === 'TO_PAY_EXCEL') &&
+      overlay?.paymentSchedule.isScheduledActive &&
+      !overlay.financialBalance.isFullyPaid
+    ) {
+      const pendingClp =
+        overlay.financialBalance.currentBalanceClp ??
+        overlay.financialBalance.historicalPendingExcelEvidence
+          ?.pendingBalanceClp ??
+        0
+      if (pendingClp > 0) {
+        const bsaleId = entry.bsaleDocumentId
+        if (bsaleId === null || !seenScheduledBsaleIds.has(bsaleId)) {
+          if (bsaleId !== null) seenScheduledBsaleIds.add(bsaleId)
+          scheduledCount++
+          scheduledTotalClp += pendingClp
+        }
+      }
+    }
   }
 
   return {
@@ -438,6 +467,8 @@ export function summarizeFinancialInboxGroups(
     confirmedDebtTotalClp,
     historicalExcelPendingCount,
     historicalExcelPendingTotalClp,
+    scheduledCount,
+    scheduledTotalClp,
     unclassifiedCount,
     paidCount,
     historicalExcelPaidCount,
@@ -452,6 +483,87 @@ export function hasConfirmedPayableDueDate(
     resolveFinancialInboxGroup(overlay) === 'CONFIRMED_DEBT' &&
     Boolean(overlay?.dueDateInfo.dueDate)
   )
+}
+
+export function getDisplayPaidAmountClp(
+  overlay: InvoiceFinancialStatusOverlay | undefined,
+): number | null {
+  if (!overlay) return null
+  const status = overlay.financialBalance.accreditationStatus
+  if (
+    status === 'HISTORICAL_EXCEL_PAID' ||
+    status === 'UNACCREDITED_HISTORICAL_PAYMENT'
+  ) {
+    return null
+  }
+  return overlay.financialBalance.totalPaidAmountClp
+}
+
+export function getDisplayPendingBalanceClp(
+  overlay: InvoiceFinancialStatusOverlay | undefined,
+): number | null {
+  return overlay?.financialBalance.currentBalanceClp ?? null
+}
+
+export function resolveInboxFinancialStatus(
+  overlay: InvoiceFinancialStatusOverlay | undefined,
+): BsaleStatusBadgeModel {
+  if (!overlay) {
+    return {
+      label: 'Sin clasificar',
+      detail: null,
+      tone: 'slate',
+    }
+  }
+  const fb = overlay.financialBalance
+  const nc = fb.creditNoteAmountClp ?? 0
+  switch (fb.accreditationStatus) {
+    case 'ACCREDITED_PAID':
+      return {
+        label: 'Pagada',
+        detail: 'Acreditada ERP',
+        tone: 'emerald',
+      }
+    case 'HISTORICAL_EXCEL_PAID':
+      return {
+        label: 'Pagada',
+        detail: 'Histórica Excel',
+        tone: 'emerald',
+      }
+    case 'ACCREDITED_PARTIAL_BALANCE':
+      return {
+        label: 'Pago parcial',
+        detail:
+          nc > 0
+            ? `NC -${formatClp(nc)}`
+            : `${fb.activePaymentsCount} abono(s)`,
+        tone: 'sky',
+      }
+    case 'ACCREDITED_OPEN_BALANCE':
+      return {
+        label: 'Pendiente',
+        detail: nc > 0 ? `NC -${formatClp(nc)}` : 'Acreditada ERP',
+        tone: 'amber',
+      }
+    case 'HISTORICAL_EXCEL_PENDING':
+      return {
+        label: 'Pendiente',
+        detail: nc > 0 ? `NC -${formatClp(nc)} · Excel` : 'Histórica Excel',
+        tone: 'amber',
+      }
+    case 'BLOCKED_BY_DISCREPANCY':
+      return {
+        label: 'Bloqueada',
+        detail: 'Discrepancia',
+        tone: 'red',
+      }
+    default:
+      return {
+        label: 'Sin clasificar',
+        detail: null,
+        tone: 'slate',
+      }
+  }
 }
 
 export function resolvePendingBalanceClp(
@@ -754,10 +866,40 @@ function compareEntries(
       const fB = Number(b.documentFolio ?? 0)
       return (fA - fB) * factor
     }
+    case 'scheduledPaymentDate': {
+      const sA =
+        financialByKey?.[a.reconciliationKey]?.paymentSchedule
+          .scheduledPaymentDate ?? ''
+      const sB =
+        financialByKey?.[b.reconciliationKey]?.paymentSchedule
+          .scheduledPaymentDate ?? ''
+      if (!sA && !sB) return 0
+      if (!sA) return 1
+      if (!sB) return -1
+      return sA.localeCompare(sB) * factor
+    }
+    case 'effectivePaymentDate': {
+      const pA =
+        financialByKey?.[a.reconciliationKey]?.effectivePaymentDate ?? ''
+      const pB =
+        financialByKey?.[b.reconciliationKey]?.effectivePaymentDate ?? ''
+      if (!pA && !pB) return 0
+      if (!pA) return 1
+      if (!pB) return -1
+      return pA.localeCompare(pB) * factor
+    }
     case 'siiAmount': {
       const mA = a.monetary.siiTotalAmountClp ?? -1
       const mB = b.monetary.siiTotalAmountClp ?? -1
       return (mA - mB) * factor
+    }
+    case 'paidAmount': {
+      const pA = getDisplayPaidAmountClp(financialByKey?.[a.reconciliationKey])
+      const pB = getDisplayPaidAmountClp(financialByKey?.[b.reconciliationKey])
+      if (pA === null && pB === null) return 0
+      if (pA === null) return 1
+      if (pB === null) return -1
+      return (pA - pB) * factor
     }
     case 'receivedAmount': {
       const rA = a.monetary.receivedGrossAmountClp ?? -1
@@ -907,6 +1049,22 @@ export function filterAndPaginateBsaleInvoices(
         group !== 'CONFIRMED_DEBT'
       ) {
         return false
+      }
+      if (financialPrimaryFilter === 'SCHEDULED') {
+        const overlay = params?.financialByKey?.[entry.reconciliationKey]
+        const pendingClp =
+          overlay?.financialBalance.currentBalanceClp ??
+          overlay?.financialBalance.historicalPendingExcelEvidence
+            ?.pendingBalanceClp ??
+          0
+        if (
+          (group !== 'TO_PAY_EXCEL' && group !== 'CONFIRMED_DEBT') ||
+          !overlay?.paymentSchedule.isScheduledActive ||
+          overlay.financialBalance.isFullyPaid ||
+          pendingClp <= 0
+        ) {
+          return false
+        }
       }
       if (financialPrimaryFilter === 'PAID' && group !== 'PAID') {
         return false
