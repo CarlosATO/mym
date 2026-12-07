@@ -207,6 +207,15 @@ export interface ReconciledInvoiceEntry {
   purchaseOrderCorrelatives: string[]
   purchaseOrderReceiptStatuses: string[]
   receipts: AttributableReceiptBreakdown[]
+  directExpense?: {
+    invoiceId: string
+    category: string
+    categoryLabel: string
+    concept: string
+    documentType: string
+    notes: string | null
+    hasAttachment: boolean
+  } | null
 }
 
 export interface DeferredBsaleNoteEntry {

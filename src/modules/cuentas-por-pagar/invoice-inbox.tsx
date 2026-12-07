@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Clock,
   FilterX,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -40,6 +41,7 @@ import type {
 } from './bsale-financial-balance-resolver'
 import type { CxpBsaleSyncStatusSummary } from './cxp-bsale-sync-service'
 import { BsaleReconciliationDetailPanel } from './bsale-reconciliation-detail-panel'
+import { DirectExpenseModal } from './direct-expense-modal'
 import {
   buildBsaleSupplierFilterOptions,
   extractBodegaIncidentsFromReport,
@@ -334,6 +336,7 @@ export function InvoiceInbox({
   )
   const [isTriggeringSync, setIsTriggeringSync] = useState(false)
   const [syncActionError, setSyncActionError] = useState<string | null>(null)
+  const [directExpenseOpen, setDirectExpenseOpen] = useState(false)
 
   const [activeTab, setActiveTab] = useState<InboxTabValue>('TO_PAY')
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
@@ -759,6 +762,16 @@ export function InvoiceInbox({
                 &gt;2 h
               </span>
             )}
+
+          <button
+            type="button"
+            onClick={() => setDirectExpenseOpen(true)}
+            className="inline-flex h-6.5 items-center gap-1.5 rounded bg-sky-600 px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-sky-700"
+            title="Registrar una obligación de gasto directo (con o sin documento tributario)"
+          >
+            <Plus className="h-3 w-3" />
+            <span>Nuevo gasto</span>
+          </button>
 
           <button
             type="button"
@@ -1833,6 +1846,12 @@ export function InvoiceInbox({
           }))
           router.refresh()
         }}
+      />
+
+      <DirectExpenseModal
+        open={directExpenseOpen}
+        onClose={() => setDirectExpenseOpen(false)}
+        onCreated={() => router.refresh()}
       />
 
       {isScheduleModalOpen && (
