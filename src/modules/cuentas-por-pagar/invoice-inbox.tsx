@@ -8,6 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  CreditCard,
   FilterX,
   Plus,
   RefreshCw,
@@ -44,6 +45,10 @@ import {
   type BulkScheduleCandidate,
   type ObligationScheduleTarget,
 } from './payment-schedule-modals'
+import {
+  GroupedPaymentModal,
+  type GroupedPaymentCandidate,
+} from './grouped-payment-modal'
 import type { CxpBsaleSyncStatusSummary } from './cxp-bsale-sync-service'
 import { BsaleReconciliationDetailPanel } from './bsale-reconciliation-detail-panel'
 import { DirectExpenseModal } from './direct-expense-modal'
@@ -365,6 +370,8 @@ export function InvoiceInbox({
     Record<string, ResolvedPaymentScheduleInfo>
   >({})
   const [isBulkScheduleModalOpen, setIsBulkScheduleModalOpen] = useState(false)
+  const [isGroupedPaymentModalOpen, setIsGroupedPaymentModalOpen] =
+    useState(false)
   const [singleScheduleTarget, setSingleScheduleTarget] =
     useState<ObligationScheduleTarget | null>(null)
 
@@ -532,6 +539,77 @@ export function InvoiceInbox({
       })
     }
     return list
+  }, [selectedKeys, siiInvoices, effectiveFinancialByKey])
+
+  const groupedPaymentSelection = useMemo(() => {
+    if (selectedKeys.length === 0) {
+      return {
+        candidates: [] as GroupedPaymentCandidate[],
+        canRegister: false,
+        reason: null as string | null,
+      }
+    }
+    const entryByKey = new Map(siiInvoices.map(e => [e.reconciliationKey, e]))
+    const list: GroupedPaymentCandidate[] = []
+    const supplierIds = new Set<string>()
+    let missingSupplier = false
+
+    for (const key of selectedKeys) {
+      const entry = entryByKey.get(key)
+      const overlay = effectiveFinancialByKey?.[key]
+      if (!entry || !overlay) continue
+      if (!entry.supplierId) {
+        missingSupplier = true
+        continue
+      }
+      supplierIds.add(entry.supplierId)
+      const pendingClp =
+        overlay.financialBalance.currentBalanceClp ??
+        overlay.financialBalance.historicalPendingExcelEvidence
+          ?.pendingBalanceClp ??
+        0
+      const supplierName =
+        entry.bodegaSupplierName ||
+        entry.bsaleSupplierName ||
+        'Proveedor sin nombre'
+      const folioLabel = entry.directExpense
+        ? entry.documentFolio
+          ? `Folio ${entry.documentFolio}`
+          : entry.directExpense.concept
+        : `FA ${entry.documentFolio ?? 'S/F'}`
+      list.push({
+        reconciliationKey: key,
+        invoiceId: overlay.cxpInvoiceId,
+        bsaleDocumentId: entry.bsaleDocumentId,
+        supplierId: entry.supplierId,
+        supplierName,
+        folioLabel,
+        pendingBalanceClp: Math.round(pendingClp),
+        scheduleItems: overlay.paymentSchedule.items,
+      })
+    }
+
+    if (missingSupplier) {
+      return {
+        candidates: list,
+        canRegister: false,
+        reason:
+          'Una o más obligaciones seleccionadas no tienen proveedor vinculado en el maestro.',
+      }
+    }
+    if (supplierIds.size > 1) {
+      return {
+        candidates: list,
+        canRegister: false,
+        reason:
+          'Seleccione obligaciones de un mismo beneficiario para registrar un pago agrupado.',
+      }
+    }
+    return {
+      candidates: list,
+      canRegister: list.length > 0,
+      reason: null,
+    }
   }, [selectedKeys, siiInvoices, effectiveFinancialByKey])
 
   const filteredIncidents = useMemo(
@@ -1334,6 +1412,19 @@ export function InvoiceInbox({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
+                    disabled={!groupedPaymentSelection.canRegister}
+                    onClick={() => setIsGroupedPaymentModalOpen(true)}
+                    title={
+                      groupedPaymentSelection.reason ??
+                      'Registrar pago individual o agrupado del beneficiario'
+                    }
+                    className="inline-flex h-6 items-center gap-1 rounded bg-emerald-600 px-2.5 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <CreditCard className="h-3 w-3" />
+                    <span>Registrar pago</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setIsBulkScheduleModalOpen(true)}
                     className="inline-flex h-6 items-center gap-1 rounded bg-sky-600 px-2.5 text-[11px] font-semibold text-white hover:bg-sky-700"
                   >
@@ -1912,6 +2003,19 @@ export function InvoiceInbox({
           }}
         />
       )}
+
+      {isGroupedPaymentModalOpen &&
+        groupedPaymentSelection.canRegister &&
+        groupedPaymentSelection.candidates.length > 0 && (
+          <GroupedPaymentModal
+            candidates={groupedPaymentSelection.candidates}
+            onClose={() => setIsGroupedPaymentModalOpen(false)}
+            onRegistered={() => {
+              setSelectedKeys([])
+              router.refresh()
+            }}
+          />
+        )}
 
       {singleScheduleTarget && (
         <ObligationScheduleModal

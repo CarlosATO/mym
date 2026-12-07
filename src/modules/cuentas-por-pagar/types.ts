@@ -259,6 +259,29 @@ export interface InvoicePaymentReversal {
   created_by_name?: string | null
 }
 
+export type CxpPaymentMethod = 'TRANSFER' | 'CASH' | 'CARD' | 'CHECK' | 'OTHER'
+
+export const CXP_PAYMENT_METHOD_OPTIONS: Array<{
+  value: CxpPaymentMethod
+  label: string
+}> = [
+  { value: 'TRANSFER', label: 'Transferencia bancaria' },
+  { value: 'CASH', label: 'Efectivo' },
+  { value: 'CARD', label: 'Tarjeta' },
+  { value: 'CHECK', label: 'Cheque' },
+  { value: 'OTHER', label: 'Otros' },
+]
+
+export interface PaymentOriginAccount {
+  id: string
+  company_id: string
+  code: string
+  name: string
+  account_kind: 'BANK' | 'CASH' | 'OTHER'
+  is_active: boolean
+  sort_order: number
+}
+
 export interface InvoicePaymentRecord {
   id: string
   company_id: string
@@ -267,6 +290,13 @@ export interface InvoicePaymentRecord {
   amount: number
   reference: string | null
   operation_id: string
+  payment_batch_id?: string | null
+  origin_account_id?: string | null
+  origin_account_name?: string | null
+  payment_method?: CxpPaymentMethod | string | null
+  bank_reference?: string | null
+  voucher_storage_path?: string | null
+  voucher_file_name?: string | null
   created_at: string
   created_by: string
   created_by_name?: string | null

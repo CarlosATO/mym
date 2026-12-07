@@ -23,6 +23,7 @@ import type {
   InvoiceInboxSummary,
   InvoicePaymentBalanceSummary,
   InboxDocument,
+  PaymentOriginAccount,
   ReceiptDocumentSignedLink,
   ReceiptInvoiceCandidate,
   RegisterInvoicePaymentInput,
@@ -1620,6 +1621,196 @@ export async function cancelCxpPaymentScheduleById(input: {
         error instanceof Error
           ? error.message
           : 'No se pudo cancelar la programación de pago.',
+    }
+  }
+}
+
+export async function getCxpPaymentOriginAccounts(): Promise<
+  | { ok: true; accounts: PaymentOriginAccount[] }
+  | { ok: false; error: string }
+> {
+  try {
+    const supabase = await verifyCxpCayloUserAccess()
+    const { data, error } = await supabase
+      .schema('public')
+      .rpc('cxp_payment_origin_accounts')
+
+    if (error) {
+      return {
+        ok: false,
+        error: extractSafeRpcError(
+          error,
+          'No se pudieron cargar las cuentas de origen.',
+        ),
+      }
+    }
+    return {
+      ok: true,
+      accounts: Array.isArray(data) ? (data as PaymentOriginAccount[]) : [],
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'No se pudieron cargar las cuentas de origen.',
+    }
+  }
+}
+
+export async function registerGroupedCxpPayment(formData: FormData): Promise<
+  | {
+      ok: true
+      idempotentReplay: boolean
+      batch: Record<string, unknown>
+      payments: Array<Record<string, unknown>>
+    }
+  | { ok: false; error: string; uncertainOutcome?: boolean }
+> {
+  const operationId = String(formData.get('operationId') ?? '').trim()
+  const supplierId = String(formData.get('supplierId') ?? '').trim()
+  const paymentDate = String(formData.get('paymentDate') ?? '').trim()
+  const originAccountId = String(formData.get('originAccountId') ?? '').trim()
+  const paymentMethod = String(formData.get('paymentMethod') ?? '').trim()
+  const bankReference = String(formData.get('bankReference') ?? '').trim() || null
+  const notes = String(formData.get('notes') ?? '').trim() || null
+  const distributionsRaw = String(formData.get('distributions') ?? '[]')
+  const voucherEntry = formData.get('voucherFile')
+  const voucherFile =
+    voucherEntry instanceof File && voucherEntry.size > 0 ? voucherEntry : null
+
+  if (!operationId || !supplierId || !originAccountId || !paymentMethod) {
+    return {
+      ok: false,
+      error: 'Complete beneficiario, fecha, cuenta de origen y medio de pago.',
+    }
+  }
+  if (!CIVIL_DATE_RE.test(paymentDate)) {
+    return {
+      ok: false,
+      error: 'La fecha efectiva del pago es obligatoria (AAAA-MM-DD).',
+    }
+  }
+
+  let parsedDistributions: unknown
+  try {
+    parsedDistributions = JSON.parse(distributionsRaw)
+  } catch {
+    return {
+      ok: false,
+      error: 'El detalle de distribución de obligaciones no es válido.',
+    }
+  }
+  if (!Array.isArray(parsedDistributions) || parsedDistributions.length === 0) {
+    return {
+      ok: false,
+      error: 'Debe incluir al menos una obligación con monto mayor a 0.',
+    }
+  }
+
+  let uploadedPath: string | null = null
+  let voucherName: string | null = null
+  let voucherMime: string | null = null
+
+  try {
+    const supabase = await verifyCxpCayloUserAccess()
+
+    if (voucherFile) {
+      if (voucherFile.size > MAX_SERVICE_ATTACHMENT_BYTES) {
+        return {
+          ok: false,
+          error: 'El comprobante adjunto supera el límite de 20 MB.',
+        }
+      }
+      const mime =
+        voucherFile.type || inferMimeType(voucherFile.name, voucherFile.name)
+      if (!mime || !ALLOWED_SERVICE_ATTACHMENT_MIME_TYPES.has(mime)) {
+        return {
+          ok: false,
+          error: 'El comprobante debe ser PDF, JPG, PNG o WEBP.',
+        }
+      }
+      const safeName = voucherFile.name
+        .replace(/[^a-zA-Z0-9._-]/g, '_')
+        .slice(0, 120)
+      const path = `${CAYLO}/payment-vouchers/${operationId}/${safeName || 'comprobante'}`
+      const bytes = new Uint8Array(await voucherFile.arrayBuffer())
+      const { error: uploadError } = await storageAdminClient()
+        .storage.from(SERVICE_DOCUMENT_BUCKET)
+        .upload(path, bytes, { contentType: mime, upsert: true })
+
+      if (uploadError) {
+        return {
+          ok: false,
+          error: 'No se pudo subir el comprobante al almacenamiento privado.',
+        }
+      }
+      uploadedPath = path
+      voucherName = voucherFile.name
+      voucherMime = mime
+    }
+
+    const { data, error } = await supabase
+      .schema('public')
+      .rpc('cxp_register_grouped_payment', {
+        p_supplier_id: supplierId,
+        p_payment_date: paymentDate,
+        p_origin_account_id: originAccountId,
+        p_payment_method: paymentMethod,
+        p_distributions: parsedDistributions,
+        p_operation_id: operationId,
+        p_bank_reference: bankReference,
+        p_notes: notes,
+        p_voucher_storage_path: uploadedPath,
+        p_voucher_file_name: voucherName,
+        p_voucher_mime_type: voucherMime,
+      })
+
+    if (error) {
+      const deterministicRejectionCodes = new Set([
+        'P0001',
+        'P0002',
+        '42501',
+        '22023',
+        '23514',
+      ])
+      if (uploadedPath && error.code && deterministicRejectionCodes.has(error.code)) {
+        await storageAdminClient()
+          .storage.from(SERVICE_DOCUMENT_BUCKET)
+          .remove([uploadedPath])
+          .catch(() => undefined)
+      }
+      return {
+        ok: false,
+        error: extractSafeRpcError(
+          error,
+          'No se pudo registrar el pago.',
+        ),
+        uncertainOutcome: !error.code && !error.message,
+      }
+    }
+
+    revalidatePath('/dashboard/cuentas-por-pagar')
+    const payload = (data ?? {}) as {
+      idempotent_replay?: boolean
+      batch?: Record<string, unknown>
+      payments?: Array<Record<string, unknown>>
+    }
+    return {
+      ok: true,
+      idempotentReplay: Boolean(payload.idempotent_replay),
+      batch: payload.batch ?? {},
+      payments: Array.isArray(payload.payments) ? payload.payments : [],
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'No se pudo registrar el pago.',
+      uncertainOutcome: true,
     }
   }
 }

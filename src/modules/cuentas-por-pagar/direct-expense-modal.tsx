@@ -58,6 +58,7 @@ export function DirectExpenseModal({
 
   const [createdObligation, setCreatedObligation] = useState<{
     invoiceId: string
+    supplierId: string
     totalAmount: number
     concept: string
   } | null>(null)
@@ -195,6 +196,7 @@ export function DirectExpenseModal({
       if (openPaymentStepAfterSave) {
         setCreatedObligation({
           invoiceId: res.data.invoiceId,
+          supplierId,
           totalAmount: res.data.totalAmount,
           concept: trimmedConcept,
         })
@@ -252,6 +254,7 @@ export function DirectExpenseModal({
 
             <InvoicePaymentForm
               invoiceId={createdObligation.invoiceId}
+              supplierId={createdObligation.supplierId}
               currentBalance={createdObligation.totalAmount}
               priorPaymentStatus="NO_PRIOR_PAYMENTS"
               onPaymentRegistered={() => {

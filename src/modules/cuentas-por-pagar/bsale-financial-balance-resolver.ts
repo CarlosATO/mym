@@ -219,6 +219,7 @@ export interface PaymentScheduleInput {
   bsale_document_id: number | null
   scheduled_payment_date: string
   scheduled_amount?: number | string | null
+  paid_amount?: number | string | null
   status: PaymentScheduleStatus | string
   created_by?: string | null
   created_at?: string | null
@@ -235,6 +236,8 @@ export interface ResolvedPaymentScheduleItem {
   id: string
   scheduledPaymentDate: string
   scheduledAmountClp: number
+  paidAmountClp: number
+  remainingAmountClp: number
   status: PaymentScheduleStatus
   timingStatus: PaymentScheduleTimingStatus
   createdAt: string | null
@@ -298,6 +301,15 @@ export function resolvePaymentScheduleInfo(params: {
         Number.isFinite(rawAmount) && rawAmount > 0
           ? Math.round(rawAmount)
           : pendingBalanceClp
+      const rawPaid = Number(row.paid_amount ?? 0)
+      const paidAmountClp =
+        Number.isFinite(rawPaid) && rawPaid > 0
+          ? Math.min(Math.round(rawPaid), scheduledAmountClp)
+          : 0
+      const remainingAmountClp =
+        effectiveStatus === 'ACTIVE'
+          ? Math.max(scheduledAmountClp - paidAmountClp, 0)
+          : 0
 
       const dateStr = row.scheduled_payment_date
       let timingStatus: PaymentScheduleTimingStatus
@@ -317,6 +329,8 @@ export function resolvePaymentScheduleInfo(params: {
         id: row.id,
         scheduledPaymentDate: dateStr,
         scheduledAmountClp,
+        paidAmountClp,
+        remainingAmountClp,
         status: effectiveStatus,
         timingStatus,
         createdAt: row.created_at ?? null,
@@ -335,7 +349,7 @@ export function resolvePaymentScheduleInfo(params: {
   const activeItems = items.filter(i => i.status === 'ACTIVE')
   const fulfilledItems = items.filter(i => i.status === 'FULFILLED')
   const totalScheduledClp = activeItems.reduce(
-    (sum, item) => sum + item.scheduledAmountClp,
+    (sum, item) => sum + item.remainingAmountClp,
     0,
   )
   const availableToScheduleClp = Math.max(pendingBalanceClp - totalScheduledClp, 0)
@@ -366,6 +380,40 @@ export function resolvePaymentScheduleInfo(params: {
     hasTodaySchedule: activeItems.some(i => i.timingStatus === 'TODAY'),
     items,
   }
+}
+
+export interface SuggestedScheduleAllocation {
+  scheduleId: string
+  scheduledPaymentDate: string
+  remainingAmountClp: number
+  suggestedAmountClp: number
+}
+
+/**
+ * Sugiere asignación de un pago entre cuotas activas de la misma obligación,
+ * priorizando la programación pendiente más antigua.
+ */
+export function suggestScheduleAllocations(
+  items: ResolvedPaymentScheduleItem[],
+  paymentAmountClp: number,
+): SuggestedScheduleAllocation[] {
+  let remainingToAllocate = Math.max(Math.round(paymentAmountClp), 0)
+  const activeWithPending = items
+    .filter(i => i.status === 'ACTIVE' && i.remainingAmountClp > 0)
+    .sort((a, b) =>
+      a.scheduledPaymentDate.localeCompare(b.scheduledPaymentDate),
+    )
+
+  return activeWithPending.map(item => {
+    const suggested = Math.min(remainingToAllocate, item.remainingAmountClp)
+    remainingToAllocate = Math.max(remainingToAllocate - suggested, 0)
+    return {
+      scheduleId: item.id,
+      scheduledPaymentDate: item.scheduledPaymentDate,
+      remainingAmountClp: item.remainingAmountClp,
+      suggestedAmountClp: suggested,
+    }
+  })
 }
 
 export interface ResolvedPaymentBlockInfo {

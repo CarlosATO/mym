@@ -1,11 +1,19 @@
 'use client'
 
-import { useRef, useState } from 'react'
-import { CreditCard, Loader2 } from 'lucide-react'
-import { registerInvoicePayment } from '@/app/actions/cuentas-por-pagar'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { CreditCard, Loader2, Paperclip } from 'lucide-react'
+import {
+  getCxpPaymentOriginAccounts,
+  registerGroupedCxpPayment,
+  registerInvoicePayment,
+} from '@/app/actions/cuentas-por-pagar'
 import { formatCivilDate } from '@/lib/datetime'
-import { erpInputClass } from '@/lib/form-styles'
+import { erpInputClass, erpSelectClass } from '@/lib/form-styles'
 import { cn } from '@/lib/utils'
+import {
+  suggestScheduleAllocations,
+  type ResolvedPaymentScheduleItem,
+} from './bsale-financial-balance-resolver'
 import {
   amountToEditableString,
   formatFinancialClp,
@@ -15,10 +23,13 @@ import {
   type OperationAttemptTracker,
   type PaymentMovementMode,
 } from './financial-detail-model'
-import type {
-  InvoicePaymentBalanceSummary,
-  InvoicePaymentRecord,
-  PriorPaymentStatus,
+import {
+  CXP_PAYMENT_METHOD_OPTIONS,
+  type CxpPaymentMethod,
+  type InvoicePaymentBalanceSummary,
+  type InvoicePaymentRecord,
+  type PaymentOriginAccount,
+  type PriorPaymentStatus,
 } from './types'
 
 function todaySantiagoCivilDate(): string {
@@ -44,6 +55,8 @@ function createOperationUuid(): string {
 interface InvoicePaymentFormProps {
   invoiceId?: string | null
   bsaleDocumentId?: number | null
+  supplierId?: string | null
+  scheduleItems?: ResolvedPaymentScheduleItem[]
   currentBalance: number
   priorPaymentStatus?: PriorPaymentStatus | null
   historicalBalanceCutoffDate?: string | null
@@ -57,12 +70,14 @@ interface InvoicePaymentFormProps {
 }
 
 /**
- * Formulario reutilizable para registrar pago total o abono sobre una factura,
- * incorporándola automáticamente en el primer pago si aún no existe en CxP.
+ * Formulario reutilizable para registrar pago total o abono sobre una obligación,
+ * con soporte para cuenta de origen, medio de pago, comprobante y asignación a programaciones CxP-08.
  */
 export function InvoicePaymentForm({
   invoiceId,
   bsaleDocumentId,
+  supplierId,
+  scheduleItems = [],
   currentBalance,
   priorPaymentStatus,
   historicalBalanceCutoffDate,
@@ -75,10 +90,62 @@ export function InvoicePaymentForm({
   )
   const [paymentDate, setPaymentDate] = useState(todaySantiago)
   const [referenceText, setReferenceText] = useState('')
+  const [accounts, setAccounts] = useState<PaymentOriginAccount[]>([])
+  const [originAccountId, setOriginAccountId] = useState('')
+  const [paymentMethod, setPaymentMethod] =
+    useState<CxpPaymentMethod>('TRANSFER')
+  const [bankReference, setBankReference] = useState('')
+  const [voucherFile, setVoucherFile] = useState<File | null>(null)
+  const activeSchedules = useMemo(
+    () =>
+      scheduleItems.filter(
+        s => s.status === 'ACTIVE' && s.remainingAmountClp > 0,
+      ),
+    [scheduleItems],
+  )
+  const [allocationsById, setAllocationsById] = useState<
+    Record<string, string>
+  >(() => {
+    const suggested = suggestScheduleAllocations(scheduleItems, currentBalance)
+    const map: Record<string, string> = {}
+    for (const s of suggested) {
+      if (s.suggestedAmountClp > 0) {
+        map[s.scheduleId] = String(s.suggestedAmountClp)
+      }
+    }
+    return map
+  })
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   const [formNotice, setFormNotice] = useState<string | null>(null)
   const attemptRef = useRef<OperationAttemptTracker | null>(null)
+
+  useEffect(() => {
+    if (!supplierId) return
+    let active = true
+    getCxpPaymentOriginAccounts().then(res => {
+      if (!active || !res.ok) return
+      setAccounts(res.accounts)
+      if (res.accounts.length > 0) {
+        setOriginAccountId(prev => prev || res.accounts[0].id)
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [supplierId])
+
+  function syncSuggestedAllocations(nextAmount: number) {
+    if (!Number.isFinite(nextAmount) || nextAmount <= 0) return
+    const suggested = suggestScheduleAllocations(scheduleItems, nextAmount)
+    const map: Record<string, string> = {}
+    for (const s of suggested) {
+      if (s.suggestedAmountClp > 0) {
+        map[s.scheduleId] = String(s.suggestedAmountClp)
+      }
+    }
+    setAllocationsById(map)
+  }
 
   function handleSelectMode(nextMode: PaymentMovementMode) {
     setMovementMode(nextMode)
@@ -86,8 +153,10 @@ export function InvoicePaymentForm({
     setFormNotice(null)
     if (nextMode === 'FULL') {
       setAmountText(amountToEditableString(currentBalance))
+      syncSuggestedAllocations(currentBalance)
     } else if (amountText.trim() === amountToEditableString(currentBalance)) {
       setAmountText('')
+      setAllocationsById({})
     }
   }
 
@@ -130,6 +199,120 @@ export function InvoicePaymentForm({
 
     setIsSubmitting(true)
     try {
+      if (supplierId && originAccountId) {
+        const scheduleAllocations: Array<{
+          schedule_id: string
+          amount: number
+        }> = []
+        let allocSum = 0
+        for (const s of activeSchedules) {
+          const raw = Number(allocationsById[s.id] ?? 0)
+          if (Number.isFinite(raw) && raw > 0) {
+            const rounded = Math.round(raw)
+            if (rounded > s.remainingAmountClp) {
+              setFormError(
+                `La asignación a la cuota del ${formatCivilDate(s.scheduledPaymentDate)} excede su pendiente.`,
+              )
+              return
+            }
+            allocSum += rounded
+            scheduleAllocations.push({ schedule_id: s.id, amount: rounded })
+          }
+        }
+        if (allocSum > validation.amount) {
+          setFormError(
+            'La suma asignada a programaciones no puede superar el monto del pago.',
+          )
+          return
+        }
+
+        const formData = new FormData()
+        formData.set('operationId', tracker.operationId)
+        formData.set('supplierId', supplierId)
+        formData.set('paymentDate', validation.paymentDate)
+        formData.set('originAccountId', originAccountId)
+        formData.set('paymentMethod', paymentMethod)
+        if (bankReference.trim()) {
+          formData.set('bankReference', bankReference.trim())
+        }
+        if (validation.reference) {
+          formData.set('notes', validation.reference)
+        }
+        formData.set(
+          'distributions',
+          JSON.stringify([
+            {
+              invoice_id: invoiceId ?? null,
+              bsale_document_id: bsaleDocumentId ?? null,
+              amount: validation.amount,
+              ...(scheduleAllocations.length > 0
+                ? { schedule_allocations: scheduleAllocations }
+                : {}),
+            },
+          ]),
+        )
+        if (voucherFile) {
+          formData.set('voucherFile', voucherFile)
+        }
+
+        const groupedRes = await registerGroupedCxpPayment(formData)
+        if (!groupedRes.ok) {
+          setFormError(groupedRes.error)
+          if (!groupedRes.uncertainOutcome) {
+            attemptRef.current = null
+          }
+          return
+        }
+
+        const firstPayment = groupedRes.payments[0] as unknown as
+          | InvoicePaymentRecord
+          | undefined
+        const nextBalance = Math.max(currentBalance - validation.amount, 0)
+        attemptRef.current = null
+        setReferenceText('')
+        setBankReference('')
+        setVoucherFile(null)
+        const nextMode: PaymentMovementMode = 'FULL'
+        setMovementMode(nextMode)
+        setAmountText(resolveDefaultPaymentAmountText(nextMode, nextBalance))
+
+        const label = movementMode === 'FULL' ? 'Pago' : 'Abono'
+        const msg = groupedRes.idempotentReplay
+          ? `${label} ya estaba registrado (confirmación idempotente).`
+          : `${label} de ${formatFinancialClp(validation.amount, { allowDecimals: true })} registrado correctamente.`
+
+        setFormNotice(msg)
+        if (firstPayment) {
+          onPaymentRegistered({
+            invoiceId: firstPayment.invoice_id,
+            payment: firstPayment,
+            balance: {
+              invoice_id: firstPayment.invoice_id,
+              company_id: firstPayment.company_id,
+              validation_status: 'VALIDATED',
+              total_amount: null,
+              prior_payment_status: priorPaymentStatus ?? 'NO_PRIOR_PAYMENTS',
+              historical_initial_balance: null,
+              historical_balance_cutoff_date:
+                historicalBalanceCutoffDate ?? null,
+              initial_balance: null,
+              prior_paid_amount: null,
+              module_paid_amount: validation.amount,
+              total_paid_amount: null,
+              current_balance: nextBalance,
+              payment_count: 1,
+              reversed_payment_count: 0,
+              reversed_amount: 0,
+              is_fully_paid: nextBalance === 0,
+              can_register_payment: nextBalance > 0,
+            },
+            idempotentReplay: groupedRes.idempotentReplay,
+            message: msg,
+          })
+        }
+        return
+      }
+
       const result = await registerInvoicePayment({
         invoiceId: invoiceId ?? '',
         bsaleDocumentId: !invoiceId ? bsaleDocumentId : undefined,
@@ -233,6 +416,10 @@ export function InvoicePaymentForm({
               onChange={e => {
                 setAmountText(e.target.value)
                 setFormError(null)
+                const n = Math.round(Number(e.target.value))
+                if (Number.isFinite(n) && n > 0) {
+                  syncSuggestedAllocations(n)
+                }
               }}
               placeholder={
                 movementMode === 'FULL'
@@ -284,6 +471,114 @@ export function InvoicePaymentForm({
             />
           </label>
         </div>
+
+        {supplierId && (
+          <div className="grid grid-cols-12 gap-2">
+            <label className="col-span-4 block">
+              <span className="mb-0.5 block text-[10px] font-bold uppercase tracking-wider text-theme-text-muted">
+                Cuenta de origen
+              </span>
+              <select
+                value={originAccountId}
+                disabled={isSubmitting}
+                onChange={e => {
+                  setOriginAccountId(e.target.value)
+                  setFormError(null)
+                }}
+                className={cn(erpSelectClass, 'h-7 w-full px-2 text-xs')}
+              >
+                {accounts.length === 0 && <option value="">Cargando…</option>}
+                {accounts.map(acc => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="col-span-4 block">
+              <span className="mb-0.5 block text-[10px] font-bold uppercase tracking-wider text-theme-text-muted">
+                Medio de pago
+              </span>
+              <select
+                value={paymentMethod}
+                disabled={isSubmitting}
+                onChange={e => {
+                  setPaymentMethod(e.target.value as CxpPaymentMethod)
+                  setFormError(null)
+                }}
+                className={cn(erpSelectClass, 'h-7 w-full px-2 text-xs')}
+              >
+                {CXP_PAYMENT_METHOD_OPTIONS.map(opt => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="col-span-4 block">
+              <span className="mb-0.5 block text-[10px] font-bold uppercase tracking-wider text-theme-text-muted">
+                Comprobante (opc.)
+              </span>
+              <div className="flex items-center gap-1">
+                <label className="inline-flex h-7 flex-1 cursor-pointer items-center gap-1 truncate rounded border border-theme-border bg-theme-bg px-2 text-[11px] text-theme-text hover:bg-theme-surface-hover">
+                  <Paperclip className="h-3 w-3 shrink-0" />
+                  <span className="truncate">
+                    {voucherFile ? voucherFile.name : 'Adjuntar'}
+                  </span>
+                  <input
+                    type="file"
+                    accept="application/pdf,image/jpeg,image/png,image/webp"
+                    className="hidden"
+                    onChange={e => {
+                      setVoucherFile(e.target.files?.[0] ?? null)
+                      setFormError(null)
+                    }}
+                  />
+                </label>
+              </div>
+            </label>
+          </div>
+        )}
+
+        {supplierId && activeSchedules.length > 0 && (
+          <div className="rounded border border-theme-border bg-theme-bg/50 px-2.5 py-1.5 space-y-1">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-theme-text-muted">
+              Distribución en programaciones CxP-08 (sugerida, editable)
+            </p>
+            <div className="space-y-1">
+              {activeSchedules.map(s => (
+                <div
+                  key={s.id}
+                  className="flex items-center justify-between gap-2 text-[11px]"
+                >
+                  <span className="tabular-nums text-theme-text-muted">
+                    {formatCivilDate(s.scheduledPaymentDate)} · pend.{' '}
+                    {formatFinancialClp(s.remainingAmountClp)}
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={s.remainingAmountClp}
+                    step={1}
+                    value={allocationsById[s.id] ?? ''}
+                    onChange={e => {
+                      const val = e.target.value
+                      setFormError(null)
+                      setAllocationsById(prev => ({ ...prev, [s.id]: val }))
+                    }}
+                    placeholder="0"
+                    className={cn(
+                      erpInputClass,
+                      'h-6 w-24 text-right text-[11px] tabular-nums',
+                    )}
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-[11px] text-theme-text-muted">

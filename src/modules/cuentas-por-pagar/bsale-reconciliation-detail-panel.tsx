@@ -1298,6 +1298,8 @@ function BsaleReconciliationDetailPanelContent({
                     <InvoicePaymentForm
                       invoiceId={effectiveFinancial.cxpInvoiceId}
                       bsaleDocumentId={entry.bsaleDocumentId}
+                      supplierId={entry.supplierId}
+                      scheduleItems={effectiveFinancial.paymentSchedule.items}
                       currentBalance={
                         effectiveFinancial.financialBalance.currentBalanceClp ?? 0
                       }
@@ -1604,6 +1606,8 @@ function BsaleReconciliationDetailPanelContent({
                     <InvoicePaymentForm
                       invoiceId={effectiveFinancial.cxpInvoiceId}
                       bsaleDocumentId={entry.bsaleDocumentId}
+                      supplierId={entry.supplierId}
+                      scheduleItems={effectiveFinancial.paymentSchedule.items}
                       currentBalance={
                         effectiveFinancial.financialBalance.currentBalanceClp ?? 0
                       }
