@@ -493,6 +493,17 @@ export function InvoiceInbox({
     [selectedKeys],
   )
 
+  const selectedTotalPendingClp = useMemo(() => {
+    let total = 0
+    for (const key of selectedKeySet) {
+      const pending = resolvePendingBalanceClp(effectiveFinancialByKey?.[key])
+      if (pending != null && Number.isFinite(pending) && pending > 0) {
+        total += Math.round(pending)
+      }
+    }
+    return total
+  }, [selectedKeySet, effectiveFinancialByKey])
+
   const pageEligibleKeys = useMemo(
     () =>
       paginated.items
@@ -1402,11 +1413,23 @@ export function InvoiceInbox({
           </div>
         ) : (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            {selectedKeys.length > 0 && (
+            {selectedKeySet.size > 0 && (
               <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-sky-500/30 bg-sky-500/[0.06] px-3 py-1.5 text-[12px]">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="font-semibold text-sky-800 dark:text-sky-300">
-                    {selectedKeys.length} obligación(es) elegible(s) seleccionada(s)
+                    {selectedKeySet.size} obligación(es) elegible(s) seleccionada(s)
+                  </span>
+                  <span
+                    className="text-sky-700/60 dark:text-sky-300/50"
+                    aria-hidden="true"
+                  >
+                    |
+                  </span>
+                  <span className="text-sky-900 dark:text-sky-200">
+                    Total seleccionado:{' '}
+                    <strong className="font-bold tabular-nums">
+                      {formatClp(selectedTotalPendingClp)}
+                    </strong>
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5">
