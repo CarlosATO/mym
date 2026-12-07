@@ -564,6 +564,7 @@ export function InvoiceInbox({
     const list: GroupedPaymentCandidate[] = []
     const supplierIds = new Set<string>()
     let missingSupplier = false
+    let ambiguousSupplier = false
 
     for (const key of selectedKeys) {
       const entry = entryByKey.get(key)
@@ -571,6 +572,9 @@ export function InvoiceInbox({
       if (!entry || !overlay) continue
       if (!entry.supplierId) {
         missingSupplier = true
+        if (entry.supplierMasterMatchStatus === 'AMBIGUOUS') {
+          ambiguousSupplier = true
+        }
         continue
       }
       supplierIds.add(entry.supplierId)
@@ -604,8 +608,9 @@ export function InvoiceInbox({
       return {
         candidates: list,
         canRegister: false,
-        reason:
-          'Una o más obligaciones seleccionadas no tienen proveedor vinculado en el maestro.',
+        reason: ambiguousSupplier
+          ? 'Una o más obligaciones seleccionadas tienen coincidencia ambigua de RUT en el maestro de proveedores. Revise y unifique el proveedor en Adquisiciones → Proveedores antes de registrar el pago.'
+          : 'Una o más obligaciones seleccionadas no tienen proveedor vinculado en el maestro. Cree o active el proveedor con el mismo RUT en Adquisiciones → Proveedores antes de registrar el pago.',
       }
     }
     if (supplierIds.size > 1) {

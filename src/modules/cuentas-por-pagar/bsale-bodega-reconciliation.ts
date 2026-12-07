@@ -101,6 +101,9 @@ export interface BodegaSupplierInput {
   business_name: string
   rut?: string | null
   rut_normalized?: string | null
+  supplier_kind?: string | null
+  is_active?: boolean | null
+  status?: string | null
 }
 
 export interface BodegaReceiptItemInput {
@@ -184,6 +187,7 @@ export interface ReconciledInvoiceEntry {
   companyId: string
   issuerRutNormalized: string | null
   supplierId: string | null
+  supplierMasterMatchStatus?: 'RESOLVED' | 'NOT_FOUND' | 'AMBIGUOUS'
   bsaleSupplierName: string | null
   bodegaSupplierName: string | null
   codeSii: ReconcilableBsaleCodeSii | null
@@ -395,9 +399,25 @@ export function reconcileBsaleAndBodegaForCaylo(params: {
   }
 
   const supplierById = new Map<string, BodegaSupplierInput>()
+  const suppliersByNormalizedRut = new Map<string, BodegaSupplierInput[]>()
   for (const sup of params.suppliers) {
     if (!sup.company_id || sup.company_id === companyId) {
       supplierById.set(sup.id, sup)
+      const isReal =
+        sup.supplier_kind == null || sup.supplier_kind === 'REAL'
+      const isActive =
+        sup.is_active !== false &&
+        (sup.status == null || sup.status === 'ACTIVE')
+      if (isReal && isActive) {
+        const normRut = normalizeRutForReconciliation(
+          sup.rut_normalized || sup.rut,
+        )
+        if (normRut) {
+          const list = suppliersByNormalizedRut.get(normRut) ?? []
+          list.push(sup)
+          suppliersByNormalizedRut.set(normRut, list)
+        }
+      }
     }
   }
 
@@ -1149,12 +1169,25 @@ export function reconcileBsaleAndBodegaForCaylo(params: {
       ? 'BSALE_INVOICE_WITHOUT_RECEIPT_HISTORICAL'
       : 'BSALE_INVOICE_WITHOUT_RECEIPT_OPERATIONAL'
 
+    const matchingSuppliers = bsaleDoc.normalizedRut
+      ? (suppliersByNormalizedRut.get(bsaleDoc.normalizedRut) ?? [])
+      : []
+    const resolvedSupplier =
+      matchingSuppliers.length === 1 ? matchingSuppliers[0] : null
+    const supplierMasterMatchStatus: 'RESOLVED' | 'NOT_FOUND' | 'AMBIGUOUS' =
+      matchingSuppliers.length === 1
+        ? 'RESOLVED'
+        : matchingSuppliers.length > 1
+          ? 'AMBIGUOUS'
+          : 'NOT_FOUND'
+
     entries.push({
       reconciliationKey: `BSALE_ONLY:${bsaleDoc.bsaleDocumentIdNum}`,
       category,
       companyId,
       issuerRutNormalized: bsaleDoc.normalizedRut,
-      supplierId: null,
+      supplierId: resolvedSupplier?.id ?? null,
+      supplierMasterMatchStatus,
       bsaleSupplierName: bsaleDoc.client_activity,
       bodegaSupplierName: null,
       codeSii: bsaleDoc.codeSiiTyped,
@@ -1389,7 +1422,7 @@ export async function fetchAndReconcileBsaleBodegaForCaylo(
     supabaseReadClient
       .schema('adquisiciones')
       .from('suppliers')
-      .select('id, company_id, business_name, rut, rut_normalized'),
+      .select('id, company_id, business_name, rut, rut_normalized, supplier_kind, is_active, status'),
     supabaseReadClient
       .schema('logistica')
       .from('purchase_receipt_items')
