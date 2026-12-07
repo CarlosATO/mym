@@ -203,22 +203,169 @@ export interface ResolvedInvoiceFinancialBalance {
   historicalPendingExcelEvidence: HistoricalPendingExcelEvidence | null
 }
 
+export type PaymentScheduleStatus = 'ACTIVE' | 'FULFILLED' | 'CANCELLED'
+
+export type PaymentScheduleTimingStatus =
+  | 'OVERDUE'
+  | 'TODAY'
+  | 'UPCOMING'
+  | 'FULFILLED'
+  | 'CANCELLED'
+
 export interface PaymentScheduleInput {
   id: string
   company_id: string
-  bsale_document_id: number
+  invoice_id?: string | null
+  bsale_document_id: number | null
   scheduled_payment_date: string
-  status: 'ACTIVE' | 'CANCELLED' | string
+  scheduled_amount?: number | string | null
+  status: PaymentScheduleStatus | string
+  created_by?: string | null
   created_at?: string | null
+  updated_by?: string | null
   updated_at?: string | null
+  cancelled_by?: string | null
   cancelled_at?: string | null
+  cancellation_reason?: string | null
+  fulfilled_by?: string | null
+  fulfilled_at?: string | null
+}
+
+export interface ResolvedPaymentScheduleItem {
+  id: string
+  scheduledPaymentDate: string
+  scheduledAmountClp: number
+  status: PaymentScheduleStatus
+  timingStatus: PaymentScheduleTimingStatus
+  createdAt: string | null
+  updatedAt: string | null
+  cancelledAt: string | null
+  cancellationReason: string | null
+  fulfilledAt: string | null
 }
 
 export interface ResolvedPaymentScheduleInfo {
   scheduleId: string | null
   scheduledPaymentDate: string | null
-  status: 'ACTIVE' | 'CANCELLED' | null
+  status: PaymentScheduleStatus | null
   isScheduledActive: boolean
+  activeCount: number
+  totalScheduledClp: number
+  availableToScheduleClp: number
+  overScheduledClp: number
+  nextTimingStatus: PaymentScheduleTimingStatus | null
+  hasOverdueSchedule: boolean
+  hasTodaySchedule: boolean
+  items: ResolvedPaymentScheduleItem[]
+}
+
+export function getChileTodayCivilDate(referenceDate: Date = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Santiago',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(referenceDate)
+}
+
+export function resolvePaymentScheduleInfo(params: {
+  schedules: PaymentScheduleInput[]
+  pendingBalanceClp: number
+  isFullyPaid: boolean
+  todayCivilDate?: string
+}): ResolvedPaymentScheduleInfo {
+  const todayCivilDate = params.todayCivilDate ?? getChileTodayCivilDate()
+  const pendingBalanceClp = Math.max(Math.round(params.pendingBalanceClp), 0)
+
+  const deduped = new Map<string, PaymentScheduleInput>()
+  for (const row of params.schedules) {
+    if (row?.id && !deduped.has(row.id)) {
+      deduped.set(row.id, row)
+    }
+  }
+
+  const items: ResolvedPaymentScheduleItem[] = Array.from(deduped.values())
+    .map(row => {
+      const rawStatus =
+        row.status === 'ACTIVE' || row.status === 'FULFILLED' || row.status === 'CANCELLED'
+          ? row.status
+          : 'CANCELLED'
+      const effectiveStatus: PaymentScheduleStatus =
+        rawStatus === 'ACTIVE' && params.isFullyPaid ? 'FULFILLED' : rawStatus
+
+      const rawAmount = Number(row.scheduled_amount)
+      const scheduledAmountClp =
+        Number.isFinite(rawAmount) && rawAmount > 0
+          ? Math.round(rawAmount)
+          : pendingBalanceClp
+
+      const dateStr = row.scheduled_payment_date
+      let timingStatus: PaymentScheduleTimingStatus
+      if (effectiveStatus === 'CANCELLED') {
+        timingStatus = 'CANCELLED'
+      } else if (effectiveStatus === 'FULFILLED') {
+        timingStatus = 'FULFILLED'
+      } else if (dateStr < todayCivilDate) {
+        timingStatus = 'OVERDUE'
+      } else if (dateStr === todayCivilDate) {
+        timingStatus = 'TODAY'
+      } else {
+        timingStatus = 'UPCOMING'
+      }
+
+      return {
+        id: row.id,
+        scheduledPaymentDate: dateStr,
+        scheduledAmountClp,
+        status: effectiveStatus,
+        timingStatus,
+        createdAt: row.created_at ?? null,
+        updatedAt: row.updated_at ?? null,
+        cancelledAt: row.cancelled_at ?? null,
+        cancellationReason: row.cancellation_reason ?? null,
+        fulfilledAt: row.fulfilled_at ?? null,
+      }
+    })
+    .sort((a, b) => {
+      const byDate = a.scheduledPaymentDate.localeCompare(b.scheduledPaymentDate)
+      if (byDate !== 0) return byDate
+      return (a.createdAt ?? '').localeCompare(b.createdAt ?? '')
+    })
+
+  const activeItems = items.filter(i => i.status === 'ACTIVE')
+  const fulfilledItems = items.filter(i => i.status === 'FULFILLED')
+  const totalScheduledClp = activeItems.reduce(
+    (sum, item) => sum + item.scheduledAmountClp,
+    0,
+  )
+  const availableToScheduleClp = Math.max(pendingBalanceClp - totalScheduledClp, 0)
+  const overScheduledClp = Math.max(totalScheduledClp - pendingBalanceClp, 0)
+  const nextActive = activeItems[0] ?? null
+
+  return {
+    scheduleId: nextActive?.id ?? items[0]?.id ?? null,
+    scheduledPaymentDate: nextActive?.scheduledPaymentDate ?? null,
+    status: nextActive
+      ? 'ACTIVE'
+      : fulfilledItems.length > 0
+        ? 'FULFILLED'
+        : items.length > 0
+          ? 'CANCELLED'
+          : null,
+    isScheduledActive: activeItems.length > 0,
+    activeCount: activeItems.length,
+    totalScheduledClp,
+    availableToScheduleClp,
+    overScheduledClp,
+    nextTimingStatus: nextActive
+      ? nextActive.timingStatus
+      : fulfilledItems.length > 0
+        ? 'FULFILLED'
+        : null,
+    hasOverdueSchedule: activeItems.some(i => i.timingStatus === 'OVERDUE'),
+    hasTodaySchedule: activeItems.some(i => i.timingStatus === 'TODAY'),
+    items,
+  }
 }
 
 export interface ResolvedPaymentBlockInfo {
@@ -639,14 +786,23 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
     }
   }
 
-  const paymentSchedulesByBsaleId = new Map<number, PaymentScheduleInput>()
+  const paymentSchedulesByBsaleId = new Map<number, PaymentScheduleInput[]>()
+  const paymentSchedulesByInvoiceId = new Map<string, PaymentScheduleInput[]>()
   for (const sched of params.paymentSchedules ?? []) {
+    if (sched.company_id !== CAYLO_COMPANY_ID) continue
     if (
-      sched.company_id === CAYLO_COMPANY_ID &&
       sched.bsale_document_id !== null &&
       sched.bsale_document_id !== undefined
     ) {
-      paymentSchedulesByBsaleId.set(Number(sched.bsale_document_id), sched)
+      const key = Number(sched.bsale_document_id)
+      const list = paymentSchedulesByBsaleId.get(key) ?? []
+      list.push(sched)
+      paymentSchedulesByBsaleId.set(key, list)
+    }
+    if (sched.invoice_id) {
+      const list = paymentSchedulesByInvoiceId.get(sched.invoice_id) ?? []
+      list.push(sched)
+      paymentSchedulesByInvoiceId.set(sched.invoice_id, list)
     }
   }
 
@@ -1201,25 +1357,21 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
                   ? 'Sin clasificar · Excluida de pago'
                   : 'Habilitada para registro de pagos'
 
-    const scheduleRow =
-      entry.bsaleDocumentId !== null
-        ? (paymentSchedulesByBsaleId.get(entry.bsaleDocumentId) ?? null)
-        : null
-    const scheduleStatus: 'ACTIVE' | 'CANCELLED' | null =
-      scheduleRow?.status === 'ACTIVE'
-        ? 'ACTIVE'
-        : scheduleRow?.status === 'CANCELLED'
-          ? 'CANCELLED'
-          : null
-    const paymentSchedule: ResolvedPaymentScheduleInfo = {
-      scheduleId: scheduleRow?.id ?? null,
-      scheduledPaymentDate:
-        scheduleStatus === 'ACTIVE'
-          ? (scheduleRow?.scheduled_payment_date ?? null)
-          : null,
-      status: scheduleStatus,
-      isScheduledActive: scheduleStatus === 'ACTIVE',
-    }
+    const matchedSchedules: PaymentScheduleInput[] = [
+      ...(cxpInvoiceId ? (paymentSchedulesByInvoiceId.get(cxpInvoiceId) ?? []) : []),
+      ...(entry.bsaleDocumentId !== null
+        ? (paymentSchedulesByBsaleId.get(entry.bsaleDocumentId) ?? [])
+        : []),
+    ]
+    const pendingForScheduleClp =
+      financialBalance.currentBalanceClp ??
+      financialBalance.historicalPendingExcelEvidence?.pendingBalanceClp ??
+      0
+    const paymentSchedule = resolvePaymentScheduleInfo({
+      schedules: matchedSchedules,
+      pendingBalanceClp: pendingForScheduleClp,
+      isFullyPaid: financialBalance.isFullyPaid,
+    })
 
     let effectivePaymentDate: string | null = null
     if (

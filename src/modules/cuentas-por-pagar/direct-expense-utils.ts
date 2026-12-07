@@ -1,7 +1,9 @@
 import type { ReconciledInvoiceEntry } from './bsale-bodega-reconciliation'
-import type {
-  BsaleFinancialSummaryCounts,
-  InvoiceFinancialStatusOverlay,
+import {
+  resolvePaymentScheduleInfo,
+  type BsaleFinancialSummaryCounts,
+  type InvoiceFinancialStatusOverlay,
+  type PaymentScheduleInput,
 } from './bsale-financial-balance-resolver'
 import type { InvoicePaymentsHistory } from './types'
 
@@ -106,6 +108,7 @@ export function buildDirectExpenseReconciliationItem(params: {
   row: DirectExpenseInvoiceRow
   supplierName: string | null
   paymentsHistory?: InvoicePaymentsHistory
+  paymentSchedules?: PaymentScheduleInput[]
 }): {
   entry: ReconciledInvoiceEntry
   overlay: InvoiceFinancialStatusOverlay
@@ -263,12 +266,11 @@ export function buildDirectExpenseReconciliationItem(params: {
       reasons: [],
     },
     linkedAdjustments: [],
-    paymentSchedule: {
-      scheduleId: null,
-      scheduledPaymentDate: null,
-      status: null,
-      isScheduledActive: false,
-    },
+    paymentSchedule: resolvePaymentScheduleInfo({
+      schedules: params.paymentSchedules ?? [],
+      pendingBalanceClp: currentBalanceClp,
+      isFullyPaid,
+    }),
     effectivePaymentDate: isFullyPaid ? latestActivePaymentDate : null,
   }
 

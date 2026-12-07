@@ -413,7 +413,7 @@ export function summarizeFinancialInboxGroups(
   let paidCount = 0
   let historicalExcelPaidCount = 0
   let accreditedPaidCount = 0
-  const seenScheduledBsaleIds = new Set<number>()
+  const seenScheduledKeys = new Set<string>()
 
   for (const entry of siiInvoices) {
     const overlay = financialByKey?.[entry.reconciliationKey]
@@ -451,9 +451,12 @@ export function summarizeFinancialInboxGroups(
           ?.pendingBalanceClp ??
         0
       if (pendingClp > 0) {
-        const bsaleId = entry.bsaleDocumentId
-        if (bsaleId === null || !seenScheduledBsaleIds.has(bsaleId)) {
-          if (bsaleId !== null) seenScheduledBsaleIds.add(bsaleId)
+        const dedupeKey =
+          entry.bsaleDocumentId !== null
+            ? `bsale:${entry.bsaleDocumentId}`
+            : entry.reconciliationKey
+        if (!seenScheduledKeys.has(dedupeKey)) {
+          seenScheduledKeys.add(dedupeKey)
           scheduledCount++
           scheduledTotalClp += pendingClp
         }

@@ -14,13 +14,10 @@ import {
   RotateCcw,
   Search,
   SlidersHorizontal,
-  X,
 } from 'lucide-react'
 import {
-  cancelCxpPaymentSchedules,
   getCxpBsaleSyncStatusAction,
   syncCxpBsaleThirdPartyDocumentsAction,
-  upsertCxpPaymentSchedules,
 } from '@/app/actions/cuentas-por-pagar'
 import {
   OperationalTableResizeHandle,
@@ -38,7 +35,15 @@ import type {
 import type {
   BsaleFinancialSummaryCounts,
   InvoiceFinancialStatusOverlay,
+  ResolvedPaymentScheduleInfo,
 } from './bsale-financial-balance-resolver'
+import {
+  BulkScheduleModal,
+  ObligationScheduleModal,
+  ScheduleTimingBadge,
+  type BulkScheduleCandidate,
+  type ObligationScheduleTarget,
+} from './payment-schedule-modals'
 import type { CxpBsaleSyncStatusSummary } from './cxp-bsale-sync-service'
 import { BsaleReconciliationDetailPanel } from './bsale-reconciliation-detail-panel'
 import { DirectExpenseModal } from './direct-expense-modal'
@@ -355,20 +360,13 @@ export function InvoiceInbox({
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
   const [activeDetailKey, setActiveDetailKey] = useState<string | null>(null)
-  const [rawSelectedBsaleIds, setSelectedBsaleIds] = useState<number[]>([])
+  const [rawSelectedKeys, setSelectedKeys] = useState<string[]>([])
   const [scheduleOverrides, setScheduleOverrides] = useState<
-    Record<number, { scheduledPaymentDate: string | null; status: 'ACTIVE' | 'CANCELLED' }>
+    Record<string, ResolvedPaymentScheduleInfo>
   >({})
-  const [isScheduleModalOpen, setIsScheduleModalOpen] = useState(false)
-  const [scheduleDateInput, setScheduleDateInput] = useState('')
-  const [isSavingSchedule, setIsSavingSchedule] = useState(false)
-  const [scheduleError, setScheduleError] = useState<string | null>(null)
-  const [singleScheduleTarget, setSingleScheduleTarget] = useState<{
-    bsaleDocumentId: number
-    folio: string
-    supplierName: string
-    scheduledPaymentDate: string
-  } | null>(null)
+  const [isBulkScheduleModalOpen, setIsBulkScheduleModalOpen] = useState(false)
+  const [singleScheduleTarget, setSingleScheduleTarget] =
+    useState<ObligationScheduleTarget | null>(null)
 
   const {
     widths,
@@ -392,41 +390,24 @@ export function InvoiceInbox({
     [siiInvoices],
   )
 
-  const bsaleIdByReconciliationKey = useMemo(() => {
-    const map = new Map<string, number>()
-    for (const entry of siiInvoices) {
-      if (entry.bsaleDocumentId !== null) {
-        map.set(entry.reconciliationKey, entry.bsaleDocumentId)
-      }
-    }
-    return map
-  }, [siiInvoices])
-
   const effectiveFinancialByKey = useMemo(() => {
     if (!financialByKey) return undefined
     const overrideKeys = Object.keys(scheduleOverrides)
     if (overrideKeys.length === 0) return financialByKey
     const merged: Record<string, InvoiceFinancialStatusOverlay> = {}
     for (const [key, overlay] of Object.entries(financialByKey)) {
-      const bsaleId = bsaleIdByReconciliationKey.get(key) ?? null
-      const ov = bsaleId !== null ? scheduleOverrides[bsaleId] : undefined
+      const ov = scheduleOverrides[key]
       if (ov) {
         merged[key] = {
           ...overlay,
-          paymentSchedule: {
-            ...overlay.paymentSchedule,
-            scheduledPaymentDate:
-              ov.status === 'ACTIVE' ? ov.scheduledPaymentDate : null,
-            status: ov.status,
-            isScheduledActive: ov.status === 'ACTIVE',
-          },
+          paymentSchedule: ov,
         }
       } else {
         merged[key] = overlay
       }
     }
     return merged
-  }, [financialByKey, scheduleOverrides, bsaleIdByReconciliationKey])
+  }, [financialByKey, scheduleOverrides])
 
   const financialSummary = useMemo(
     () => summarizeFinancialInboxGroups(siiInvoices, effectiveFinancialByKey),
@@ -473,47 +454,85 @@ export function InvoiceInbox({
     ],
   )
 
-  const eligibleBsaleIdSet = useMemo(() => {
-    const ids = new Set<number>()
+  const eligibleKeySet = useMemo(() => {
+    const keys = new Set<string>()
     for (const entry of siiInvoices) {
-      if (entry.bsaleDocumentId === null) continue
       const overlay = effectiveFinancialByKey?.[entry.reconciliationKey]
       const group = resolveFinancialInboxGroup(overlay)
+      const pendingClp =
+        overlay?.financialBalance.currentBalanceClp ??
+        overlay?.financialBalance.historicalPendingExcelEvidence
+          ?.pendingBalanceClp ??
+        0
       if (
         (group === 'TO_PAY_EXCEL' || group === 'CONFIRMED_DEBT') &&
         overlay?.paymentBlock.canRegisterPayment &&
         !overlay.financialBalance.isFullyPaid &&
-        (overlay.financialBalance.currentBalanceClp ?? 0) > 0
+        pendingClp > 0
       ) {
-        ids.add(entry.bsaleDocumentId)
+        keys.add(entry.reconciliationKey)
       }
     }
-    return ids
+    return keys
   }, [siiInvoices, effectiveFinancialByKey])
 
-  const selectedBsaleIds = useMemo(
-    () => rawSelectedBsaleIds.filter(id => eligibleBsaleIdSet.has(id)),
-    [rawSelectedBsaleIds, eligibleBsaleIdSet],
+  const selectedKeys = useMemo(
+    () => rawSelectedKeys.filter(key => eligibleKeySet.has(key)),
+    [rawSelectedKeys, eligibleKeySet],
   )
 
-  const selectedBsaleIdSet = useMemo(
-    () => new Set(selectedBsaleIds),
-    [selectedBsaleIds],
+  const selectedKeySet = useMemo(
+    () => new Set(selectedKeys),
+    [selectedKeys],
   )
 
-  const pageEligibleBsaleIds = useMemo(
+  const pageEligibleKeys = useMemo(
     () =>
       paginated.items
-        .map(e => e.bsaleDocumentId)
-        .filter(
-          (id): id is number => id !== null && eligibleBsaleIdSet.has(id),
-        ),
-    [paginated.items, eligibleBsaleIdSet],
+        .map(e => e.reconciliationKey)
+        .filter(key => eligibleKeySet.has(key)),
+    [paginated.items, eligibleKeySet],
   )
 
   const allPageEligibleSelected =
-    pageEligibleBsaleIds.length > 0 &&
-    pageEligibleBsaleIds.every(id => selectedBsaleIdSet.has(id))
+    pageEligibleKeys.length > 0 &&
+    pageEligibleKeys.every(key => selectedKeySet.has(key))
+
+  const bulkScheduleCandidates = useMemo<BulkScheduleCandidate[]>(() => {
+    if (selectedKeys.length === 0) return []
+    const entryByKey = new Map(siiInvoices.map(e => [e.reconciliationKey, e]))
+    const list: BulkScheduleCandidate[] = []
+    for (const key of selectedKeys) {
+      const entry = entryByKey.get(key)
+      const overlay = effectiveFinancialByKey?.[key]
+      if (!entry || !overlay) continue
+      const pendingClp =
+        overlay.financialBalance.currentBalanceClp ??
+        overlay.financialBalance.historicalPendingExcelEvidence
+          ?.pendingBalanceClp ??
+        0
+      const supplierName =
+        entry.bodegaSupplierName ||
+        entry.bsaleSupplierName ||
+        'Proveedor sin nombre'
+      const folioLabel = entry.directExpense
+        ? entry.documentFolio
+          ? `Folio ${entry.documentFolio}`
+          : entry.directExpense.concept
+        : `FA ${entry.documentFolio ?? 'S/F'}`
+      list.push({
+        reconciliationKey: key,
+        invoiceId: overlay.cxpInvoiceId,
+        bsaleDocumentId: entry.bsaleDocumentId,
+        folioLabel,
+        supplierName,
+        pendingBalanceClp: Math.round(pendingClp),
+        alreadyScheduledClp: overlay.paymentSchedule.totalScheduledClp,
+        availableToScheduleClp: overlay.paymentSchedule.availableToScheduleClp,
+      })
+    }
+    return list
+  }, [selectedKeys, siiInvoices, effectiveFinancialByKey])
 
   const filteredIncidents = useMemo(
     () =>
@@ -586,7 +605,7 @@ export function InvoiceInbox({
   const selectTab = useCallback((tab: InboxTabValue) => {
     setActiveTab(tab)
     setPage(1)
-    setSelectedBsaleIds([])
+    setSelectedKeys([])
   }, [])
 
   const handleSortColumn = useCallback(
@@ -1305,21 +1324,17 @@ export function InvoiceInbox({
           </div>
         ) : (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            {selectedBsaleIds.length > 0 && (
+            {selectedKeys.length > 0 && (
               <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-sky-500/30 bg-sky-500/[0.06] px-3 py-1.5 text-[12px]">
                 <div className="flex items-center gap-2">
                   <span className="font-semibold text-sky-800 dark:text-sky-300">
-                    {selectedBsaleIds.length} factura(s) elegible(s) seleccionada(s)
+                    {selectedKeys.length} obligación(es) elegible(s) seleccionada(s)
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => {
-                      setScheduleError(null)
-                      setScheduleDateInput('')
-                      setIsScheduleModalOpen(true)
-                    }}
+                    onClick={() => setIsBulkScheduleModalOpen(true)}
                     className="inline-flex h-6 items-center gap-1 rounded bg-sky-600 px-2.5 text-[11px] font-semibold text-white hover:bg-sky-700"
                   >
                     <Calendar className="h-3 w-3" />
@@ -1327,7 +1342,7 @@ export function InvoiceInbox({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setSelectedBsaleIds([])}
+                    onClick={() => setSelectedKeys([])}
                     className="inline-flex h-6 items-center rounded border border-theme-border bg-theme-surface px-2 text-[11px] font-medium text-theme-text hover:bg-theme-surface-hover"
                   >
                     Limpiar
@@ -1356,17 +1371,17 @@ export function InvoiceInbox({
                   >
                     <input
                       type="checkbox"
-                      aria-label="Seleccionar facturas elegibles de la página"
-                      disabled={pageEligibleBsaleIds.length === 0}
+                      aria-label="Seleccionar obligaciones elegibles de la página"
+                      disabled={pageEligibleKeys.length === 0}
                       checked={allPageEligibleSelected}
                       onChange={e => {
                         if (e.target.checked) {
-                          setSelectedBsaleIds(prev =>
-                            Array.from(new Set([...prev, ...pageEligibleBsaleIds])),
+                          setSelectedKeys(prev =>
+                            Array.from(new Set([...prev, ...pageEligibleKeys])),
                           )
                         } else {
-                          const pageSet = new Set(pageEligibleBsaleIds)
-                          setSelectedBsaleIds(prev => prev.filter(id => !pageSet.has(id)))
+                          const pageSet = new Set(pageEligibleKeys)
+                          setSelectedKeys(prev => prev.filter(k => !pageSet.has(k)))
                         }
                       }}
                       className="h-3.5 w-3.5 rounded border-theme-border accent-sky-600"
@@ -1433,16 +1448,38 @@ export function InvoiceInbox({
                       'Proveedor sin nombre'
                     const isActiveRow =
                       activeDetailKey === entry.reconciliationKey
-                    const isEligibleForSchedule =
-                      entry.bsaleDocumentId !== null &&
-                      eligibleBsaleIdSet.has(entry.bsaleDocumentId)
-                    const isSelected =
-                      entry.bsaleDocumentId !== null &&
-                      selectedBsaleIdSet.has(entry.bsaleDocumentId)
-                    const activeScheduledDate = financialOverlay?.paymentSchedule
-                      .isScheduledActive
-                      ? financialOverlay.paymentSchedule.scheduledPaymentDate
+                    const isEligibleForSchedule = eligibleKeySet.has(
+                      entry.reconciliationKey,
+                    )
+                    const isSelected = selectedKeySet.has(entry.reconciliationKey)
+                    const scheduleInfo = financialOverlay?.paymentSchedule
+                    const activeScheduledDate = scheduleInfo?.isScheduledActive
+                      ? scheduleInfo.scheduledPaymentDate
                       : null
+                    const openScheduleTarget = () => {
+                      if (!financialOverlay) return
+                      const pendingClp =
+                        financialOverlay.financialBalance.currentBalanceClp ??
+                        financialOverlay.financialBalance
+                          .historicalPendingExcelEvidence?.pendingBalanceClp ??
+                        0
+                      setSingleScheduleTarget({
+                        reconciliationKey: entry.reconciliationKey,
+                        invoiceId: financialOverlay.cxpInvoiceId,
+                        bsaleDocumentId: entry.bsaleDocumentId,
+                        folioLabel: entry.directExpense
+                          ? entry.documentFolio
+                            ? `Folio ${entry.documentFolio}`
+                            : entry.directExpense.concept
+                          : `FA ${entry.documentFolio ?? 'S/F'}`,
+                        supplierName,
+                        dueDate: financialOverlay.dueDateInfo.dueDate,
+                        pendingBalanceClp: Math.round(pendingClp),
+                        isFullyPaid:
+                          financialOverlay.financialBalance.isFullyPaid,
+                        scheduleInfo: financialOverlay.paymentSchedule,
+                      })
+                    }
 
                     return (
                       <tr
@@ -1461,19 +1498,19 @@ export function InvoiceInbox({
                       >
                         {/* 0. Selección */}
                         <td className="px-2 py-0.5 text-center">
-                          {isEligibleForSchedule && entry.bsaleDocumentId !== null ? (
+                          {isEligibleForSchedule ? (
                             <input
                               type="checkbox"
-                              aria-label={`Seleccionar factura ${entry.documentFolio ?? ''}`}
+                              aria-label={`Seleccionar obligación ${entry.documentFolio ?? entry.directExpense?.concept ?? ''}`}
                               checked={isSelected}
                               onChange={e => {
-                                const bsaleId = entry.bsaleDocumentId!
-                                setSelectedBsaleIds(prev =>
+                                const rowKey = entry.reconciliationKey
+                                setSelectedKeys(prev =>
                                   e.target.checked
-                                    ? prev.includes(bsaleId)
+                                    ? prev.includes(rowKey)
                                       ? prev
-                                      : [...prev, bsaleId]
-                                    : prev.filter(id => id !== bsaleId),
+                                      : [...prev, rowKey]
+                                    : prev.filter(k => k !== rowKey),
                                 )
                               }}
                               className="h-3.5 w-3.5 rounded border-theme-border accent-sky-600"
@@ -1640,41 +1677,52 @@ export function InvoiceInbox({
 
                         {/* 9b. Próximo pago programado */}
                         <td className="px-2 py-0.5 whitespace-nowrap tabular-nums">
-                          {activeScheduledDate && entry.bsaleDocumentId !== null ? (
+                          {activeScheduledDate && scheduleInfo ? (
                             <button
                               type="button"
-                              onClick={() => {
-                                setScheduleError(null)
-                                setSingleScheduleTarget({
-                                  bsaleDocumentId: entry.bsaleDocumentId!,
-                                  folio: entry.documentFolio ?? 'S/F',
-                                  supplierName,
-                                  scheduledPaymentDate: activeScheduledDate,
-                                })
-                              }}
-                              className="inline-flex items-center gap-1 font-medium text-sky-700 hover:underline dark:text-sky-400"
-                              title="Modificar o cancelar programación de pago"
+                              onClick={openScheduleTarget}
+                              className={cn(
+                                'inline-flex items-center gap-1 font-medium hover:underline',
+                                scheduleInfo.nextTimingStatus === 'OVERDUE'
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : scheduleInfo.nextTimingStatus === 'TODAY'
+                                    ? 'text-amber-700 dark:text-amber-400'
+                                    : 'text-sky-700 dark:text-sky-400',
+                              )}
+                              title={`Programado: ${formatClp(scheduleInfo.totalScheduledClp)} en ${scheduleInfo.activeCount} cuota(s). Clic para editar o fraccionar.`}
                             >
                               <Calendar className="h-3 w-3 shrink-0" />
                               <span>{formatCivilDate(activeScheduledDate)}</span>
+                              {scheduleInfo.activeCount > 1 && (
+                                <span className="rounded bg-sky-500/15 px-1 text-[9.5px] font-semibold text-sky-700 dark:text-sky-300">
+                                  +{scheduleInfo.activeCount - 1}
+                                </span>
+                              )}
+                              {(scheduleInfo.nextTimingStatus === 'OVERDUE' ||
+                                scheduleInfo.nextTimingStatus === 'TODAY') && (
+                                <ScheduleTimingBadge
+                                  status={scheduleInfo.nextTimingStatus}
+                                  compact
+                                />
+                              )}
                             </button>
-                          ) : isEligibleForSchedule &&
-                            entry.bsaleDocumentId !== null ? (
+                          ) : isEligibleForSchedule ? (
                             <button
                               type="button"
-                              onClick={() => {
-                                setScheduleError(null)
-                                setSingleScheduleTarget({
-                                  bsaleDocumentId: entry.bsaleDocumentId!,
-                                  folio: entry.documentFolio ?? 'S/F',
-                                  supplierName,
-                                  scheduledPaymentDate: '',
-                                })
-                              }}
+                              onClick={openScheduleTarget}
                               className="text-[11px] font-medium text-theme-text-muted hover:text-sky-700 dark:hover:text-sky-400"
-                              title="Programar fecha de pago"
+                              title="Programar fecha y monto de pago"
                             >
                               Programar
+                            </button>
+                          ) : scheduleInfo?.nextTimingStatus === 'FULFILLED' ? (
+                            <button
+                              type="button"
+                              onClick={openScheduleTarget}
+                              className="inline-flex items-center"
+                              title="Ver historial de programaciones cumplidas"
+                            >
+                              <ScheduleTimingBadge status="FULFILLED" compact />
                             </button>
                           ) : (
                             <span className="text-theme-text-muted">—</span>
@@ -1839,10 +1887,10 @@ export function InvoiceInbox({
         }
         onClose={() => setActiveDetailKey(null)}
         onFinancialUpdated={() => router.refresh()}
-        onScheduleUpdated={(bsaleDocumentId, next) => {
+        onScheduleUpdated={(reconciliationKey, next) => {
           setScheduleOverrides(prev => ({
             ...prev,
-            [bsaleDocumentId]: next,
+            [reconciliationKey]: next,
           }))
           router.refresh()
         }}
@@ -1854,213 +1902,29 @@ export function InvoiceInbox({
         onCreated={() => router.refresh()}
       />
 
-      {isScheduleModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
-          <div className="w-full max-w-sm rounded-lg border border-theme-border bg-theme-surface p-4 shadow-xl">
-            <div className="flex items-center justify-between gap-2 border-b border-theme-border pb-2">
-              <h3 className="text-sm font-semibold text-theme-text">
-                Programar pago ({selectedBsaleIds.length} factura(s))
-              </h3>
-              <button
-                type="button"
-                disabled={isSavingSchedule}
-                onClick={() => setIsScheduleModalOpen(false)}
-                className="rounded p-1 text-theme-text-muted hover:bg-theme-surface-hover"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="mt-3 space-y-3 text-xs">
-              <label className="block space-y-1">
-                <span className="font-medium text-theme-text">
-                  Fecha programada de pago
-                </span>
-                <input
-                  type="date"
-                  value={scheduleDateInput}
-                  onChange={e => setScheduleDateInput(e.target.value)}
-                  className={cn(erpInputClass, 'w-full')}
-                />
-              </label>
-              {scheduleError && (
-                <p className="text-red-600 dark:text-red-400">{scheduleError}</p>
-              )}
-              <div className="flex justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={isSavingSchedule}
-                  onClick={() => setIsScheduleModalOpen(false)}
-                  className="rounded border border-theme-border px-3 py-1.5 font-medium text-theme-text hover:bg-theme-surface-hover"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="button"
-                  disabled={isSavingSchedule || !scheduleDateInput}
-                  onClick={async () => {
-                    setIsSavingSchedule(true)
-                    setScheduleError(null)
-                    try {
-                      const res = await upsertCxpPaymentSchedules({
-                        bsaleDocumentIds: selectedBsaleIds,
-                        scheduledPaymentDate: scheduleDateInput,
-                      })
-                      if (!res.ok) {
-                        setScheduleError(res.error)
-                        return
-                      }
-                      setScheduleOverrides(prev => {
-                        const next = { ...prev }
-                        for (const id of selectedBsaleIds) {
-                          next[id] = {
-                            scheduledPaymentDate: scheduleDateInput,
-                            status: 'ACTIVE',
-                          }
-                        }
-                        return next
-                      })
-                      setSelectedBsaleIds([])
-                      setIsScheduleModalOpen(false)
-                      router.refresh()
-                    } finally {
-                      setIsSavingSchedule(false)
-                    }
-                  }}
-                  className="rounded bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
-                >
-                  {isSavingSchedule ? 'Guardando…' : 'Guardar programación'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+      {isBulkScheduleModalOpen && bulkScheduleCandidates.length > 0 && (
+        <BulkScheduleModal
+          candidates={bulkScheduleCandidates}
+          onClose={() => setIsBulkScheduleModalOpen(false)}
+          onSaved={() => {
+            setSelectedKeys([])
+            router.refresh()
+          }}
+        />
       )}
 
       {singleScheduleTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
-          <div className="w-full max-w-sm rounded-lg border border-theme-border bg-theme-surface p-4 shadow-xl">
-            <div className="flex items-center justify-between gap-2 border-b border-theme-border pb-2">
-              <h3 className="text-sm font-semibold text-theme-text">
-                Programación · Folio {singleScheduleTarget.folio}
-              </h3>
-              <button
-                type="button"
-                disabled={isSavingSchedule}
-                onClick={() => setSingleScheduleTarget(null)}
-                className="rounded p-1 text-theme-text-muted hover:bg-theme-surface-hover"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="mt-3 space-y-3 text-xs">
-              <p className="truncate text-theme-text-muted">
-                {singleScheduleTarget.supplierName}
-              </p>
-              <label className="block space-y-1">
-                <span className="font-medium text-theme-text">
-                  Fecha programada de pago
-                </span>
-                <input
-                  type="date"
-                  value={singleScheduleTarget.scheduledPaymentDate}
-                  onChange={e =>
-                    setSingleScheduleTarget(prev =>
-                      prev
-                        ? { ...prev, scheduledPaymentDate: e.target.value }
-                        : null,
-                    )
-                  }
-                  className={cn(erpInputClass, 'w-full')}
-                />
-              </label>
-              {scheduleError && (
-                <p className="text-red-600 dark:text-red-400">{scheduleError}</p>
-              )}
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={isSavingSchedule}
-                  onClick={async () => {
-                    setIsSavingSchedule(true)
-                    setScheduleError(null)
-                    try {
-                      const res = await cancelCxpPaymentSchedules({
-                        bsaleDocumentIds: [singleScheduleTarget.bsaleDocumentId],
-                      })
-                      if (!res.ok) {
-                        setScheduleError(res.error)
-                        return
-                      }
-                      setScheduleOverrides(prev => ({
-                        ...prev,
-                        [singleScheduleTarget.bsaleDocumentId]: {
-                          scheduledPaymentDate: null,
-                          status: 'CANCELLED',
-                        },
-                      }))
-                      setSingleScheduleTarget(null)
-                      router.refresh()
-                    } finally {
-                      setIsSavingSchedule(false)
-                    }
-                  }}
-                  className="rounded border border-red-500/40 px-2.5 py-1.5 font-medium text-red-600 hover:bg-red-500/10 disabled:opacity-50 dark:text-red-400"
-                >
-                  Cancelar programación
-                </button>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    disabled={isSavingSchedule}
-                    onClick={() => setSingleScheduleTarget(null)}
-                    className="rounded border border-theme-border px-3 py-1.5 font-medium text-theme-text hover:bg-theme-surface-hover"
-                  >
-                    Cerrar
-                  </button>
-                  <button
-                    type="button"
-                    disabled={
-                      isSavingSchedule ||
-                      !singleScheduleTarget.scheduledPaymentDate
-                    }
-                    onClick={async () => {
-                      setIsSavingSchedule(true)
-                      setScheduleError(null)
-                      try {
-                        const res = await upsertCxpPaymentSchedules({
-                          bsaleDocumentIds: [
-                            singleScheduleTarget.bsaleDocumentId,
-                          ],
-                          scheduledPaymentDate:
-                            singleScheduleTarget.scheduledPaymentDate,
-                        })
-                        if (!res.ok) {
-                          setScheduleError(res.error)
-                          return
-                        }
-                        setScheduleOverrides(prev => ({
-                          ...prev,
-                          [singleScheduleTarget.bsaleDocumentId]: {
-                            scheduledPaymentDate:
-                              singleScheduleTarget.scheduledPaymentDate,
-                            status: 'ACTIVE',
-                          },
-                        }))
-                        setSingleScheduleTarget(null)
-                        router.refresh()
-                      } finally {
-                        setIsSavingSchedule(false)
-                      }
-                    }}
-                    className="rounded bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
-                  >
-                    {isSavingSchedule ? 'Guardando…' : 'Guardar'}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+        <ObligationScheduleModal
+          target={singleScheduleTarget}
+          onClose={() => setSingleScheduleTarget(null)}
+          onSaved={(reconciliationKey, resolved) => {
+            setScheduleOverrides(prev => ({
+              ...prev,
+              [reconciliationKey]: resolved,
+            }))
+            router.refresh()
+          }}
+        />
       )}
     </div>
   )

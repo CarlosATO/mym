@@ -20,7 +20,7 @@ import {
   X,
 } from 'lucide-react'
 import {
-  cancelCxpPaymentSchedules,
+  cancelCxpPaymentScheduleById,
   getCxpBsaleDocumentSignedUrl,
   getCxpWarehouseReceiptDocuments,
   getCxpWarehouseReceiptDocumentSignedUrl,
@@ -28,7 +28,6 @@ import {
   reopenInvoiceValidation,
   reverseInvoicePayment,
   setInvoiceDueDate,
-  upsertCxpPaymentSchedules,
 } from '@/app/actions/cuentas-por-pagar'
 import type { PurchaseOrderInvoiceDocument } from '@/app/actions/adquisiciones/purchase-orders'
 import { formatCivilDate } from '@/lib/datetime'
@@ -36,7 +35,15 @@ import { erpInputClass } from '@/lib/form-styles'
 import { cn } from '@/lib/utils'
 import { PurchaseOrderInvoiceViewerModal } from '@/modules/adquisiciones/ordenes-compra/purchase-order-invoice-viewer-modal'
 import type { ReconciledInvoiceEntry } from './bsale-bodega-reconciliation'
-import type { InvoiceFinancialStatusOverlay } from './bsale-financial-balance-resolver'
+import {
+  resolvePaymentScheduleInfo,
+  type InvoiceFinancialStatusOverlay,
+  type ResolvedPaymentScheduleInfo,
+} from './bsale-financial-balance-resolver'
+import {
+  ObligationScheduleModal,
+  ScheduleTimingBadge,
+} from './payment-schedule-modals'
 import {
   resolveOperationIdForAttempt,
   type OperationAttemptTracker,
@@ -76,8 +83,8 @@ interface BsaleReconciliationDetailPanelProps {
   onClose: () => void
   onFinancialUpdated?: () => void
   onScheduleUpdated?: (
-    bsaleDocumentId: number,
-    next: { scheduledPaymentDate: string | null; status: 'ACTIVE' | 'CANCELLED' },
+    reconciliationKey: string,
+    next: ResolvedPaymentScheduleInfo,
   ) => void
 }
 
@@ -193,8 +200,8 @@ function BsaleReconciliationDetailPanelContent({
   onClose: () => void
   onFinancialUpdated?: () => void
   onScheduleUpdated?: (
-    bsaleDocumentId: number,
-    next: { scheduledPaymentDate: string | null; status: 'ACTIVE' | 'CANCELLED' },
+    reconciliationKey: string,
+    next: ResolvedPaymentScheduleInfo,
   ) => void
 }) {
   const router = useRouter()
@@ -221,10 +228,10 @@ function BsaleReconciliationDetailPanelContent({
   const [reversalNotice, setReversalNotice] = useState<string | null>(null)
   const [isSubmittingReversal, setIsSubmittingReversal] = useState(false)
   const reversalAttemptRef = useRef<OperationAttemptTracker | null>(null)
-  const [scheduleDateDraft, setScheduleDateDraft] = useState(
-    financial?.paymentSchedule.scheduledPaymentDate ?? '',
+  const [isScheduleModalOpen, setIsScheduleModalOpen] = useState(false)
+  const [cancellingScheduleId, setCancellingScheduleId] = useState<string | null>(
+    null,
   )
-  const [isSavingSchedule, setIsSavingSchedule] = useState(false)
   const [scheduleFeedback, setScheduleFeedback] = useState<{
     tone: 'emerald' | 'red'
     message: string
@@ -2075,149 +2082,278 @@ function BsaleReconciliationDetailPanelContent({
 
             {/* PROGRAMACIÓN DE PAGO */}
             {effectiveFinancial &&
-              entry.bsaleDocumentId !== null &&
-              (effectiveFinancial.paymentSchedule.isScheduledActive ||
-                effectiveFinancial.paymentBlock.canRegisterPayment) && (
-                <div className="rounded-lg border border-theme-border bg-theme-surface px-3 py-2 space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-theme-text-muted">
-                      <Calendar className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
-                      <span>Programación de pago</span>
-                    </span>
-                    <span className="text-[11px] font-semibold tabular-nums text-theme-text">
-                      {effectiveFinancial.paymentSchedule.isScheduledActive &&
-                      effectiveFinancial.paymentSchedule.scheduledPaymentDate
-                        ? formatCivilDate(
-                            effectiveFinancial.paymentSchedule
-                              .scheduledPaymentDate,
-                          )
-                        : 'Sin programación activa'}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <input
-                      type="date"
-                      value={scheduleDateDraft}
-                      onChange={e => {
-                        setScheduleDateDraft(e.target.value)
-                        setScheduleFeedback(null)
-                      }}
-                      aria-label="Fecha programada de pago"
-                      className={cn(erpInputClass, 'h-7 px-2 text-xs')}
-                    />
-                    <button
-                      type="button"
-                      disabled={isSavingSchedule || !scheduleDateDraft}
-                      onClick={async () => {
-                        if (entry.bsaleDocumentId === null) return
-                        setIsSavingSchedule(true)
-                        setScheduleFeedback(null)
-                        try {
-                          const res = await upsertCxpPaymentSchedules({
-                            bsaleDocumentIds: [entry.bsaleDocumentId],
-                            scheduledPaymentDate: scheduleDateDraft,
-                          })
-                          if (!res.ok) {
-                            setScheduleFeedback({
-                              tone: 'red',
-                              message: res.error,
-                            })
-                            return
-                          }
+              (effectiveFinancial.paymentSchedule.items.length > 0 ||
+                effectiveFinancial.paymentBlock.canRegisterPayment) && (() => {
+                const sched = effectiveFinancial.paymentSchedule
+                const pendingClp = Math.round(
+                  effectiveFinancial.financialBalance.currentBalanceClp ??
+                    effectiveFinancial.financialBalance
+                      .historicalPendingExcelEvidence?.pendingBalanceClp ??
+                    0,
+                )
+                const activeItems = sched.items.filter(
+                  i => i.status === 'ACTIVE',
+                )
+                const historyItems = sched.items.filter(
+                  i => i.status === 'FULFILLED' || i.status === 'CANCELLED',
+                )
+                return (
+                  <div className="rounded-lg border border-theme-border bg-theme-surface px-3 py-2 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-theme-text-muted">
+                        <Calendar className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                        <span>Programación de pago</span>
+                      </span>
+                      {effectiveFinancial.paymentBlock.canRegisterPayment &&
+                        pendingClp > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setScheduleFeedback(null)
+                              setIsScheduleModalOpen(true)
+                            }}
+                            className="inline-flex h-6 items-center rounded bg-sky-600 px-2 text-[11px] font-semibold text-white hover:bg-sky-700"
+                          >
+                            {activeItems.length > 0
+                              ? 'Editar / Fraccionar'
+                              : 'Programar pago'}
+                          </button>
+                        )}
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 rounded bg-theme-bg/60 px-2 py-1.5 text-[11px]">
+                      <div>
+                        <span className="block text-[9.5px] uppercase text-theme-text-muted">
+                          Saldo pendiente
+                        </span>
+                        <span className="font-semibold tabular-nums text-theme-text">
+                          {formatClp(pendingClp)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-[9.5px] uppercase text-theme-text-muted">
+                          Total programado
+                        </span>
+                        <span
+                          className={cn(
+                            'font-semibold tabular-nums',
+                            sched.overScheduledClp > 0
+                              ? 'text-red-600 dark:text-red-400'
+                              : 'text-sky-700 dark:text-sky-400',
+                          )}
+                        >
+                          {formatClp(sched.totalScheduledClp)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-[9.5px] uppercase text-theme-text-muted">
+                          Disponible
+                        </span>
+                        <span
+                          className={cn(
+                            'font-semibold tabular-nums',
+                            sched.overScheduledClp > 0
+                              ? 'text-red-600 dark:text-red-400'
+                              : 'text-emerald-700 dark:text-emerald-400',
+                          )}
+                        >
+                          {sched.overScheduledClp > 0
+                            ? `-${formatClp(sched.overScheduledClp)}`
+                            : formatClp(sched.availableToScheduleClp)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {sched.overScheduledClp > 0 && (
+                      <p className="text-[11px] font-medium text-red-600 dark:text-red-400">
+                        Las programaciones activas exceden el saldo pendiente por{' '}
+                        {formatClp(sched.overScheduledClp)}. Ajuste o cancele una cuota.
+                      </p>
+                    )}
+
+                    {activeItems.length > 0 ? (
+                      <div className="space-y-1">
+                        {activeItems.map(item => (
+                          <div
+                            key={item.id}
+                            className="flex items-center justify-between gap-2 rounded border border-theme-border bg-theme-bg/40 px-2 py-1 text-[11px]"
+                          >
+                            <div className="flex items-center gap-2">
+                              <span className="font-medium tabular-nums text-theme-text">
+                                {formatCivilDate(item.scheduledPaymentDate)}
+                              </span>
+                              <ScheduleTimingBadge
+                                status={item.timingStatus}
+                                compact
+                              />
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <span className="font-semibold tabular-nums text-theme-text">
+                                {formatClp(item.scheduledAmountClp)}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={cancellingScheduleId === item.id}
+                                onClick={async () => {
+                                  setCancellingScheduleId(item.id)
+                                  setScheduleFeedback(null)
+                                  try {
+                                    const res =
+                                      await cancelCxpPaymentScheduleById({
+                                        scheduleId: item.id,
+                                      })
+                                    if (!res.ok) {
+                                      setScheduleFeedback({
+                                        tone: 'red',
+                                        message: res.error,
+                                      })
+                                      return
+                                    }
+                                    const updatedRaw = sched.items.map(s => ({
+                                      id: s.id,
+                                      company_id: entry.companyId,
+                                      invoice_id:
+                                        effectiveFinancial.cxpInvoiceId,
+                                      bsale_document_id: entry.bsaleDocumentId,
+                                      scheduled_payment_date:
+                                        s.scheduledPaymentDate,
+                                      scheduled_amount: s.scheduledAmountClp,
+                                      status:
+                                        s.id === item.id
+                                          ? 'CANCELLED'
+                                          : s.status,
+                                      created_at: s.createdAt,
+                                      updated_at: s.updatedAt,
+                                      cancelled_at:
+                                        s.id === item.id
+                                          ? new Date().toISOString()
+                                          : s.cancelledAt,
+                                      cancellation_reason: s.cancellationReason,
+                                      fulfilled_at: s.fulfilledAt,
+                                    }))
+                                    const nextResolved =
+                                      resolvePaymentScheduleInfo({
+                                        schedules: updatedRaw,
+                                        pendingBalanceClp: pendingClp,
+                                        isFullyPaid:
+                                          effectiveFinancial.financialBalance
+                                            .isFullyPaid,
+                                      })
+                                    setLocalFinancial(prev =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            paymentSchedule: nextResolved,
+                                          }
+                                        : prev,
+                                    )
+                                    onScheduleUpdated?.(
+                                      entry.reconciliationKey,
+                                      nextResolved,
+                                    )
+                                    setScheduleFeedback({
+                                      tone: 'emerald',
+                                      message: 'Programación cancelada.',
+                                    })
+                                  } finally {
+                                    setCancellingScheduleId(null)
+                                  }
+                                }}
+                                className="text-[10.5px] font-medium text-red-600 hover:underline disabled:opacity-50 dark:text-red-400"
+                              >
+                                {cancellingScheduleId === item.id
+                                  ? 'Cancelando…'
+                                  : 'Cancelar'}
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-theme-text-muted">
+                        Sin programaciones activas.
+                      </p>
+                    )}
+
+                    {historyItems.length > 0 && (
+                      <div className="border-t border-theme-border pt-1.5">
+                        <p className="mb-1 text-[9.5px] font-semibold uppercase tracking-wider text-theme-text-muted">
+                          Historial de programaciones ({historyItems.length})
+                        </p>
+                        <div className="max-h-28 space-y-1 overflow-y-auto">
+                          {historyItems.map(item => (
+                            <div
+                              key={item.id}
+                              className="flex items-center justify-between gap-2 rounded bg-theme-bg/30 px-2 py-1 text-[10.5px] text-theme-text-muted"
+                            >
+                              <span className="tabular-nums">
+                                {formatCivilDate(item.scheduledPaymentDate)}
+                              </span>
+                              <span className="tabular-nums font-medium">
+                                {formatClp(item.scheduledAmountClp)}
+                              </span>
+                              <ScheduleTimingBadge
+                                status={item.timingStatus}
+                                compact
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {scheduleFeedback && (
+                      <p
+                        className={cn(
+                          'text-[11px] font-medium',
+                          scheduleFeedback.tone === 'emerald'
+                            ? 'text-emerald-700 dark:text-emerald-300'
+                            : 'text-red-700 dark:text-red-300',
+                        )}
+                      >
+                        {scheduleFeedback.message}
+                      </p>
+                    )}
+
+                    {isScheduleModalOpen && (
+                      <ObligationScheduleModal
+                        target={{
+                          reconciliationKey: entry.reconciliationKey,
+                          invoiceId: effectiveFinancial.cxpInvoiceId,
+                          bsaleDocumentId: entry.bsaleDocumentId,
+                          folioLabel: entry.directExpense
+                            ? entry.documentFolio
+                              ? `Folio ${entry.documentFolio}`
+                              : entry.directExpense.concept
+                            : `FA ${entry.documentFolio ?? 'S/F'}`,
+                          supplierName:
+                            entry.bodegaSupplierName ||
+                            entry.bsaleSupplierName ||
+                            'Proveedor sin nombre',
+                          dueDate: effectiveFinancial.dueDateInfo.dueDate,
+                          pendingBalanceClp: pendingClp,
+                          isFullyPaid:
+                            effectiveFinancial.financialBalance.isFullyPaid,
+                          scheduleInfo: sched,
+                        }}
+                        onClose={() => setIsScheduleModalOpen(false)}
+                        onSaved={(reconciliationKey, resolved) => {
                           setLocalFinancial(prev =>
                             prev
-                              ? {
-                                  ...prev,
-                                  paymentSchedule: {
-                                    ...prev.paymentSchedule,
-                                    scheduledPaymentDate: scheduleDateDraft,
-                                    status: 'ACTIVE',
-                                    isScheduledActive: true,
-                                  },
-                                }
+                              ? { ...prev, paymentSchedule: resolved }
                               : prev,
                           )
-                          onScheduleUpdated?.(entry.bsaleDocumentId, {
-                            scheduledPaymentDate: scheduleDateDraft,
-                            status: 'ACTIVE',
-                          })
+                          onScheduleUpdated?.(reconciliationKey, resolved)
                           setScheduleFeedback({
                             tone: 'emerald',
-                            message: 'Programación guardada.',
+                            message: 'Programación actualizada.',
                           })
-                        } finally {
-                          setIsSavingSchedule(false)
-                        }
-                      }}
-                      className="inline-flex h-7 items-center rounded bg-sky-600 px-2.5 text-[11px] font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
-                    >
-                      {isSavingSchedule ? 'Guardando…' : 'Guardar fecha'}
-                    </button>
-                    {effectiveFinancial.paymentSchedule.isScheduledActive && (
-                      <button
-                        type="button"
-                        disabled={isSavingSchedule}
-                        onClick={async () => {
-                          if (entry.bsaleDocumentId === null) return
-                          setIsSavingSchedule(true)
-                          setScheduleFeedback(null)
-                          try {
-                            const res = await cancelCxpPaymentSchedules({
-                              bsaleDocumentIds: [entry.bsaleDocumentId],
-                            })
-                            if (!res.ok) {
-                              setScheduleFeedback({
-                                tone: 'red',
-                                message: res.error,
-                              })
-                              return
-                            }
-                            setScheduleDateDraft('')
-                            setLocalFinancial(prev =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    paymentSchedule: {
-                                      ...prev.paymentSchedule,
-                                      scheduledPaymentDate: null,
-                                      status: 'CANCELLED',
-                                      isScheduledActive: false,
-                                    },
-                                  }
-                                : prev,
-                            )
-                            onScheduleUpdated?.(entry.bsaleDocumentId, {
-                              scheduledPaymentDate: null,
-                              status: 'CANCELLED',
-                            })
-                            setScheduleFeedback({
-                              tone: 'emerald',
-                              message: 'Programación cancelada.',
-                            })
-                          } finally {
-                            setIsSavingSchedule(false)
-                          }
                         }}
-                        className="inline-flex h-7 items-center rounded border border-red-500/40 px-2 text-[11px] font-medium text-red-600 hover:bg-red-500/10 disabled:opacity-50 dark:text-red-400"
-                      >
-                        Cancelar programación
-                      </button>
+                      />
                     )}
                   </div>
-                  {scheduleFeedback && (
-                    <p
-                      className={cn(
-                        'text-[11px] font-medium',
-                        scheduleFeedback.tone === 'emerald'
-                          ? 'text-emerald-700 dark:text-emerald-300'
-                          : 'text-red-700 dark:text-red-300',
-                      )}
-                    >
-                      {scheduleFeedback.message}
-                    </p>
-                  )}
-                </div>
-              )}
+                )
+              })()}
 
             {/* VENCIMIENTO Y BLOQUEO DE PAGO */}
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -2622,7 +2758,7 @@ export function BsaleReconciliationDetailPanel({
   if (!entry) return null
   return (
     <BsaleReconciliationDetailPanelContent
-      key={`${entry.reconciliationKey}:${financial?.dueDateInfo.dueDate ?? ''}:${financial?.paymentSchedule.scheduledPaymentDate ?? ''}`}
+      key={`${entry.reconciliationKey}:${financial?.dueDateInfo.dueDate ?? ''}:${financial?.paymentSchedule.scheduledPaymentDate ?? ''}:${financial?.paymentSchedule.totalScheduledClp ?? 0}:${financial?.paymentSchedule.activeCount ?? 0}`}
       entry={entry}
       financial={financial}
       onClose={onClose}

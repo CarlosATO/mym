@@ -1349,6 +1349,281 @@ async function fetchPaymentSchedulesForCaylo(
   }
 }
 
+export async function saveCxpObligationPaymentSchedules(input: {
+  invoiceId?: string | null
+  bsaleDocumentId?: number | null
+  items: Array<{
+    id?: string | null
+    scheduledPaymentDate: string
+    scheduledAmount: number
+  }>
+  operationId?: string | null
+}): Promise<
+  | { ok: true; schedules: PaymentScheduleInput[]; idempotentReplay: boolean }
+  | { ok: false; error: string }
+> {
+  try {
+    const supabase = await verifyCxpCayloUserAccess()
+    const invoiceId =
+      typeof input?.invoiceId === 'string' && input.invoiceId.trim().length > 0
+        ? input.invoiceId.trim()
+        : null
+    const bsaleDocumentId =
+      typeof input?.bsaleDocumentId === 'number' &&
+      Number.isSafeInteger(input.bsaleDocumentId) &&
+      input.bsaleDocumentId > 0
+        ? input.bsaleDocumentId
+        : null
+
+    if (!invoiceId && !bsaleDocumentId) {
+      return {
+        ok: false,
+        error: 'Debe indicar una obligación financiera válida.',
+      }
+    }
+
+    const rawItems = Array.isArray(input?.items) ? input.items : []
+    const cleanItems: Array<{
+      id: string | null
+      scheduled_payment_date: string
+      scheduled_amount: number
+    }> = []
+
+    for (const item of rawItems) {
+      const dateStr = String(item?.scheduledPaymentDate ?? '').trim()
+      if (!CIVIL_DATE_RE.test(dateStr)) {
+        return {
+          ok: false,
+          error: 'Todas las programaciones deben tener una fecha válida (AAAA-MM-DD).',
+        }
+      }
+      const amount = Number(item?.scheduledAmount)
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return {
+          ok: false,
+          error: 'Todos los montos programados deben ser mayores a 0.',
+        }
+      }
+      const roundedAmount = Math.round(amount * 100) / 100
+      if (Math.abs(amount - roundedAmount) > 0.0001) {
+        return {
+          ok: false,
+          error: 'Los montos programados no pueden tener más de 2 decimales.',
+        }
+      }
+      cleanItems.push({
+        id:
+          typeof item?.id === 'string' && item.id.trim().length > 0
+            ? item.id.trim()
+            : null,
+        scheduled_payment_date: dateStr,
+        scheduled_amount: roundedAmount,
+      })
+    }
+
+    const operationId =
+      typeof input?.operationId === 'string' && input.operationId.trim().length > 0
+        ? input.operationId.trim()
+        : null
+
+    const { data, error } = await supabase
+      .schema('public')
+      .rpc('cxp_save_obligation_payment_schedules', {
+        p_invoice_id: invoiceId,
+        p_bsale_document_id: bsaleDocumentId,
+        p_items: cleanItems,
+        p_operation_id: operationId,
+      })
+
+    if (error) {
+      return {
+        ok: false,
+        error: extractSafeRpcError(
+          error,
+          'No se pudo guardar la programación de pago.',
+        ),
+      }
+    }
+
+    revalidatePath('/dashboard/cuentas-por-pagar')
+    const payload = (data ?? {}) as {
+      schedules?: PaymentScheduleInput[]
+      idempotent_replay?: boolean
+    }
+    return {
+      ok: true,
+      schedules: Array.isArray(payload.schedules) ? payload.schedules : [],
+      idempotentReplay: Boolean(payload.idempotent_replay),
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'No se pudo guardar la programación de pago.',
+    }
+  }
+}
+
+export async function bulkCxpPaymentSchedules(input: {
+  scheduledPaymentDate: string
+  items: Array<{
+    invoiceId?: string | null
+    bsaleDocumentId?: number | null
+    scheduledAmount: number
+  }>
+  operationId?: string | null
+}): Promise<
+  | { ok: true; schedules: PaymentScheduleInput[]; idempotentReplay: boolean }
+  | { ok: false; error: string }
+> {
+  try {
+    const supabase = await verifyCxpCayloUserAccess()
+    const scheduledDate = String(input?.scheduledPaymentDate ?? '').trim()
+    if (!CIVIL_DATE_RE.test(scheduledDate)) {
+      return {
+        ok: false,
+        error: 'Debe ingresar una fecha programada válida (AAAA-MM-DD).',
+      }
+    }
+
+    const rawItems = Array.isArray(input?.items) ? input.items : []
+    if (rawItems.length === 0) {
+      return {
+        ok: false,
+        error: 'Debe seleccionar al menos una obligación para programar.',
+      }
+    }
+
+    const cleanItems: Array<{
+      invoice_id: string | null
+      bsale_document_id: number | null
+      scheduled_amount: number
+    }> = []
+
+    for (const item of rawItems) {
+      const invoiceId =
+        typeof item?.invoiceId === 'string' && item.invoiceId.trim().length > 0
+          ? item.invoiceId.trim()
+          : null
+      const bsaleDocumentId =
+        typeof item?.bsaleDocumentId === 'number' &&
+        Number.isSafeInteger(item.bsaleDocumentId) &&
+        item.bsaleDocumentId > 0
+          ? item.bsaleDocumentId
+          : null
+
+      if (!invoiceId && !bsaleDocumentId) {
+        return {
+          ok: false,
+          error: 'Todas las obligaciones seleccionadas deben tener una identidad válida.',
+        }
+      }
+
+      const amount = Number(item?.scheduledAmount)
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return {
+          ok: false,
+          error: 'Todos los montos programados deben ser mayores a 0.',
+        }
+      }
+      const roundedAmount = Math.round(amount * 100) / 100
+      cleanItems.push({
+        invoice_id: invoiceId,
+        bsale_document_id: bsaleDocumentId,
+        scheduled_amount: roundedAmount,
+      })
+    }
+
+    const operationId =
+      typeof input?.operationId === 'string' && input.operationId.trim().length > 0
+        ? input.operationId.trim()
+        : null
+
+    const { data, error } = await supabase
+      .schema('public')
+      .rpc('cxp_bulk_schedule_payment_obligations', {
+        p_scheduled_payment_date: scheduledDate,
+        p_items: cleanItems,
+        p_operation_id: operationId,
+      })
+
+    if (error) {
+      return {
+        ok: false,
+        error: extractSafeRpcError(
+          error,
+          'No se pudo guardar la programación múltiple.',
+        ),
+      }
+    }
+
+    revalidatePath('/dashboard/cuentas-por-pagar')
+    const payload = (data ?? {}) as {
+      schedules?: PaymentScheduleInput[]
+      idempotent_replay?: boolean
+    }
+    return {
+      ok: true,
+      schedules: Array.isArray(payload.schedules) ? payload.schedules : [],
+      idempotentReplay: Boolean(payload.idempotent_replay),
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'No se pudo guardar la programación múltiple.',
+    }
+  }
+}
+
+export async function cancelCxpPaymentScheduleById(input: {
+  scheduleId: string
+  reason?: string | null
+}): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const supabase = await verifyCxpCayloUserAccess()
+    const scheduleId = String(input?.scheduleId ?? '').trim()
+    if (!scheduleId) {
+      return {
+        ok: false,
+        error: 'Debe indicar una programación válida para cancelar.',
+      }
+    }
+
+    const { error } = await supabase
+      .schema('public')
+      .rpc('cxp_cancel_payment_schedule_by_id', {
+        p_schedule_id: scheduleId,
+        p_reason: input?.reason?.trim() || null,
+      })
+
+    if (error) {
+      return {
+        ok: false,
+        error: extractSafeRpcError(
+          error,
+          'No se pudo cancelar la programación de pago.',
+        ),
+      }
+    }
+
+    revalidatePath('/dashboard/cuentas-por-pagar')
+    return { ok: true }
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'No se pudo cancelar la programación de pago.',
+    }
+  }
+}
+
 export async function upsertCxpPaymentSchedules(input: {
   bsaleDocumentIds: number[]
   scheduledPaymentDate: string
@@ -1677,6 +1952,15 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
           .filter((id): id is string => typeof id === 'string' && id.length > 0),
       )
 
+      const schedulesByInvoiceId = new Map<string, PaymentScheduleInput[]>()
+      for (const sched of paymentSchedules) {
+        if (sched.invoice_id) {
+          const list = schedulesByInvoiceId.get(sched.invoice_id) ?? []
+          list.push(sched)
+          schedulesByInvoiceId.set(sched.invoice_id, list)
+        }
+      }
+
       for (const raw of directExpenseRows as DirectExpenseInvoiceRow[]) {
         if (alreadyRenderedInvoiceIds.has(raw.id)) {
           continue
@@ -1685,6 +1969,7 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
           row: raw,
           supplierName: supplierNameById.get(raw.supplier_id) ?? null,
           paymentsHistory: cxpPaymentsByInvoiceId[raw.id],
+          paymentSchedules: schedulesByInvoiceId.get(raw.id) ?? [],
         })
         report.entries.push(entry)
         financialView.financialByKey[entry.reconciliationKey] = overlay
