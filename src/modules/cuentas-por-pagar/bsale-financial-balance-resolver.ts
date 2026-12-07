@@ -542,10 +542,15 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
   historicalPendingExcelMatches?: HistoricalPendingExcelMatchInput[]
   thirdPartyAdjustmentLinks?: ThirdPartyAdjustmentLinkInput[]
   paymentSchedules?: PaymentScheduleInput[]
+  monetaryToleranceClp?: number
   purchaseOrders?: PurchaseOrderPaymentTermsInput[]
   suppliers?: SupplierCreditTermsInput[]
 }): BsaleBodegaFinancialReconciliationView {
   const { report } = params
+  const monetaryToleranceClp = Math.max(
+    0,
+    Math.round(Number(params.monetaryToleranceClp ?? 500)),
+  )
   const cxpCandidates = params.cxpCandidates ?? []
   const cxpSummaries = params.cxpSummaries ?? []
   const cxpDueDates = params.cxpDueDates ?? []
@@ -777,9 +782,14 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
 
     // Evaluar discrepancias documentales y monetarias
     const hasMonetaryDifference = entry.monetary.status === 'AMOUNT_DIFFERENCE'
+    const isWithinToleranceValidated =
+      cxpSummary?.validation_status === 'VALIDATED' &&
+      cxpSummary?.discrepancy_status !== 'UNRESOLVED' &&
+      entry.monetary.absDifferenceClp !== null &&
+      entry.monetary.absDifferenceClp <= monetaryToleranceClp
     const isDiscrepancyResolvedInCxp =
       cxpSummary?.validation_status === 'VALIDATED' &&
-      cxpSummary?.discrepancy_status === 'RESOLVED'
+      (cxpSummary?.discrepancy_status === 'RESOLVED' || isWithinToleranceValidated)
 
     const hasUnresolvedMonetaryDiscrepancy =
       hasMonetaryDifference && !isDiscrepancyResolvedInCxp

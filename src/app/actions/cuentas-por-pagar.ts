@@ -982,6 +982,24 @@ async function fetchThirdPartyAdjustmentLinksForCaylo(
   }
 }
 
+async function fetchAutoRecognitionToleranceForCaylo(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+): Promise<number> {
+  try {
+    const { data, error } = await supabase
+      .schema('public')
+      .rpc('cxp_auto_recognition_settings')
+
+    if (error || !Array.isArray(data) || data.length === 0) {
+      return 500
+    }
+    const raw = Number((data[0] as { monetary_tolerance_clp?: unknown }).monetary_tolerance_clp)
+    return Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : 500
+  } catch {
+    return 500
+  }
+}
+
 async function fetchPaymentSchedulesForCaylo(
   supabase: Awaited<ReturnType<typeof createClient>>,
 ): Promise<PaymentScheduleInput[]> {
@@ -1176,6 +1194,7 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
       historicalPendingExcelMatches,
       thirdPartyAdjustmentLinks,
       paymentSchedules,
+      monetaryToleranceClp,
       syncStatus,
     ] = await Promise.all([
       fetchAndReconcileBsaleBodegaForCaylo(admin),
@@ -1195,6 +1214,7 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
       fetchHistoricalPendingExcelExactMatchesForCaylo(supabase),
       fetchThirdPartyAdjustmentLinksForCaylo(supabase),
       fetchPaymentSchedulesForCaylo(supabase),
+      fetchAutoRecognitionToleranceForCaylo(supabase),
       getCxpBsaleSyncStatus(admin).catch(
         (): CxpBsaleSyncStatusSummary => ({
           lastSuccessfulSyncAt: null,
@@ -1279,6 +1299,7 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
       historicalPendingExcelMatches,
       thirdPartyAdjustmentLinks,
       paymentSchedules,
+      monetaryToleranceClp,
       purchaseOrders: (posRes.data ?? []) as PurchaseOrderPaymentTermsInput[],
       suppliers: (suppliersRes.data ?? []) as SupplierCreditTermsInput[],
     })
