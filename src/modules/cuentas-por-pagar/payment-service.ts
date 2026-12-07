@@ -170,6 +170,30 @@ function normalizeReversalRecord(raw: Record<string, unknown>): InvoicePaymentRe
     ...(raw.payment_id !== undefined ? { payment_id: String(raw.payment_id) } : {}),
     reason: String(raw.reason),
     operation_id: String(raw.operation_id),
+    ...(raw.payment_batch_id !== undefined
+      ? { payment_batch_id: raw.payment_batch_id == null ? null : String(raw.payment_batch_id) }
+      : {}),
+    ...(raw.batch_total_amount !== undefined
+      ? { batch_total_amount: raw.batch_total_amount == null ? null : Number(raw.batch_total_amount) }
+      : {}),
+    ...(raw.origin_account_id !== undefined
+      ? { origin_account_id: raw.origin_account_id == null ? null : String(raw.origin_account_id) }
+      : {}),
+    ...(raw.origin_account_name !== undefined
+      ? { origin_account_name: raw.origin_account_name == null ? null : String(raw.origin_account_name) }
+      : {}),
+    ...(raw.payment_method !== undefined
+      ? { payment_method: raw.payment_method == null ? null : String(raw.payment_method) }
+      : {}),
+    ...(raw.bank_reference !== undefined
+      ? { bank_reference: raw.bank_reference == null ? null : String(raw.bank_reference) }
+      : {}),
+    ...(raw.voucher_storage_path !== undefined
+      ? { voucher_storage_path: raw.voucher_storage_path == null ? null : String(raw.voucher_storage_path) }
+      : {}),
+    ...(raw.voucher_file_name !== undefined
+      ? { voucher_file_name: raw.voucher_file_name == null ? null : String(raw.voucher_file_name) }
+      : {}),
     created_at: String(raw.created_at),
     created_by: String(raw.created_by),
     ...(raw.created_by_name !== undefined
@@ -198,6 +222,30 @@ function normalizePaymentRecord(raw: Record<string, unknown>): InvoicePaymentRec
     amount: Number(raw.amount),
     reference: raw.reference == null ? null : String(raw.reference),
     operation_id: String(raw.operation_id),
+    ...(raw.payment_batch_id !== undefined
+      ? { payment_batch_id: raw.payment_batch_id == null ? null : String(raw.payment_batch_id) }
+      : {}),
+    ...(raw.batch_total_amount !== undefined
+      ? { batch_total_amount: raw.batch_total_amount == null ? null : Number(raw.batch_total_amount) }
+      : {}),
+    ...(raw.origin_account_id !== undefined
+      ? { origin_account_id: raw.origin_account_id == null ? null : String(raw.origin_account_id) }
+      : {}),
+    ...(raw.origin_account_name !== undefined
+      ? { origin_account_name: raw.origin_account_name == null ? null : String(raw.origin_account_name) }
+      : {}),
+    ...(raw.payment_method !== undefined
+      ? { payment_method: raw.payment_method == null ? null : String(raw.payment_method) }
+      : {}),
+    ...(raw.bank_reference !== undefined
+      ? { bank_reference: raw.bank_reference == null ? null : String(raw.bank_reference) }
+      : {}),
+    ...(raw.voucher_storage_path !== undefined
+      ? { voucher_storage_path: raw.voucher_storage_path == null ? null : String(raw.voucher_storage_path) }
+      : {}),
+    ...(raw.voucher_file_name !== undefined
+      ? { voucher_file_name: raw.voucher_file_name == null ? null : String(raw.voucher_file_name) }
+      : {}),
     created_at: String(raw.created_at),
     created_by: String(raw.created_by),
     ...(raw.created_by_name !== undefined

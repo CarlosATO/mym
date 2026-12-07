@@ -1,21 +1,16 @@
 'use client'
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   AlertTriangle,
   Calendar,
   CalendarDays,
   CheckCircle2,
-  Clock,
   FileText,
-  Info,
   Loader2,
   Lock,
-  PackageCheck,
   ReceiptText,
-  RotateCcw,
-  ShieldAlert,
   Wallet,
   X,
 } from 'lucide-react'
@@ -51,15 +46,16 @@ import {
 import {
   buildDocumentaryAlertsForEntry,
   codeSiiShortLabel,
-  formatSignedClpDifference,
-  HISTORICAL_PAYMENT_PENDING_DESCRIPTION,
-  HISTORICAL_PAYMENT_PENDING_LABEL,
   resolveFinancialAccreditationBadge,
   resolveMonetaryReconciliationBadge,
   resolvePhysicalReceptionBadge,
   type BsaleBadgeTone,
 } from './bsale-reconciliation-view-model'
 import { InvoicePaymentForm } from './invoice-payment-form'
+import {
+  CollapsibleDetailSection,
+  PaymentHistoryList,
+} from './detail-panel-sections'
 import { QuickSupplierModal } from './quick-supplier-modal'
 import { formatClp, formatRut } from './validation-rules'
 
@@ -969,83 +965,6 @@ function BsaleReconciliationDetailPanelContent({
     [viewer],
   )
 
-  const siiBreakdownSubtext = useMemo(() => {
-    if (entry.monetary.siiTotalAmountClp === null) {
-      return 'Sin documento SII en espejo Bsale'
-    }
-    const parts: string[] = []
-    if (entry.monetary.siiNetAmount && entry.monetary.siiNetAmount > 0) {
-      parts.push(`Neto ${formatClp(entry.monetary.siiNetAmount)}`)
-    }
-    if (entry.monetary.siiTaxAmount && entry.monetary.siiTaxAmount > 0) {
-      parts.push(`IVA ${formatClp(entry.monetary.siiTaxAmount)}`)
-    }
-    if (entry.monetary.siiExemptAmount && entry.monetary.siiExemptAmount > 0) {
-      parts.push(`Exento ${formatClp(entry.monetary.siiExemptAmount)}`)
-    }
-    if (
-      entry.monetary.siiSpecificTaxAmount &&
-      entry.monetary.siiSpecificTaxAmount > 0
-    ) {
-      parts.push(`Imp. esp. ${formatClp(entry.monetary.siiSpecificTaxAmount)}`)
-    }
-    return parts.join(' · ') || 'Total oficial SII'
-  }, [entry.monetary])
-
-  const bodegaBreakdownSubtext = useMemo(() => {
-    if (entry.monetary.receivedGrossAmountClp === null) {
-      return entry.isHistoricalPreErpReceipts
-        ? 'Emitida antes de recepciones ERP'
-        : 'Sin recepción vinculada en Bodega'
-    }
-    const exactDiffers =
-      entry.monetary.receivedGrossAmountExact !== null &&
-      Math.abs(
-        entry.monetary.receivedGrossAmountExact -
-          entry.monetary.receivedGrossAmountClp,
-      ) > 0.001
-    const exactNote = exactDiffers
-      ? `Exacto $${entry.monetary.receivedGrossAmountExact!.toLocaleString('es-CL', {
-          minimumFractionDigits: 2,
-          maximumFractionDigits: 2,
-        })}`
-      : `Neto ${formatClp(entry.monetary.receivedNetAmountExact)}`
-    return `${exactNote} · ${entry.receiptCount} recep.`
-  }, [entry])
-
-  const differenceDisplay = useMemo(() => {
-    if (entry.monetary.status === 'EXACT_MATCH') {
-      return {
-        value: '$0',
-        subtext: entry.monetary.hasSubPesoRoundingOnly
-          ? `Coincidencia exacta (${entry.monetary.differenceExact! > 0 ? '+' : ''}${entry.monetary.differenceExact!.toLocaleString('es-CL', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} dec.)`
-          : 'Coincidencia exacta SII = Bodega',
-        tone: 'match' as const,
-      }
-    }
-    if (
-      entry.monetary.status === 'AMOUNT_DIFFERENCE' &&
-      entry.monetary.differenceClp !== null
-    ) {
-      return {
-        value: formatSignedClpDifference(entry.monetary.differenceClp),
-        subtext:
-          entry.monetary.differenceClp > 0
-            ? 'SII mayor que recepción Bodega'
-            : 'Recepción Bodega mayor que SII',
-        tone: 'difference' as const,
-      }
-    }
-    return {
-      value: 'No comparable',
-      subtext:
-        entry.receptionStatus === 'NO_RECEIPT'
-          ? 'Falta recepción en Bodega'
-          : 'Falta factura SII vinculada',
-      tone: 'muted' as const,
-    }
-  }, [entry])
-
   return (
     <div
       className="fixed inset-0 z-50 flex justify-end bg-black/40 backdrop-blur-[1px]"
@@ -1170,40 +1089,111 @@ function BsaleReconciliationDetailPanelContent({
           </div>
         </header>
 
-        {/* FRANJA HORIZONTAL COMPACTA: MONTO SII | MONTO RECIBIDO BODEGA | DIFERENCIA */}
-        <section
-          aria-label="Resumen de importes SII y Bodega"
-          className="shrink-0 grid grid-cols-3 divide-x divide-theme-border border-b border-theme-border bg-theme-bg/50"
-        >
-          <StripMetric
-            label="Monto SII (Bsale)"
-            value={
-              entry.monetary.siiTotalAmountClp !== null
-                ? formatClp(entry.monetary.siiTotalAmountClp)
-                : 'Sin factura SII'
-            }
-            subtext={siiBreakdownSubtext}
-            tone={entry.monetary.siiTotalAmountClp !== null ? 'default' : 'muted'}
-          />
-          <StripMetric
-            label="Monto recibido (Bodega)"
-            value={
-              entry.monetary.receivedGrossAmountClp !== null
-                ? formatClp(entry.monetary.receivedGrossAmountClp)
-                : 'Sin recepción'
-            }
-            subtext={bodegaBreakdownSubtext}
-            tone={
-              entry.monetary.receivedGrossAmountClp !== null ? 'default' : 'muted'
-            }
-          />
-          <StripMetric
-            label="Diferencia (SII - Bodega)"
-            value={differenceDisplay.value}
-            subtext={differenceDisplay.subtext}
-            tone={differenceDisplay.tone}
-          />
-        </section>
+        {/* RESUMEN EJECUTIVO COMPACTO */}
+        {(() => {
+          const fb = effectiveFinancial?.financialBalance
+          const sched = effectiveFinancial?.paymentSchedule
+          const pendingClp = Math.round(
+            fb?.currentBalanceClp ??
+              fb?.historicalPendingExcelEvidence?.pendingBalanceClp ??
+              0,
+          )
+          const originalAmountClp =
+            fb?.accreditedTotalAmountClp ??
+            fb?.siiTotalAmountClp ??
+            entry.monetary.siiTotalAmountClp
+          const ncNdAmountClp =
+            fb?.creditNoteAmountClp ??
+            fb?.historicalPendingExcelEvidence?.creditNoteAmountClp ??
+            0
+          const totalPaidClp =
+            fb?.totalPaidAmountClp ?? fb?.modulePaidAmountClp ?? 0
+          const dueDateStr = effectiveFinancial?.dueDateInfo.dueDate ?? null
+          const nextScheduledStr = sched?.scheduledPaymentDate ?? null
+
+          return (
+            <section
+              aria-label="Resumen ejecutivo financiero"
+              className="shrink-0 grid grid-cols-2 divide-x divide-y divide-theme-border border-b border-theme-border bg-theme-bg/50 sm:grid-cols-5"
+            >
+              <StripMetric
+                label="Estado financiero"
+                value={financialBadge.label}
+                subtext={fb?.accreditationDetail ?? 'Sin acreditar'}
+                tone={
+                  fb?.isFullyPaid
+                    ? 'match'
+                    : fb?.isBalanceAccredited
+                      ? 'default'
+                      : 'muted'
+                }
+              />
+              <StripMetric
+                label="Monto original"
+                value={formatClp(originalAmountClp)}
+                subtext={
+                  ncNdAmountClp > 0
+                    ? `NC/ND: -${formatClp(ncNdAmountClp)}`
+                    : 'Sin NC/ND'
+                }
+                tone="default"
+              />
+              <StripMetric
+                label="Total pagado"
+                value={formatClp(totalPaidClp)}
+                subtext={
+                  fb && fb.activePaymentsCount > 0
+                    ? `${fb.activePaymentsCount} pago(s) vigente(s)`
+                    : 'Sin pagos en módulo'
+                }
+                tone={totalPaidClp > 0 ? 'match' : 'muted'}
+              />
+              <StripMetric
+                label="Saldo pendiente"
+                value={
+                  fb?.isBalanceAccredited ||
+                  fb?.accreditationStatus === 'HISTORICAL_EXCEL_PENDING'
+                    ? formatClp(pendingClp)
+                    : 'Por acreditar'
+                }
+                subtext={
+                  sched
+                    ? `Prog.: ${formatClp(sched.totalScheduledClp)} · Disp.: ${
+                        sched.overScheduledClp > 0
+                          ? `-${formatClp(sched.overScheduledClp)}`
+                          : formatClp(sched.availableToScheduleClp)
+                      }`
+                    : 'Sin programación'
+                }
+                tone={
+                  pendingClp > 0
+                    ? 'difference'
+                    : fb?.isFullyPaid
+                      ? 'match'
+                      : 'muted'
+                }
+              />
+              <StripMetric
+                label="Vencimiento / Próx. pago"
+                value={dueDateStr ? formatCivilDate(dueDateStr) : 'Sin venc.'}
+                subtext={
+                  nextScheduledStr
+                    ? `Próx. pago: ${formatCivilDate(nextScheduledStr)}`
+                    : sched?.nextTimingStatus === 'FULFILLED'
+                      ? 'Programación cumplida'
+                      : 'Sin fecha programada'
+                }
+                tone={
+                  sched?.nextTimingStatus === 'OVERDUE'
+                    ? 'difference'
+                    : nextScheduledStr
+                      ? 'match'
+                      : 'muted'
+                }
+              />
+            </section>
+          )
+        })()}
 
         {docError && (
           <div className="shrink-0 border-b border-red-500/30 bg-red-500/10 px-3.5 py-1.5 text-[11px] font-medium text-red-700 dark:text-red-300">
@@ -1213,673 +1203,164 @@ function BsaleReconciliationDetailPanelContent({
 
         {/* CONTENIDO INTERNO CON DESPLAZAMIENTO */}
         <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-theme-border">
-          {/* BLOQUE 4A: IDENTIFICACIÓN DE SALDOS FINANCIEROS, VENCIMIENTO Y BLOQUEO DE PAGO */}
-          <section className="px-3.5 py-2.5 space-y-2.5 bg-slate-50/40 dark:bg-slate-900/30">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="flex items-center gap-1.5 text-[10.5px] font-bold uppercase tracking-wider text-theme-text-muted">
-                <Wallet className="h-3.5 w-3.5 text-theme-accent" />
-                <span>Situación financiera, saldo acreditado y vencimiento</span>
-              </h3>
-              <span
-                className={cn(
-                  'inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider',
-                  badgeClasses(financialBadge.tone),
-                )}
-              >
-                {financialBadge.label}
-              </span>
-            </div>
-
-            {effectiveFinancial?.financialBalance.accreditationStatus ===
-              'HISTORICAL_EXCEL_PENDING' &&
-            effectiveFinancial.financialBalance
-              .historicalPendingExcelEvidence ? (
-              <div className="space-y-2">
-                <div className="grid grid-cols-3 divide-x divide-theme-border rounded-lg border border-amber-500/35 bg-amber-500/[0.06]">
-                  <StripMetric
-                    label="Monto original (Excel / SII)"
-                    value={formatClp(
-                      effectiveFinancial.financialBalance
-                        .historicalPendingExcelEvidence.originalAmountClp,
-                    )}
-                    subtext={`Fila Excel #${effectiveFinancial.financialBalance.historicalPendingExcelEvidence.sourceRow}`}
-                    tone="default"
-                  />
-                  <StripMetric
-                    label="Notas de crédito aplicadas"
-                    value={formatClp(
-                      effectiveFinancial.financialBalance
-                        .historicalPendingExcelEvidence.creditNoteAmountClp,
-                    )}
-                    subtext={
-                      effectiveFinancial.financialBalance
-                        .historicalPendingExcelEvidence.creditNoteAmountClp > 0
-                        ? 'Descontadas en Excel'
-                        : 'Sin notas de crédito'
-                    }
-                    tone="muted"
-                  />
-                  <StripMetric
-                    label="Saldo según Excel (Col. K)"
-                    value={formatClp(
-                      effectiveFinancial.financialBalance
-                        .historicalPendingExcelEvidence.pendingBalanceClp,
-                    )}
-                    subtext="Referencia Excel · Sin validar ERP"
-                    tone="difference"
-                  />
-                </div>
-
-                <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
-                  <p className="font-bold">
-                    Saldo según Excel (pendiente de validación financiera en el ERP)
-                  </p>
-                  <p className="mt-0.5 text-[11px] leading-snug opacity-90">
-                    El importe mostrado proviene de la columna K de la hoja CAYLO
-                    (descontando notas de crédito aplicadas). No constituye deuda
-                    validada ni habilita pagos mientras existan bloqueos
-                    documentales o de recepción.
-                  </p>
-                  {effectiveFinancial.financialBalance
-                    .historicalPendingExcelEvidence.excelObservation && (
-                    <p className="mt-1 font-mono text-[10.5px]">
-                      Obs. Excel:{' '}
-                      {
-                        effectiveFinancial.financialBalance
-                          .historicalPendingExcelEvidence.excelObservation
-                      }
-                    </p>
-                  )}
-                </div>
-
-                {effectiveFinancial.paymentBlock.canRegisterPayment &&
-                  (effectiveFinancial.financialBalance.currentBalanceClp ?? 0) > 0 &&
-                  entry.bsaleDocumentId !== null && (
-                    <InvoicePaymentForm
-                      invoiceId={effectiveFinancial.cxpInvoiceId}
-                      bsaleDocumentId={entry.bsaleDocumentId}
-                      supplierId={entry.supplierId}
-                      scheduleItems={effectiveFinancial.paymentSchedule.items}
-                      currentBalance={
-                        effectiveFinancial.financialBalance.currentBalanceClp ?? 0
-                      }
-                      priorPaymentStatus={effectiveFinancial.cxpPriorPaymentStatus}
-                      historicalBalanceCutoffDate={
-                        effectiveFinancial.cxpHistoricalBalanceCutoffDate
-                      }
-                      onPaymentRegistered={handlePaymentRegistered}
-                    />
-                  )}
-              </div>
-            ) : effectiveFinancial?.financialBalance.accreditationStatus ===
-              'HISTORICAL_EXCEL_PAID' &&
-            effectiveFinancial.financialBalance.historicalExcelEvidence ? (
-              <div className="space-y-2">
-                <div className="grid grid-cols-3 divide-x divide-theme-border rounded-lg border border-emerald-500/30 bg-emerald-500/[0.06]">
-                  <StripMetric
-                    label="Total documento SII"
-                    value={formatClp(
-                      effectiveFinancial.financialBalance.siiTotalAmountClp,
-                    )}
-                    subtext={`Fila Excel #${effectiveFinancial.financialBalance.historicalExcelEvidence.sourceRow}`}
-                    tone="default"
-                  />
-                  <StripMetric
-                    label="Evidencia histórica Excel"
-                    value={
-                      effectiveFinancial.financialBalance.historicalExcelEvidence
-                        .declaredPaymentStatus
-                    }
-                    subtext={formatCivilDate(
-                      effectiveFinancial.financialBalance.historicalExcelEvidence
-                        .referencePaymentDate,
-                    )}
-                    tone="match"
-                  />
-                  <StripMetric
-                    label="Saldo histórico"
-                    value={formatClp(0)}
-                    subtext="Pagada históricamente · Excel"
-                    tone="match"
-                  />
-                </div>
-
-                <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.07] px-3 py-2 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-bold text-emerald-900 dark:text-emerald-200">
-                      Fecha de pago de referencia:{' '}
-                      <span className="tabular-nums">
-                        {formatCivilDate(
-                          effectiveFinancial.financialBalance
-                            .historicalExcelEvidence.referencePaymentDate,
-                        )}
-                      </span>
-                    </span>
-                    <span
-                      className={cn(
-                        'inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider',
-                        effectiveFinancial.financialBalance
-                          .historicalExcelEvidence.paymentDateBasis ===
-                          'EXCEL_COLUMN_H'
-                          ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-800 dark:text-emerald-200'
-                          : 'border-amber-500/35 bg-amber-500/15 text-amber-800 dark:text-amber-200',
+          {/* INCIDENCIAS BLOQUEANTES (SIEMPRE VISIBLES) */}
+          {(() => {
+            const blockingAlerts = alerts.filter(a => a.tone === 'amber')
+            const hasBlockingPayment = Boolean(
+              effectiveFinancial?.paymentBlock.isBlocked &&
+                effectiveFinancial.paymentBlock.primaryReasonCode !==
+                  'ALREADY_FULLY_PAID',
+            )
+            if (!hasBlockingPayment && blockingAlerts.length === 0) return null
+            return (
+              <section className="bg-amber-500/[0.06] px-3.5 py-2 space-y-1.5">
+                {hasBlockingPayment && effectiveFinancial && (
+                  <div className="flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200">
+                    <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <div className="min-w-0 flex-1">
+                      <p className="font-bold">
+                        {effectiveFinancial.paymentBlock.primaryReasonLabel}
+                      </p>
+                      {effectiveFinancial.paymentBlock.reasons.length > 0 && (
+                        <p className="text-[11px] opacity-90">
+                          {effectiveFinancial.paymentBlock.reasons.join(' · ')}
+                        </p>
                       )}
-                    >
-                      {effectiveFinancial.financialBalance
-                        .historicalExcelEvidence.paymentDateBasis ===
-                      'EXCEL_COLUMN_H'
-                        ? 'Fecha informada en Excel'
-                        : 'Fecha asumida (emisión doc.)'}
-                    </span>
+                    </div>
                   </div>
-                  <p className="mt-1 text-[11px] leading-snug text-emerald-900/85 dark:text-emerald-200/85">
-                    {effectiveFinancial.financialBalance.historicalExcelEvidence
-                      .paymentDateBasis === 'EXCEL_COLUMN_H'
-                      ? 'Fecha de pago informada explícitamente en la columna H del Excel histórico.'
-                      : 'El Excel no informaba fecha de pago en columna H; se asume la fecha de emisión del documento como referencia.'}{' '}
-                    Registro de solo lectura: no crea movimientos en Cuentas por
-                    Pagar ni valida artificialmente la factura.
-                  </p>
-                </div>
-              </div>
-            ) : effectiveFinancial?.financialBalance.isBalanceAccredited ? (
-              <div className="space-y-2">
-                <div className="grid grid-cols-3 divide-x divide-theme-border rounded-lg border border-emerald-500/30 bg-emerald-500/[0.06]">
-                  <StripMetric
-                    label="Total factura validada"
-                    value={formatClp(
-                      effectiveFinancial.financialBalance.accreditedTotalAmountClp,
-                    )}
-                    subtext="Deuda acreditada en CxP"
-                    tone="default"
-                  />
-                  <StripMetric
-                    label="Pagos y abonos acreditados"
-                    value={formatClp(
-                      effectiveFinancial.financialBalance.totalPaidAmountClp,
-                    )}
-                    subtext={
-                      effectiveFinancial.financialBalance.activePaymentsCount > 0
-                        ? `${effectiveFinancial.financialBalance.activePaymentsCount} pago(s) vigente(s)`
-                        : effectiveFinancial.financialBalance
-                              .reversedPaymentsCount > 0
-                          ? `${effectiveFinancial.financialBalance.reversedPaymentsCount} pago(s) anulado(s)`
-                          : 'Sin pagos vigentes'
-                    }
-                    tone="match"
-                  />
-                  <StripMetric
-                    label="Saldo pendiente acreditado"
-                    value={formatClp(
-                      effectiveFinancial.financialBalance.currentBalanceClp,
-                    )}
-                    subtext={
-                      effectiveFinancial.financialBalance.isFullyPaid
-                        ? 'Íntegramente pagada ($0)'
-                        : 'Disponible para pago cuando corresponda'
-                    }
-                    tone={
-                      effectiveFinancial.financialBalance.isFullyPaid
-                        ? 'match'
-                        : 'default'
-                    }
-                  />
-                </div>
+                )}
+                {blockingAlerts.map(alert => (
+                  <div
+                    key={alert.id}
+                    className="flex items-start gap-2 rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-900 dark:text-amber-200"
+                  >
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <div>
+                      <span className="font-semibold">{alert.title}:</span>{' '}
+                      <span>{alert.description}</span>
+                    </div>
+                  </div>
+                ))}
+              </section>
+            )
+          })()}
 
+          {/* ACCIONES PRINCIPALES (SIN DUPLICADOS) */}
+          {(() => {
+            const fb = effectiveFinancial?.financialBalance
+            const sched = effectiveFinancial?.paymentSchedule
+            const pendingClp = Math.round(
+              fb?.currentBalanceClp ??
+                fb?.historicalPendingExcelEvidence?.pendingBalanceClp ??
+                0,
+            )
+            const canPay = Boolean(
+              effectiveFinancial?.paymentBlock.canRegisterPayment &&
+                pendingClp > 0,
+            )
+            const canSchedule = canPay
+
+            return (
+              <section className="px-3.5 py-2.5 space-y-2.5 bg-slate-50/40 dark:bg-slate-900/20">
+                {reopenNotice && (
+                  <div className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-900 dark:text-emerald-200">
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <span>{reopenNotice}</span>
+                  </div>
+                )}
                 {reversalNotice && (
-                  <div className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-900 dark:text-emerald-200">
+                  <div className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-900 dark:text-emerald-200">
                     <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                     <span>{reversalNotice}</span>
                   </div>
                 )}
 
-                {effectiveFinancial.financialBalance.paymentsHistory.length >
-                  0 && (
-                  <div className="overflow-x-auto rounded-lg border border-theme-border bg-theme-surface">
-                    <table className="w-full border-collapse text-left text-xs">
-                      <thead>
-                        <tr className="border-b border-theme-border bg-slate-50/80 text-[10px] font-semibold uppercase tracking-wider text-theme-text-muted dark:bg-slate-900/40">
-                          <th className="px-2.5 py-1.5">Fecha pago</th>
-                          <th className="px-2 py-1.5">
-                            Referencia / Trazabilidad
-                          </th>
-                          <th className="px-2 py-1.5 text-right">Importe</th>
-                          <th className="px-2.5 py-1.5 text-right">Acción</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-theme-border">
-                        {effectiveFinancial.financialBalance.paymentsHistory.map(
-                          p => {
-                            const isReversingThis = reversingPaymentId === p.id
-                            return (
-                              <Fragment key={p.id}>
-                                <tr
-                                  className={cn(
-                                    p.is_reversed && 'bg-slate-50/60 dark:bg-slate-900/30',
-                                  )}
-                                >
-                                  <td
-                                    className={cn(
-                                      'px-2.5 py-1.5 tabular-nums font-medium text-theme-text',
-                                      p.is_reversed &&
-                                        'opacity-60 line-through',
-                                    )}
-                                  >
-                                    {formatCivilDate(p.payment_date)}
-                                  </td>
-                                  <td className="px-2 py-1.5 text-[11px] text-theme-text-muted">
-                                    {p.is_reversed ? (
-                                      <div>
-                                        <span className="font-semibold text-red-600 dark:text-red-400">
-                                          Anulado ·{' '}
-                                          {p.reversal?.reason ?? 'Reversado'}
-                                        </span>
-                                        {p.reversal?.created_at && (
-                                          <span className="block text-[10px] text-theme-text-muted">
-                                            Reversado el{' '}
-                                            {formatCivilDate(
-                                              p.reversal.created_at.slice(0, 10),
-                                            )}
-                                            {p.reversal.created_by_name
-                                              ? ` por ${p.reversal.created_by_name}`
-                                              : ''}
-                                          </span>
-                                        )}
-                                      </div>
-                                    ) : (
-                                      <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-300">
-                                        <CheckCircle2 className="h-3 w-3 shrink-0" />
-                                        {p.reference || 'Pago confirmado en CxP'}
-                                      </span>
-                                    )}
-                                  </td>
-                                  <td
-                                    className={cn(
-                                      'px-2 py-1.5 text-right font-bold tabular-nums text-theme-text',
-                                      p.is_reversed &&
-                                        'opacity-60 line-through',
-                                    )}
-                                  >
-                                    {formatClp(p.amount)}
-                                  </td>
-                                  <td className="px-2.5 py-1.5 text-right">
-                                    {p.is_reversed ? (
-                                      <span className="inline-flex items-center rounded border border-red-500/25 bg-red-500/10 px-1.5 py-0.5 text-[9.5px] font-bold uppercase text-red-700 dark:text-red-300">
-                                        Anulado
-                                      </span>
-                                    ) : (
-                                      <button
-                                        type="button"
-                                        disabled={isSubmittingReversal}
-                                        onClick={() =>
-                                          isReversingThis
-                                            ? handleCancelReversal()
-                                            : handleStartReversal(p.id)
-                                        }
-                                        className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[10.5px] font-semibold text-amber-800 transition-colors hover:bg-amber-500/20 disabled:opacity-45 dark:text-amber-300"
-                                        title="Anular pago conservando trazabilidad en el historial y restituyendo el saldo pendiente"
-                                      >
-                                        <RotateCcw className="h-2.5 w-2.5" />
-                                        <span>
-                                          {isReversingThis
-                                            ? 'Cancelar'
-                                            : 'Anular pago'}
-                                        </span>
-                                      </button>
-                                    )}
-                                  </td>
-                                </tr>
-
-                                {isReversingThis && !p.is_reversed && (
-                                  <tr className="bg-amber-500/[0.06]">
-                                    <td colSpan={4} className="px-2.5 py-2">
-                                      <div className="space-y-1.5">
-                                        <p className="text-[11px] font-semibold text-amber-900 dark:text-amber-200">
-                                          Anular pago de {formatClp(p.amount)}{' '}
-                                          (se conservará en el historial como
-                                          anulado y el saldo volverá a quedar
-                                          pendiente para pagarse cuando
-                                          corresponda):
-                                        </p>
-                                        <div className="flex flex-wrap items-center gap-1.5">
-                                          <input
-                                            type="text"
-                                            value={reversalReason}
-                                            onChange={e =>
-                                              setReversalReason(e.target.value)
-                                            }
-                                            placeholder="Motivo de anulación (ej. Operación ficticia utilizada para pruebas)"
-                                            aria-label="Motivo de anulación del pago"
-                                            maxLength={500}
-                                            className={cn(
-                                              erpInputClass,
-                                              'h-7 min-w-[240px] flex-1 px-2 text-xs',
-                                            )}
-                                          />
-                                          <button
-                                            type="button"
-                                            disabled={isSubmittingReversal}
-                                            onClick={() =>
-                                              void handleConfirmReversal(p.id)
-                                            }
-                                            className="inline-flex h-7 items-center gap-1 rounded-md border border-red-500/40 bg-red-600 px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50"
-                                          >
-                                            {isSubmittingReversal ? (
-                                              <>
-                                                <Loader2 className="h-3 w-3 animate-spin" />
-                                                <span>Anulando…</span>
-                                              </>
-                                            ) : (
-                                              <span>Confirmar anulación</span>
-                                            )}
-                                          </button>
-                                          <button
-                                            type="button"
-                                            disabled={isSubmittingReversal}
-                                            onClick={handleCancelReversal}
-                                            className="inline-flex h-7 items-center rounded-md border border-theme-border bg-theme-surface px-2 text-[11px] font-semibold text-theme-text-muted hover:bg-theme-surface-hover"
-                                          >
-                                            Cancelar
-                                          </button>
-                                        </div>
-                                        {reversalError && (
-                                          <p className="text-[11px] font-medium text-red-700 dark:text-red-300">
-                                            {reversalError}
-                                          </p>
-                                        )}
-                                      </div>
-                                    </td>
-                                  </tr>
-                                )}
-                              </Fragment>
-                            )
-                          },
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-
-                {/* REGISTRO DE PAGO TOTAL O ABONO PARCIAL */}
-                {effectiveFinancial.paymentBlock.canRegisterPayment &&
-                  (effectiveFinancial.financialBalance.currentBalanceClp ?? 0) > 0 && (
-                    <InvoicePaymentForm
-                      invoiceId={effectiveFinancial.cxpInvoiceId}
-                      bsaleDocumentId={entry.bsaleDocumentId}
-                      supplierId={entry.supplierId}
-                      scheduleItems={effectiveFinancial.paymentSchedule.items}
-                      currentBalance={
-                        effectiveFinancial.financialBalance.currentBalanceClp ?? 0
-                      }
-                      priorPaymentStatus={effectiveFinancial.cxpPriorPaymentStatus}
-                      historicalBalanceCutoffDate={
-                        effectiveFinancial.cxpHistoricalBalanceCutoffDate
-                      }
-                      onPaymentRegistered={handlePaymentRegistered}
-                    />
-                  )}
-
-                {/* FUNCIÓN ADMINISTRATIVA INDEPENDIENTE: REABRIR VALIDACIÓN (0 PAGOS ACTIVOS) */}
-                {effectiveFinancial.cxpInvoiceId && (
-                  <div className="rounded-lg border border-theme-border bg-theme-surface px-3 py-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-[10.5px] font-bold uppercase tracking-wider text-theme-text">
-                          Reapertura administrativa de validación
-                        </p>
-                        <p className="text-[11px] text-theme-text-muted">
-                          {effectiveFinancial.financialBalance
-                            .activePaymentsCount > 0
-                            ? `Requiere 0 pagos activos (actualmente registra ${effectiveFinancial.financialBalance.activePaymentsCount} pago(s) activo(s); anúlelos antes de reabrir).`
-                            : 'Devuelve la factura a PENDING / UNREVIEWED («Saldo por acreditar»), conservando el historial de validaciones, pagos y reversas.'}
-                        </p>
-                      </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[10.5px] font-bold uppercase tracking-wider text-theme-text-muted">
+                    <Wallet className="h-3.5 w-3.5 text-theme-accent" />
+                    <span>Acciones sobre la obligación</span>
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {isEligibleForServiceRecognition && !showServiceForm && (
                       <button
                         type="button"
-                        disabled={
-                          isSubmittingReopen ||
-                          effectiveFinancial.financialBalance
-                            .activePaymentsCount > 0
-                        }
-                        onClick={() =>
-                          isReopeningValidation
-                            ? handleCancelReopenValidation()
-                            : handleStartReopenValidation()
-                        }
-                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 text-[11px] font-semibold text-amber-900 transition-colors hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-45 dark:text-amber-200"
-                        title={
-                          effectiveFinancial.financialBalance
-                            .activePaymentsCount > 0
-                            ? 'Anule primero los pagos activos vigentes para habilitar la reapertura de validación'
-                            : 'Reabrir validación para devolver la factura a PENDING / UNREVIEWED'
-                        }
+                        onClick={handleOpenServiceForm}
+                        className="inline-flex h-7 items-center rounded-md bg-sky-600 px-2.5 text-xs font-semibold text-white hover:bg-sky-700"
                       >
-                        <RotateCcw className="h-3 w-3" />
+                        Reconocer como servicio
+                      </button>
+                    )}
+                    {canSchedule && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setScheduleFeedback(null)
+                          setIsScheduleModalOpen(true)
+                        }}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 text-xs font-semibold text-sky-700 hover:bg-sky-500/20 dark:text-sky-300"
+                      >
+                        <Calendar className="h-3.5 w-3.5" />
                         <span>
-                          {isReopeningValidation
-                            ? 'Cancelar'
-                            : 'Reabrir validación'}
+                          {sched && sched.activeCount > 0
+                            ? 'Editar programación'
+                            : 'Programar pago'}
                         </span>
                       </button>
-                    </div>
-
-                    {isReopeningValidation &&
-                      effectiveFinancial.financialBalance.activePaymentsCount ===
-                        0 && (
-                        <div className="mt-2 space-y-1.5 border-t border-theme-border pt-2">
-                          <p className="text-[11px] font-medium text-amber-900 dark:text-amber-200">
-                            Indique el motivo obligatorio para retirar la
-                            acreditación financiera y devolver la factura a{' '}
-                            <strong className="font-semibold">
-                              PENDING / UNREVIEWED («Saldo por acreditar»)
-                            </strong>
-                            :
-                          </p>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <input
-                              type="text"
-                              value={reopenReason}
-                              onChange={e => setReopenReason(e.target.value)}
-                              placeholder="Motivo obligatorio (ej. Regularización de validación de prueba)"
-                              aria-label="Motivo de reapertura de validación"
-                              maxLength={500}
-                              className={cn(
-                                erpInputClass,
-                                'h-7 min-w-[240px] flex-1 px-2 text-xs',
-                              )}
-                            />
-                            <button
-                              type="button"
-                              disabled={isSubmittingReopen}
-                              onClick={() =>
-                                void handleConfirmReopenValidation()
-                              }
-                              className="inline-flex h-7 items-center gap-1 rounded-md border border-amber-600 bg-amber-600 px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-amber-700 disabled:opacity-50"
-                            >
-                              {isSubmittingReopen ? (
-                                <>
-                                  <Loader2 className="h-3 w-3 animate-spin" />
-                                  <span>Reabriendo…</span>
-                                </>
-                              ) : (
-                                <span>Confirmar reapertura</span>
-                              )}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isSubmittingReopen}
-                              onClick={handleCancelReopenValidation}
-                              className="inline-flex h-7 items-center rounded-md border border-theme-border bg-theme-bg px-2 text-[11px] font-semibold text-theme-text-muted hover:bg-theme-surface-hover"
-                            >
-                              Cancelar
-                            </button>
-                          </div>
-                          {reopenError && (
-                            <p className="text-[11px] font-medium text-red-700 dark:text-red-300">
-                              {reopenError}
-                            </p>
-                          )}
-                        </div>
-                      )}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-2">
-                {reopenNotice && (
-                  <div className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-900 dark:text-emerald-200">
-                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                    <span>{reopenNotice}</span>
-                  </div>
-                )}
-
-                <div className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2">
-                  <Clock className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-bold text-amber-900 dark:text-amber-200">
-                      Saldo por acreditar · {HISTORICAL_PAYMENT_PENDING_LABEL}
-                    </p>
-                    <p className="mt-0.5 text-[11px] leading-snug text-amber-800/90 dark:text-amber-300/90">
-                      El importe del documento no se presenta como deuda
-                      confirmada ni saldo impago.{' '}
-                      {HISTORICAL_PAYMENT_PENDING_DESCRIPTION}
-                    </p>
+                    )}
                   </div>
                 </div>
 
-                {isEligibleForServiceRecognition && !showServiceForm && (
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-sky-500/25 bg-sky-500/10 px-3 py-2">
-                    <p className="text-[11px] leading-snug text-sky-900 dark:text-sky-200">
-                      DTE sin recepción en Bodega. Si corresponde a un servicio,
-                      puedes incorporarlo directo a Por pagar.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={handleOpenServiceForm}
-                      className="shrink-0 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-700"
-                    >
-                      Reconocer como servicio
-                    </button>
-                  </div>
-                )}
-
                 {isEligibleForServiceRecognition && showServiceForm && (
-                  <div className="space-y-3 rounded-lg border border-sky-500/30 bg-theme-surface p-3 shadow-sm">
-                    <div className="flex items-center justify-between gap-2 border-b border-theme-border pb-2">
+                  <div className="space-y-2.5 rounded-lg border border-sky-500/30 bg-theme-surface p-3 shadow-sm">
+                    <div className="flex items-center justify-between gap-2 border-b border-theme-border pb-1.5">
                       <span className="text-xs font-bold text-theme-text">
                         Reconocer factura como servicio
                       </span>
-                      <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
-                        Solo lectura Bsale
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2 rounded-md border border-theme-border bg-theme-bg/60 p-2.5 text-[11px]">
-                      <div>
-                        <span className="block text-[10px] font-semibold uppercase tracking-wider text-theme-text-muted">
-                          Proveedor
-                        </span>
-                        <span className="font-semibold text-theme-text">
-                          {entry.bsaleSupplierName ||
-                            entry.bodegaSupplierName ||
-                            'Sin nombre'}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="block text-[10px] font-semibold uppercase tracking-wider text-theme-text-muted">
-                          RUT
-                        </span>
-                        <span className="font-mono text-theme-text">
-                          {entry.issuerRutNormalized
-                            ? formatRut(entry.issuerRutNormalized)
-                            : '—'}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="block text-[10px] font-semibold uppercase tracking-wider text-theme-text-muted">
-                          Documento / Folio
-                        </span>
-                        <span className="font-medium text-theme-text">
-                          DTE {entry.codeSii} · {entry.documentFolio ?? '—'}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="block text-[10px] font-semibold uppercase tracking-wider text-theme-text-muted">
-                          Emisión
-                        </span>
-                        <span className="text-theme-text">
-                          {entry.dates.siiEmissionDate
-                            ? formatCivilDate(entry.dates.siiEmissionDate)
-                            : '—'}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="block text-[10px] font-semibold uppercase tracking-wider text-theme-text-muted">
-                          Neto / Exento / IVA
-                        </span>
-                        <span className="tabular-nums text-theme-text">
-                          {formatClp(
-                            (entry.monetary.siiNetAmount ?? 0) +
-                              (entry.monetary.siiExemptAmount ?? 0),
-                          )}{' '}
-                          + IVA {formatClp(entry.monetary.siiTaxAmount ?? 0)}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="block text-[10px] font-semibold uppercase tracking-wider text-theme-text-muted">
-                          Total Bsale
-                        </span>
-                        <span className="font-bold tabular-nums text-theme-text">
-                          {formatClp(entry.monetary.siiTotalAmountClp ?? 0)}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div>
-                      <label
-                        htmlFor="cxp-bsale-service-desc"
-                        className="mb-1 block text-xs font-medium text-theme-text"
+                      <button
+                        type="button"
+                        onClick={handleCancelServiceForm}
+                        className="text-[11px] text-theme-text-muted hover:text-theme-text"
                       >
-                        Descripción breve del servicio
-                      </label>
-                      <input
-                        id="cxp-bsale-service-desc"
-                        type="text"
-                        value={serviceDescription}
-                        onChange={e => setServiceDescription(e.target.value)}
-                        maxLength={500}
-                        placeholder="Ej. Servicio de flete, mantención, asesoría mensual..."
-                        disabled={isRecognizingService}
-                        className={erpInputClass}
-                      />
+                        Cerrar
+                      </button>
                     </div>
-
-                    <div>
-                      <label
-                        htmlFor="cxp-bsale-service-due-date"
-                        className="mb-1 block text-xs font-medium text-theme-text"
-                      >
-                        Fecha de vencimiento
-                      </label>
-                      <input
-                        id="cxp-bsale-service-due-date"
-                        type="date"
-                        value={serviceDueDate}
-                        onChange={e => setServiceDueDate(e.target.value)}
-                        disabled={isRecognizingService}
-                        className={erpInputClass}
-                      />
-                      {!effectiveFinancial?.dueDateInfo.dueDate &&
-                        !effectiveFinancial?.dueDateInfo.suggestedDueDate && (
-                          <p className="mt-1 text-[10px] text-amber-700 dark:text-amber-300">
-                            No hay fecha de vencimiento registrada; ingrésala
-                            manualmente antes de reconocer.
-                          </p>
-                        )}
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <div>
+                        <label
+                          htmlFor="cxp-bsale-service-description"
+                          className="mb-1 block text-xs font-medium text-theme-text"
+                        >
+                          Concepto del servicio <span className="text-red-500">*</span>
+                        </label>
+                        <input
+                          id="cxp-bsale-service-description"
+                          type="text"
+                          value={serviceDescription}
+                          onChange={e => setServiceDescription(e.target.value)}
+                          disabled={isRecognizingService}
+                          placeholder="Ej: Flete mensual o mantención"
+                          className={erpInputClass}
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="cxp-bsale-service-due-date"
+                          className="mb-1 block text-xs font-medium text-theme-text"
+                        >
+                          Fecha de vencimiento
+                        </label>
+                        <input
+                          id="cxp-bsale-service-due-date"
+                          type="date"
+                          value={serviceDueDate}
+                          onChange={e => setServiceDueDate(e.target.value)}
+                          disabled={isRecognizingService}
+                          className={erpInputClass}
+                        />
+                      </div>
                     </div>
-
-                    <div className="space-y-1.5 rounded-md border border-theme-border bg-theme-bg/40 p-2.5 text-xs">
-                      <label className="flex cursor-pointer items-start gap-2">
+                    <div className="space-y-1 text-[11px]">
+                      <label className="flex cursor-pointer items-center gap-2">
                         <input
                           type="checkbox"
                           checked={confirmServiceDelivered}
@@ -1887,48 +1368,41 @@ function BsaleReconciliationDetailPanelContent({
                             setConfirmServiceDelivered(e.target.checked)
                           }
                           disabled={isRecognizingService}
-                          className="mt-0.5 h-3.5 w-3.5 rounded border-theme-border"
+                          className="h-3.5 w-3.5 rounded border-theme-border"
                         />
-                        <span className="text-[11px] leading-snug text-theme-text">
-                          Confirmo que el servicio fue efectivamente prestado.
-                        </span>
+                        <span>Confirmo que el servicio fue efectivamente prestado.</span>
                       </label>
-                      <label className="flex cursor-pointer items-start gap-2">
+                      <label className="flex cursor-pointer items-center gap-2">
                         <input
                           type="checkbox"
                           checked={confirmUnpaid}
                           onChange={e => setConfirmUnpaid(e.target.checked)}
                           disabled={isRecognizingService}
-                          className="mt-0.5 h-3.5 w-3.5 rounded border-theme-border"
+                          className="h-3.5 w-3.5 rounded border-theme-border"
                         />
-                        <span className="text-[11px] leading-snug text-theme-text">
-                          Confirmo que el monto reconocido está pendiente de
-                          pago (sin pagos previos).
-                        </span>
+                        <span>Confirmo que el monto está pendiente de pago.</span>
                       </label>
                     </div>
-
                     {serviceError && (
-                      <div className="space-y-1.5 rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-2 text-xs text-red-700 dark:text-red-300">
+                      <div className="space-y-1 rounded border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-xs text-red-700 dark:text-red-300">
                         <p>{serviceError}</p>
                         {serviceSupplierMissing && (
                           <button
                             type="button"
                             onClick={() => setQuickSupplierOpen(true)}
-                            className="inline-flex items-center rounded border border-red-500/40 bg-red-500/10 px-2 py-1 text-[11px] font-semibold text-red-800 hover:bg-red-500/20 dark:text-red-200"
+                            className="font-semibold underline"
                           >
                             Crear proveedor en QuickSupplierModal
                           </button>
                         )}
                       </div>
                     )}
-
-                    <div className="flex items-center justify-end gap-2 pt-1">
+                    <div className="flex justify-end gap-2">
                       <button
                         type="button"
                         onClick={handleCancelServiceForm}
                         disabled={isRecognizingService}
-                        className="rounded-md border border-theme-border px-3 py-1.5 text-xs font-medium text-theme-text hover:bg-theme-bg disabled:opacity-50"
+                        className="rounded border border-theme-border px-2.5 py-1 text-xs font-medium"
                       >
                         Cancelar
                       </button>
@@ -1940,10 +1414,10 @@ function BsaleReconciliationDetailPanelContent({
                           !confirmServiceDelivered ||
                           !confirmUnpaid
                         }
-                        className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded bg-sky-600 px-3 py-1 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
                       >
                         {isRecognizingService && (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <Loader2 className="h-3 w-3 animate-spin" />
                         )}
                         Reconocer servicio
                       </button>
@@ -1951,525 +1425,388 @@ function BsaleReconciliationDetailPanelContent({
                   </div>
                 )}
 
-                {/* Conservar historial de pagos y reversas aun cuando la factura esté en PENDING / UNREVIEWED */}
-                {effectiveFinancial &&
-                  effectiveFinancial.financialBalance.paymentsHistory.length >
-                    0 && (
-                    <div className="overflow-x-auto rounded-lg border border-theme-border bg-theme-surface">
-                      <div className="border-b border-theme-border bg-slate-50/80 px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-theme-text-muted dark:bg-slate-900/40">
-                        Historial conservado de movimientos y reversas (
-                        {
-                          effectiveFinancial.financialBalance.paymentsHistory
-                            .length
-                        }
-                        )
-                      </div>
-                      <table className="w-full border-collapse text-left text-xs">
-                        <thead>
-                          <tr className="border-b border-theme-border bg-slate-50/50 text-[10px] font-semibold uppercase tracking-wider text-theme-text-muted dark:bg-slate-900/20">
-                            <th className="px-2.5 py-1.5">Fecha pago</th>
-                            <th className="px-2 py-1.5">
-                              Estado / Trazabilidad
-                            </th>
-                            <th className="px-2.5 py-1.5 text-right">
-                              Importe
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-theme-border">
-                          {effectiveFinancial.financialBalance.paymentsHistory.map(
-                            p => (
-                              <tr
-                                key={p.id}
-                                className={cn(
-                                  p.is_reversed &&
-                                    'bg-slate-50/60 dark:bg-slate-900/30',
-                                )}
-                              >
-                                <td
-                                  className={cn(
-                                    'px-2.5 py-1.5 tabular-nums font-medium text-theme-text',
-                                    p.is_reversed && 'opacity-60 line-through',
-                                  )}
-                                >
-                                  {formatCivilDate(p.payment_date)}
-                                </td>
-                                <td className="px-2 py-1.5 text-[11px] text-theme-text-muted">
-                                  {p.is_reversed ? (
-                                    <div>
-                                      <span className="font-semibold text-red-600 dark:text-red-400">
-                                        Anulado ·{' '}
-                                        {p.reversal?.reason ?? 'Reversado'}
-                                      </span>
-                                      {p.reversal?.created_at && (
-                                        <span className="block text-[10px] text-theme-text-muted">
-                                          Reversado el{' '}
-                                          {formatCivilDate(
-                                            p.reversal.created_at.slice(0, 10),
-                                          )}
-                                          {p.reversal.created_by_name
-                                            ? ` por ${p.reversal.created_by_name}`
-                                            : ''}
-                                        </span>
-                                      )}
-                                    </div>
-                                  ) : (
-                                    <span>
-                                      {p.reference || 'Movimiento registrado'}
-                                    </span>
-                                  )}
-                                </td>
-                                <td
-                                  className={cn(
-                                    'px-2.5 py-1.5 text-right font-bold tabular-nums text-theme-text',
-                                    p.is_reversed && 'opacity-60 line-through',
-                                  )}
-                                >
-                                  {formatClp(p.amount)}
-                                </td>
-                              </tr>
-                            ),
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-              </div>
-            )}
+                {canPay && (
+                  <InvoicePaymentForm
+                    invoiceId={effectiveFinancial?.cxpInvoiceId}
+                    bsaleDocumentId={entry.bsaleDocumentId}
+                    supplierId={entry.supplierId}
+                    scheduleItems={sched?.items ?? []}
+                    currentBalance={pendingClp}
+                    priorPaymentStatus={
+                      effectiveFinancial?.cxpPriorPaymentStatus
+                    }
+                    historicalBalanceCutoffDate={
+                      effectiveFinancial?.cxpHistoricalBalanceCutoffDate
+                    }
+                    onPaymentRegistered={handlePaymentRegistered}
+                  />
+                )}
+              </section>
+            )
+          })()}
 
-            {effectiveFinancial &&
-              effectiveFinancial.linkedAdjustments.length > 0 && (
-                <div className="rounded-lg border border-sky-500/30 bg-sky-500/[0.05] px-3 py-2 space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-sky-900 dark:text-sky-200">
-                      Notas de crédito / débito vinculadas (
-                      {effectiveFinancial.linkedAdjustments.length})
-                    </span>
-                    {(effectiveFinancial.financialBalance.creditNoteAmountClp ??
-                      0) > 0 && (
-                      <span className="text-[10px] text-theme-text-muted">
-                        Reflejada en saldo acreditado · no se duplica descuento
-                      </span>
-                    )}
-                  </div>
-                  <div className="divide-y divide-sky-500/15">
-                    {effectiveFinancial.linkedAdjustments.map(adj => (
+          {/* SECCIÓN 1: PROGRAMACIONES */}
+          {effectiveFinancial && (() => {
+            const sched = effectiveFinancial.paymentSchedule
+            const pendingClp = Math.round(
+              effectiveFinancial.financialBalance.currentBalanceClp ??
+                effectiveFinancial.financialBalance
+                  .historicalPendingExcelEvidence?.pendingBalanceClp ??
+                0,
+            )
+            const activeItems = sched.items.filter(i => i.status === 'ACTIVE')
+            const historyItems = sched.items.filter(
+              i => i.status === 'FULFILLED' || i.status === 'CANCELLED',
+            )
+            return (
+              <CollapsibleDetailSection
+                title="Programaciones"
+                count={sched.items.length}
+                defaultOpen={activeItems.length > 0 || sched.overScheduledClp > 0}
+                badge={
+                  sched.nextTimingStatus ? (
+                    <ScheduleTimingBadge status={sched.nextTimingStatus} compact />
+                  ) : null
+                }
+              >
+                {sched.overScheduledClp > 0 && (
+                  <p className="text-[11px] font-medium text-red-600 dark:text-red-400">
+                    Las programaciones activas exceden el saldo pendiente por{' '}
+                    {formatClp(sched.overScheduledClp)}. Ajuste o cancele una cuota.
+                  </p>
+                )}
+
+                {activeItems.length > 0 ? (
+                  <div className="space-y-1">
+                    {activeItems.map(item => (
                       <div
-                        key={adj.id}
-                        className="flex flex-wrap items-center justify-between gap-2 py-1 text-[11px]"
+                        key={item.id}
+                        className="flex items-center justify-between gap-2 rounded border border-theme-border bg-theme-surface px-2.5 py-1 text-[11px]"
                       >
-                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                          <span className="font-semibold text-theme-text">
-                            {adj.adjustmentTypeLabel} · Folio{' '}
-                            {adj.adjustmentFolio}
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium tabular-nums text-theme-text">
+                            {formatCivilDate(item.scheduledPaymentDate)}
                           </span>
-                          <span
-                            className={cn(
-                              'inline-flex items-center rounded border px-1.5 py-0.5 text-[9.5px] font-semibold uppercase tracking-wider',
-                              adj.isCrosscheckedExcelBsale
-                                ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
-                                : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200',
-                            )}
-                          >
-                            {adj.evidenceLabel}
-                          </span>
+                          <ScheduleTimingBadge status={item.timingStatus} compact />
+                          {item.paidAmountClp > 0 && (
+                            <span className="text-[10px] tabular-nums text-emerald-700 dark:text-emerald-400">
+                              Pagado {formatClp(item.paidAmountClp)} · Pend.{' '}
+                              {formatClp(item.remainingAmountClp)}
+                            </span>
+                          )}
                         </div>
-                        <span className="font-bold tabular-nums text-theme-text">
-                          {adj.adjustmentCodeSii === '56' ? '+' : '-'}
-                          {formatClp(adj.effectiveAmountClp)}
-                        </span>
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold tabular-nums text-theme-text">
+                            {formatClp(item.scheduledAmountClp)}
+                          </span>
+                          {item.paidAmountClp === 0 && (
+                            <button
+                              type="button"
+                              disabled={cancellingScheduleId === item.id}
+                              onClick={async () => {
+                                setCancellingScheduleId(item.id)
+                                setScheduleFeedback(null)
+                                try {
+                                  const res = await cancelCxpPaymentScheduleById({
+                                    scheduleId: item.id,
+                                  })
+                                  if (!res.ok) {
+                                    setScheduleFeedback({
+                                      tone: 'red',
+                                      message: res.error,
+                                    })
+                                    return
+                                  }
+                                  const updatedRaw = sched.items.map(s => ({
+                                    id: s.id,
+                                    company_id: entry.companyId,
+                                    invoice_id: effectiveFinancial.cxpInvoiceId,
+                                    bsale_document_id: entry.bsaleDocumentId,
+                                    scheduled_payment_date: s.scheduledPaymentDate,
+                                    scheduled_amount: s.scheduledAmountClp,
+                                    paid_amount: s.paidAmountClp,
+                                    status:
+                                      s.id === item.id ? 'CANCELLED' : s.status,
+                                    created_at: s.createdAt,
+                                    updated_at: s.updatedAt,
+                                    cancelled_at:
+                                      s.id === item.id
+                                        ? new Date().toISOString()
+                                        : s.cancelledAt,
+                                    cancellation_reason: s.cancellationReason,
+                                    fulfilled_at: s.fulfilledAt,
+                                  }))
+                                  const nextResolved = resolvePaymentScheduleInfo({
+                                    schedules: updatedRaw,
+                                    pendingBalanceClp: pendingClp,
+                                    isFullyPaid:
+                                      effectiveFinancial.financialBalance
+                                        .isFullyPaid,
+                                  })
+                                  setLocalFinancial(prev =>
+                                    prev
+                                      ? { ...prev, paymentSchedule: nextResolved }
+                                      : prev,
+                                  )
+                                  onScheduleUpdated?.(
+                                    entry.reconciliationKey,
+                                    nextResolved,
+                                  )
+                                  setScheduleFeedback({
+                                    tone: 'emerald',
+                                    message: 'Programación cancelada.',
+                                  })
+                                } finally {
+                                  setCancellingScheduleId(null)
+                                }
+                              }}
+                              className="text-[10.5px] font-medium text-red-600 hover:underline disabled:opacity-50 dark:text-red-400"
+                            >
+                              {cancellingScheduleId === item.id
+                                ? 'Cancelando…'
+                                : 'Cancelar'}
+                            </button>
+                          )}
+                        </div>
                       </div>
                     ))}
                   </div>
-                </div>
-              )}
+                ) : (
+                  <p className="text-[11px] text-theme-text-muted">
+                    Sin programaciones activas.
+                  </p>
+                )}
 
-            {/* PROGRAMACIÓN DE PAGO */}
-            {effectiveFinancial &&
-              (effectiveFinancial.paymentSchedule.items.length > 0 ||
-                effectiveFinancial.paymentBlock.canRegisterPayment) && (() => {
-                const sched = effectiveFinancial.paymentSchedule
-                const pendingClp = Math.round(
-                  effectiveFinancial.financialBalance.currentBalanceClp ??
-                    effectiveFinancial.financialBalance
-                      .historicalPendingExcelEvidence?.pendingBalanceClp ??
-                    0,
-                )
-                const activeItems = sched.items.filter(
-                  i => i.status === 'ACTIVE',
-                )
-                const historyItems = sched.items.filter(
-                  i => i.status === 'FULFILLED' || i.status === 'CANCELLED',
-                )
-                return (
-                  <div className="rounded-lg border border-theme-border bg-theme-surface px-3 py-2 space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-theme-text-muted">
-                        <Calendar className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
-                        <span>Programación de pago</span>
-                      </span>
-                      {effectiveFinancial.paymentBlock.canRegisterPayment &&
-                        pendingClp > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setScheduleFeedback(null)
-                              setIsScheduleModalOpen(true)
-                            }}
-                            className="inline-flex h-6 items-center rounded bg-sky-600 px-2 text-[11px] font-semibold text-white hover:bg-sky-700"
-                          >
-                            {activeItems.length > 0
-                              ? 'Editar / Fraccionar'
-                              : 'Programar pago'}
-                          </button>
-                        )}
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-2 rounded bg-theme-bg/60 px-2 py-1.5 text-[11px]">
-                      <div>
-                        <span className="block text-[9.5px] uppercase text-theme-text-muted">
-                          Saldo pendiente
-                        </span>
-                        <span className="font-semibold tabular-nums text-theme-text">
-                          {formatClp(pendingClp)}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="block text-[9.5px] uppercase text-theme-text-muted">
-                          Total programado
-                        </span>
-                        <span
-                          className={cn(
-                            'font-semibold tabular-nums',
-                            sched.overScheduledClp > 0
-                              ? 'text-red-600 dark:text-red-400'
-                              : 'text-sky-700 dark:text-sky-400',
-                          )}
-                        >
-                          {formatClp(sched.totalScheduledClp)}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="block text-[9.5px] uppercase text-theme-text-muted">
-                          Disponible
-                        </span>
-                        <span
-                          className={cn(
-                            'font-semibold tabular-nums',
-                            sched.overScheduledClp > 0
-                              ? 'text-red-600 dark:text-red-400'
-                              : 'text-emerald-700 dark:text-emerald-400',
-                          )}
-                        >
-                          {sched.overScheduledClp > 0
-                            ? `-${formatClp(sched.overScheduledClp)}`
-                            : formatClp(sched.availableToScheduleClp)}
-                        </span>
-                      </div>
-                    </div>
-
-                    {sched.overScheduledClp > 0 && (
-                      <p className="text-[11px] font-medium text-red-600 dark:text-red-400">
-                        Las programaciones activas exceden el saldo pendiente por{' '}
-                        {formatClp(sched.overScheduledClp)}. Ajuste o cancele una cuota.
-                      </p>
-                    )}
-
-                    {activeItems.length > 0 ? (
-                      <div className="space-y-1">
-                        {activeItems.map(item => (
-                          <div
-                            key={item.id}
-                            className="flex items-center justify-between gap-2 rounded border border-theme-border bg-theme-bg/40 px-2 py-1 text-[11px]"
-                          >
-                            <div className="flex items-center gap-2">
-                              <span className="font-medium tabular-nums text-theme-text">
-                                {formatCivilDate(item.scheduledPaymentDate)}
-                              </span>
-                              <ScheduleTimingBadge
-                                status={item.timingStatus}
-                                compact
-                              />
-                            </div>
-                            <div className="flex items-center gap-2">
-                              <span className="font-semibold tabular-nums text-theme-text">
-                                {formatClp(item.scheduledAmountClp)}
-                              </span>
-                              <button
-                                type="button"
-                                disabled={cancellingScheduleId === item.id}
-                                onClick={async () => {
-                                  setCancellingScheduleId(item.id)
-                                  setScheduleFeedback(null)
-                                  try {
-                                    const res =
-                                      await cancelCxpPaymentScheduleById({
-                                        scheduleId: item.id,
-                                      })
-                                    if (!res.ok) {
-                                      setScheduleFeedback({
-                                        tone: 'red',
-                                        message: res.error,
-                                      })
-                                      return
-                                    }
-                                    const updatedRaw = sched.items.map(s => ({
-                                      id: s.id,
-                                      company_id: entry.companyId,
-                                      invoice_id:
-                                        effectiveFinancial.cxpInvoiceId,
-                                      bsale_document_id: entry.bsaleDocumentId,
-                                      scheduled_payment_date:
-                                        s.scheduledPaymentDate,
-                                      scheduled_amount: s.scheduledAmountClp,
-                                      status:
-                                        s.id === item.id
-                                          ? 'CANCELLED'
-                                          : s.status,
-                                      created_at: s.createdAt,
-                                      updated_at: s.updatedAt,
-                                      cancelled_at:
-                                        s.id === item.id
-                                          ? new Date().toISOString()
-                                          : s.cancelledAt,
-                                      cancellation_reason: s.cancellationReason,
-                                      fulfilled_at: s.fulfilledAt,
-                                    }))
-                                    const nextResolved =
-                                      resolvePaymentScheduleInfo({
-                                        schedules: updatedRaw,
-                                        pendingBalanceClp: pendingClp,
-                                        isFullyPaid:
-                                          effectiveFinancial.financialBalance
-                                            .isFullyPaid,
-                                      })
-                                    setLocalFinancial(prev =>
-                                      prev
-                                        ? {
-                                            ...prev,
-                                            paymentSchedule: nextResolved,
-                                          }
-                                        : prev,
-                                    )
-                                    onScheduleUpdated?.(
-                                      entry.reconciliationKey,
-                                      nextResolved,
-                                    )
-                                    setScheduleFeedback({
-                                      tone: 'emerald',
-                                      message: 'Programación cancelada.',
-                                    })
-                                  } finally {
-                                    setCancellingScheduleId(null)
-                                  }
-                                }}
-                                className="text-[10.5px] font-medium text-red-600 hover:underline disabled:opacity-50 dark:text-red-400"
-                              >
-                                {cancellingScheduleId === item.id
-                                  ? 'Cancelando…'
-                                  : 'Cancelar'}
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <p className="text-[11px] text-theme-text-muted">
-                        Sin programaciones activas.
-                      </p>
-                    )}
-
-                    {historyItems.length > 0 && (
-                      <div className="border-t border-theme-border pt-1.5">
-                        <p className="mb-1 text-[9.5px] font-semibold uppercase tracking-wider text-theme-text-muted">
-                          Historial de programaciones ({historyItems.length})
-                        </p>
-                        <div className="max-h-28 space-y-1 overflow-y-auto">
-                          {historyItems.map(item => (
-                            <div
-                              key={item.id}
-                              className="flex items-center justify-between gap-2 rounded bg-theme-bg/30 px-2 py-1 text-[10.5px] text-theme-text-muted"
-                            >
-                              <span className="tabular-nums">
-                                {formatCivilDate(item.scheduledPaymentDate)}
-                              </span>
-                              <span className="tabular-nums font-medium">
-                                {formatClp(item.scheduledAmountClp)}
-                              </span>
-                              <ScheduleTimingBadge
-                                status={item.timingStatus}
-                                compact
-                              />
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {scheduleFeedback && (
-                      <p
-                        className={cn(
-                          'text-[11px] font-medium',
-                          scheduleFeedback.tone === 'emerald'
-                            ? 'text-emerald-700 dark:text-emerald-300'
-                            : 'text-red-700 dark:text-red-300',
-                        )}
+                {historyItems.length > 0 && (
+                  <div className="space-y-1 pt-1">
+                    <p className="text-[9.5px] font-semibold uppercase tracking-wider text-theme-text-muted">
+                      Historial ({historyItems.length})
+                    </p>
+                    {historyItems.map(item => (
+                      <div
+                        key={item.id}
+                        className="flex items-center justify-between gap-2 rounded bg-theme-bg/40 px-2 py-1 text-[10.5px] text-theme-text-muted"
                       >
-                        {scheduleFeedback.message}
-                      </p>
-                    )}
-
-                    {isScheduleModalOpen && (
-                      <ObligationScheduleModal
-                        target={{
-                          reconciliationKey: entry.reconciliationKey,
-                          invoiceId: effectiveFinancial.cxpInvoiceId,
-                          bsaleDocumentId: entry.bsaleDocumentId,
-                          folioLabel: entry.directExpense
-                            ? entry.documentFolio
-                              ? `Folio ${entry.documentFolio}`
-                              : entry.directExpense.concept
-                            : `FA ${entry.documentFolio ?? 'S/F'}`,
-                          supplierName:
-                            entry.bodegaSupplierName ||
-                            entry.bsaleSupplierName ||
-                            'Proveedor sin nombre',
-                          dueDate: effectiveFinancial.dueDateInfo.dueDate,
-                          pendingBalanceClp: pendingClp,
-                          isFullyPaid:
-                            effectiveFinancial.financialBalance.isFullyPaid,
-                          scheduleInfo: sched,
-                        }}
-                        onClose={() => setIsScheduleModalOpen(false)}
-                        onSaved={(reconciliationKey, resolved) => {
-                          setLocalFinancial(prev =>
-                            prev
-                              ? { ...prev, paymentSchedule: resolved }
-                              : prev,
-                          )
-                          onScheduleUpdated?.(reconciliationKey, resolved)
-                          setScheduleFeedback({
-                            tone: 'emerald',
-                            message: 'Programación actualizada.',
-                          })
-                        }}
-                      />
-                    )}
-                  </div>
-                )
-              })()}
-
-            {/* VENCIMIENTO Y BLOQUEO DE PAGO */}
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <div className="rounded-lg border border-theme-border bg-theme-surface px-3 py-2">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-[9.5px] font-bold uppercase tracking-wider text-theme-text-muted">
-                    {effectiveFinancial?.financialBalance.isBalanceAccredited &&
-                    !effectiveFinancial?.financialBalance.isFullyPaid
-                      ? 'Vencimiento de obligación confirmada'
-                      : effectiveFinancial?.financialBalance.isFullyPaid
-                        ? 'Vencimiento (Sin obligación pendiente)'
-                        : 'Vencimiento referencial (Sin deuda acreditada)'}
-                  </p>
-                  <span className="inline-flex items-center rounded bg-theme-bg px-1.5 py-0.5 text-[9.5px] font-semibold text-theme-text-muted">
-                    Fuente: {effectiveFinancial?.dueDateInfo.sourceLabel ?? 'Por confirmar'}
-                  </span>
-                </div>
-                <p className="mt-0.5 text-xs font-bold tabular-nums text-theme-text">
-                  {effectiveFinancial?.dueDateInfo.dueDate
-                    ? formatCivilDate(effectiveFinancial.dueDateInfo.dueDate)
-                    : 'Pendiente de confirmación'}
-                </p>
-                {financial?.dueDateInfo.rawTermsSummary && (
-                  <p className="mt-0.5 text-[10.5px] text-theme-text-muted">
-                    Condición detectada: {financial.dueDateInfo.rawTermsSummary}
-                  </p>
-                )}
-
-                {financial?.dueDateInfo.canEditDueDate && (
-                  <div className="mt-2 flex items-center gap-1.5">
-                    <input
-                      type="date"
-                      value={dueDateDraft}
-                      onChange={e => setDueDateDraft(e.target.value)}
-                      aria-label="Fecha de vencimiento de factura"
-                      className={cn(erpInputClass, 'h-7 flex-1 px-2 text-xs')}
-                    />
-                    <button
-                      type="button"
-                      disabled={
-                        savingDueDate ||
-                        !dueDateDraft ||
-                        dueDateDraft === (financial.dueDateInfo.dueDate ?? '')
-                      }
-                      onClick={() => void handleSaveDueDate()}
-                      className="inline-flex h-7 items-center rounded-md border border-theme-border bg-theme-bg px-2.5 text-[11px] font-semibold text-theme-text transition-colors hover:bg-theme-surface-hover disabled:opacity-45"
-                    >
-                      {savingDueDate ? 'Guardando…' : 'Guardar'}
-                    </button>
+                        <span className="tabular-nums">
+                          {formatCivilDate(item.scheduledPaymentDate)}
+                        </span>
+                        <span className="tabular-nums font-medium">
+                          {formatClp(item.scheduledAmountClp)}
+                        </span>
+                        <ScheduleTimingBadge status={item.timingStatus} compact />
+                      </div>
+                    ))}
                   </div>
                 )}
 
-                {dueDateFeedback && (
+                {scheduleFeedback && (
                   <p
                     className={cn(
-                      'mt-1 text-[10.5px] font-medium',
-                      dueDateFeedback.tone === 'emerald'
+                      'text-[11px] font-medium',
+                      scheduleFeedback.tone === 'emerald'
                         ? 'text-emerald-700 dark:text-emerald-300'
                         : 'text-red-700 dark:text-red-300',
                     )}
                   >
-                    {dueDateFeedback.message}
+                    {scheduleFeedback.message}
                   </p>
                 )}
-              </div>
 
-              <div className="rounded-lg border border-theme-border bg-theme-surface px-3 py-2">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-[9.5px] font-bold uppercase tracking-wider text-theme-text-muted">
-                    Control de bloqueo de pago
-                  </p>
-                  {financial?.paymentBlock.isBlocked ? (
-                    <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-bold text-amber-800 dark:text-amber-300">
-                      <Lock className="h-2.5 w-2.5" />
-                      Bloqueado
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-bold text-emerald-800 dark:text-emerald-300">
-                      <CheckCircle2 className="h-2.5 w-2.5" />
-                      {financial?.financialBalance.isFullyPaid
-                        ? 'Pagada ($0)'
-                        : 'Verificado'}
-                    </span>
+                {isScheduleModalOpen && (
+                  <ObligationScheduleModal
+                    target={{
+                      reconciliationKey: entry.reconciliationKey,
+                      invoiceId: effectiveFinancial.cxpInvoiceId,
+                      bsaleDocumentId: entry.bsaleDocumentId,
+                      folioLabel: entry.directExpense
+                        ? entry.documentFolio
+                          ? `Folio ${entry.documentFolio}`
+                          : entry.directExpense.concept
+                        : `FA ${entry.documentFolio ?? 'S/F'}`,
+                      supplierName:
+                        entry.bodegaSupplierName ||
+                        entry.bsaleSupplierName ||
+                        'Proveedor sin nombre',
+                      dueDate: effectiveFinancial.dueDateInfo.dueDate,
+                      pendingBalanceClp: pendingClp,
+                      isFullyPaid:
+                        effectiveFinancial.financialBalance.isFullyPaid,
+                      scheduleInfo: sched,
+                    }}
+                    onClose={() => setIsScheduleModalOpen(false)}
+                    onSaved={(reconciliationKey, resolved) => {
+                      setLocalFinancial(prev =>
+                        prev ? { ...prev, paymentSchedule: resolved } : prev,
+                      )
+                      onScheduleUpdated?.(reconciliationKey, resolved)
+                      setScheduleFeedback({
+                        tone: 'emerald',
+                        message: 'Programación actualizada.',
+                      })
+                    }}
+                  />
+                )}
+              </CollapsibleDetailSection>
+            )
+          })()}
+
+          {/* SECCIÓN 2: HISTORIAL DE PAGOS */}
+          {(() => {
+            const payments =
+              effectiveFinancial?.financialBalance.paymentsHistory ?? []
+            const activePaid =
+              effectiveFinancial?.financialBalance.modulePaidAmountClp ?? 0
+            const reversedAmt =
+              effectiveFinancial?.financialBalance.reversedAmountClp ?? 0
+            return (
+              <CollapsibleDetailSection
+                title="Historial de pagos"
+                count={payments.length}
+                defaultOpen={payments.length > 0}
+              >
+                <PaymentHistoryList
+                  payments={payments}
+                  activePaidClp={activePaid}
+                  reversedClp={reversedAmt}
+                  canReverse={Boolean(effectiveFinancial?.cxpInvoiceId)}
+                  onStartReversal={handleStartReversal}
+                />
+
+                {reversingPaymentId && (
+                  <div className="rounded-lg border border-red-500/30 bg-red-500/[0.04] p-2.5 space-y-2 text-xs">
+                    <p className="font-semibold text-red-700 dark:text-red-300">
+                      Anular pago mediante reversa auditada
+                    </p>
+                    <input
+                      type="text"
+                      value={reversalReason}
+                      onChange={e => setReversalReason(e.target.value)}
+                      placeholder="Motivo de reversa (mínimo 3 caracteres)"
+                      maxLength={500}
+                      disabled={isSubmittingReversal}
+                      className={cn(erpInputClass, 'h-7 w-full text-xs')}
+                    />
+                    {reversalError && (
+                      <p className="text-[11px] font-medium text-red-600 dark:text-red-400">
+                        {reversalError}
+                      </p>
+                    )}
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={isSubmittingReversal}
+                        onClick={handleCancelReversal}
+                        className="rounded border border-theme-border px-2.5 py-1 text-[11px]"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSubmittingReversal}
+                        onClick={() => void handleConfirmReversal(reversingPaymentId)}
+                        className="inline-flex items-center gap-1 rounded bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                      >
+                        {isSubmittingReversal && (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        )}
+                        Confirmar reversa
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </CollapsibleDetailSection>
+            )
+          })()}
+
+          {/* SECCIÓN 3: COMPROBANTES */}
+          {(() => {
+            const voucherPayments = (
+              effectiveFinancial?.financialBalance.paymentsHistory ?? []
+            ).filter(p => Boolean(p.voucher_storage_path))
+            const totalDocs =
+              (entry.hasBsalePdf ? 1 : 0) +
+              (entry.hasBodegaAttachment ? 1 : 0) +
+              voucherPayments.length
+
+            return (
+              <CollapsibleDetailSection
+                title="Comprobantes"
+                count={totalDocs}
+                defaultOpen={false}
+              >
+                <div className="flex flex-wrap gap-2 text-xs">
+                  {entry.hasBsalePdf && (
+                    <button
+                      type="button"
+                      onClick={handleOpenBsalePdf}
+                      className="inline-flex items-center gap-1.5 rounded border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-700 dark:text-sky-300"
+                    >
+                      <FileText className="h-3.5 w-3.5" />
+                      <span>PDF tributario Bsale</span>
+                    </button>
+                  )}
+                  {entry.hasBodegaAttachment && (
+                    <button
+                      type="button"
+                      disabled={loadingBodegaDocs}
+                      onClick={() => void handleOpenBodegaDocuments()}
+                      className="inline-flex items-center gap-1.5 rounded border border-theme-border bg-theme-surface px-2.5 py-1 text-[11px] font-semibold text-theme-text"
+                    >
+                      <FileText className="h-3.5 w-3.5 text-theme-accent" />
+                      <span>Respaldo Bodega</span>
+                    </button>
+                  )}
+                  {totalDocs === 0 && (
+                    <p className="text-[11px] text-theme-text-muted">
+                      Sin documentos ni comprobantes adjuntos.
+                    </p>
                   )}
                 </div>
-                <p className="mt-0.5 text-xs font-bold text-theme-text">
-                  {financial?.paymentBlock.primaryReasonLabel ??
-                    'Pendiente acreditar pagos históricos'}
-                </p>
-                {financial && financial.paymentBlock.reasons.length > 0 && (
-                  <ul className="mt-1 space-y-0.5 text-[10.5px] text-theme-text-muted">
-                    {financial.paymentBlock.reasons.map((reason, idx) => (
-                      <li key={idx} className="leading-snug">
-                        • {reason}
-                      </li>
-                    ))}
-                  </ul>
-                )}
+              </CollapsibleDetailSection>
+            )
+          })()}
+
+          {/* SECCIÓN 4: NOTAS DE CRÉDITO Y DÉBITO */}
+          <CollapsibleDetailSection
+            title="Notas de crédito y débito"
+            count={effectiveFinancial?.linkedAdjustments.length ?? 0}
+            defaultOpen={false}
+          >
+            {effectiveFinancial &&
+            effectiveFinancial.linkedAdjustments.length > 0 ? (
+              <div className="divide-y divide-theme-border rounded border border-theme-border bg-theme-surface px-2.5">
+                {effectiveFinancial.linkedAdjustments.map(adj => (
+                  <div
+                    key={adj.id}
+                    className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-[11px]"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-semibold text-theme-text">
+                        {adj.adjustmentTypeLabel} · Folio {adj.adjustmentFolio}
+                      </span>
+                      <span className="rounded bg-theme-bg px-1.5 py-0.5 text-[10px] text-theme-text-muted">
+                        {adj.evidenceLabel}
+                      </span>
+                    </div>
+                    <span className="font-bold tabular-nums text-theme-text">
+                      {adj.adjustmentCodeSii === '56' ? '+' : '-'}
+                      {formatClp(adj.effectiveAmountClp)}
+                    </span>
+                  </div>
+                ))}
               </div>
-            </div>
-          </section>
+            ) : (
+              <p className="text-[11px] text-theme-text-muted">
+                Sin notas de crédito ni débito vinculadas.
+              </p>
+            )}
+          </CollapsibleDetailSection>
 
-          {/* DATOS TRIBUTARIOS Y ESTADOS SEPARADOS */}
-          <section className="px-3.5 py-2.5 space-y-2">
-            <h3 className="flex items-center gap-1.5 text-[10.5px] font-bold uppercase tracking-wider text-theme-text-muted">
-              <ReceiptText className="h-3.5 w-3.5 text-theme-accent" />
-              <span>Datos tributarios y estados independientes</span>
-            </h3>
-
+          {/* SECCIÓN 5: DOCUMENTO TRIBUTARIO Y VENCIMIENTO */}
+          <CollapsibleDetailSection title="Documento tributario" defaultOpen={false}>
             <div className="grid grid-cols-2 gap-x-3 gap-y-2 rounded-lg border border-theme-border bg-theme-surface px-3 py-2 sm:grid-cols-4">
               <CompactMeta
-                label="Conciliación monetaria"
+                label="Estado monetario"
                 value={monetaryBadge.label}
               />
               <CompactMeta
@@ -2490,18 +1827,6 @@ function BsaleReconciliationDetailPanelContent({
                 mono
               />
               <CompactMeta
-                label="Respaldos disponibles"
-                value={
-                  entry.hasBsalePdf && entry.hasBodegaAttachment
-                    ? 'PDF Bsale + PDF Bodega'
-                    : entry.hasBsalePdf
-                      ? 'Solo PDF Bsale'
-                      : entry.hasBodegaAttachment
-                        ? 'Solo PDF Bodega'
-                        : 'Sin PDF adjunto'
-                }
-              />
-              <CompactMeta
                 label="Emisión SII"
                 value={
                   entry.dates.siiEmissionDate
@@ -2520,7 +1845,7 @@ function BsaleReconciliationDetailPanelContent({
                 }
               />
               <CompactMeta
-                label="Fecha recepción física"
+                label="Recepción física"
                 value={
                   entry.dates.receiptReceivedDates.length > 0
                     ? entry.dates.receiptReceivedDates
@@ -2538,71 +1863,63 @@ function BsaleReconciliationDetailPanelContent({
                 }
                 mono
               />
+              <CompactMeta
+                label="Fuente vencimiento"
+                value={effectiveFinancial?.dueDateInfo.sourceLabel ?? 'Por confirmar'}
+              />
             </div>
-          </section>
 
-          {/* ALERTAS DOCUMENTALES Y FECHAS DISCREPANTES */}
-          {alerts.length > 0 && (
-            <section className="px-3.5 py-2.5 space-y-1.5">
-              <h3 className="flex items-center gap-1.5 text-[10.5px] font-bold uppercase tracking-wider text-theme-text-muted">
-                <ShieldAlert className="h-3.5 w-3.5 text-amber-500" />
-                <span>Observaciones documentales y de fechas ({alerts.length})</span>
-              </h3>
-
-              <div className="space-y-1.5">
-                {alerts.map(alert => (
-                  <div
-                    key={alert.id}
+            {financial?.dueDateInfo.canEditDueDate && (
+              <div className="flex items-center gap-2 rounded border border-theme-border bg-theme-surface px-3 py-2 text-xs">
+                <span className="font-medium text-theme-text-muted">
+                  Editar vencimiento:
+                </span>
+                <input
+                  type="date"
+                  value={dueDateDraft}
+                  onChange={e => setDueDateDraft(e.target.value)}
+                  className={cn(erpInputClass, 'h-7 px-2 text-xs')}
+                />
+                <button
+                  type="button"
+                  disabled={
+                    savingDueDate ||
+                    !dueDateDraft ||
+                    dueDateDraft === (financial.dueDateInfo.dueDate ?? '')
+                  }
+                  onClick={() => void handleSaveDueDate()}
+                  className="inline-flex h-7 items-center rounded border border-theme-border bg-theme-bg px-2.5 text-[11px] font-semibold"
+                >
+                  {savingDueDate ? 'Guardando…' : 'Guardar'}
+                </button>
+                {dueDateFeedback && (
+                  <span
                     className={cn(
-                      'flex items-start gap-2 rounded-lg border px-2.5 py-2 text-xs',
-                      alert.tone === 'amber' &&
-                        'border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-200',
-                      alert.tone === 'sky' &&
-                        'border-sky-500/30 bg-sky-500/10 text-sky-900 dark:text-sky-200',
-                      alert.tone === 'slate' &&
-                        'border-theme-border bg-theme-bg text-theme-text',
+                      'text-[11px] font-medium',
+                      dueDateFeedback.tone === 'emerald'
+                        ? 'text-emerald-700 dark:text-emerald-300'
+                        : 'text-red-700 dark:text-red-300',
                     )}
                   >
-                    {alert.tone === 'amber' ? (
-                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                    ) : (
-                      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <p className="font-semibold">{alert.title}</p>
-                      <p className="mt-0.5 text-[11px] opacity-90">
-                        {alert.description}
-                      </p>
-                    </div>
-                  </div>
-                ))}
+                    {dueDateFeedback.message}
+                  </span>
+                )}
               </div>
-            </section>
-          )}
+            )}
+          </CollapsibleDetailSection>
 
-          {/* RECEPCIONES Y ÓRDENES DE COMPRA VINCULADAS */}
-          <section className="px-3.5 py-2.5 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="flex items-center gap-1.5 text-[10.5px] font-bold uppercase tracking-wider text-theme-text-muted">
-                <PackageCheck className="h-3.5 w-3.5 text-theme-accent" />
-                <span>
-                  Recepciones de Bodega y OC vinculadas ({entry.receipts.length})
-                </span>
-              </h3>
-              {entry.receipts.length > 1 && (
-                <span className="inline-flex items-center rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
-                  Consolidada ({entry.receiptCount} recepciones ·{' '}
-                  {entry.purchaseOrderCount} OC)
-                </span>
-              )}
-            </div>
-
+          {/* SECCIÓN 6: RECEPCIONES DE BODEGA */}
+          <CollapsibleDetailSection
+            title="Recepciones de Bodega"
+            count={entry.receipts.length}
+            defaultOpen={false}
+          >
             {entry.receipts.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-theme-border bg-theme-bg/40 px-3 py-3 text-center text-xs text-theme-text-muted">
+              <p className="text-[11px] text-theme-text-muted">
                 {entry.isHistoricalPreErpReceipts
-                  ? 'Documento histórico emitido antes de la puesta en marcha de las recepciones de Bodega en el ERP.'
-                  : 'No existen recepciones de Bodega vinculadas a este documento por RUT y folio.'}
-              </div>
+                  ? 'Documento histórico emitido antes de las recepciones de Bodega en el ERP.'
+                  : 'Sin recepciones de Bodega vinculadas.'}
+              </p>
             ) : (
               <div className="overflow-x-auto rounded-lg border border-theme-border bg-theme-surface">
                 <table className="w-full border-collapse text-left text-xs">
@@ -2611,75 +1928,28 @@ function BsaleReconciliationDetailPanelContent({
                       <th className="px-2.5 py-1.5">OC / Estado</th>
                       <th className="px-2 py-1.5">Doc. Bodega</th>
                       <th className="px-2 py-1.5">F. Doc. / Recep.</th>
-                      <th className="px-2 py-1.5 text-right">Unid.</th>
-                      <th className="px-2 py-1.5 text-right">Neto atrib.</th>
-                      <th className="px-2.5 py-1.5 text-right">Bruto atrib.</th>
+                      <th className="px-2 py-1.5 text-right">Bruto atrib.</th>
                       <th className="px-2 py-1.5 text-right">Respaldo</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-theme-border">
                     {entry.receipts.map(rec => (
-                      <tr key={rec.receiptId} className="hover:bg-theme-surface-hover/60">
+                      <tr key={rec.receiptId}>
                         <td className="px-2.5 py-1.5">
                           <div className="font-mono text-[11px] font-semibold text-theme-text">
                             {rec.purchaseOrderCorrelative ?? 'Sin OC'}
-                          </div>
-                          <div className="text-[10px] text-theme-text-muted">
-                            {rec.purchaseOrderReceiptStatus === 'RECEPCION_TOTAL'
-                              ? 'OC Recepción total'
-                              : rec.purchaseOrderReceiptStatus === 'RECEPCION_PARCIAL'
-                                ? 'OC Recepción parcial'
-                                : rec.purchaseOrderReceiptStatus ?? '—'}
                           </div>
                         </td>
                         <td className="px-2 py-1.5">
                           <span className="font-semibold text-theme-text">
                             {rec.documentType} {rec.documentFolio ?? 'S/F'}
                           </span>
-                          {rec.receiptNumber && (
-                            <span className="block font-mono text-[10px] text-theme-text-muted">
-                              {rec.receiptNumber}
-                            </span>
-                          )}
                         </td>
                         <td className="px-2 py-1.5 tabular-nums text-[11px]">
-                          <div>
-                            Doc: {formatCivilDate(rec.documentDate)}
-                          </div>
-                          <div className="text-[10px] text-theme-text-muted">
-                            Rec: {formatCivilDate(rec.receivedDate)}
-                          </div>
+                          {formatCivilDate(rec.receivedDate)}
                         </td>
-                        <td className="px-2 py-1.5 text-right tabular-nums">
-                          <span className="font-semibold text-theme-text">
-                            {rec.unitsReceived.toLocaleString('es-CL')}
-                          </span>
-                          <span className="block text-[10px] text-theme-text-muted">
-                            {rec.itemsCount} ítem(s)
-                          </span>
-                        </td>
-                        <td className="px-2 py-1.5 text-right tabular-nums text-theme-text-muted">
-                          {formatClp(rec.attributableNetAmount)}
-                        </td>
-                        <td className="px-2.5 py-1.5 text-right tabular-nums">
-                          <div className="font-bold text-theme-text">
-                            {formatClp(rec.attributableGrossAmountClp)}
-                          </div>
-                          {Math.abs(
-                            rec.attributableGrossAmountExact -
-                              rec.attributableGrossAmountClp,
-                          ) > 0.001 && (
-                            <div className="text-[10px] text-theme-text-muted">
-                              $
-                              {rec.attributableGrossAmountExact.toLocaleString(
-                                'es-CL',
-                                {
-                                  minimumFractionDigits: 2,
-                                  maximumFractionDigits: 2,
-                                },
-                              )}
-                            </div>
-                          )}
+                        <td className="px-2 py-1.5 text-right tabular-nums font-medium">
+                          {formatClp(rec.attributableGrossAmountClp)}
                         </td>
                         <td className="px-2 py-1.5 text-right">
                           {rec.hasAttachmentInBodega ? (
@@ -2689,41 +1959,130 @@ function BsaleReconciliationDetailPanelContent({
                               onClick={() =>
                                 void handleOpenBodegaDocuments([rec.receiptId])
                               }
-                              className="inline-flex items-center gap-0.5 rounded border border-theme-border bg-theme-bg px-1.5 py-0.5 text-[10px] font-semibold text-theme-accent hover:bg-theme-surface-hover"
+                              className="inline-flex items-center gap-0.5 rounded border border-theme-border bg-theme-bg px-1.5 py-0.5 text-[10px] font-semibold text-theme-accent"
                             >
                               <FileText className="h-2.5 w-2.5" />
                               PDF
                             </button>
                           ) : (
-                            <span className="text-[10px] text-theme-text-muted">
-                              —
-                            </span>
+                            '—'
                           )}
                         </td>
                       </tr>
                     ))}
                   </tbody>
-                  {entry.receipts.length > 1 && (
-                    <tfoot>
-                      <tr className="border-t border-theme-border bg-slate-50/90 text-[11px] font-bold text-theme-text dark:bg-slate-900/50">
-                        <td colSpan={4} className="px-2.5 py-1.5">
-                          Total consolidado atribuible ({entry.receipts.length}{' '}
-                          recepciones sin duplicar OC)
-                        </td>
-                        <td className="px-2 py-1.5 text-right tabular-nums">
-                          {formatClp(entry.monetary.receivedNetAmountExact)}
-                        </td>
-                        <td className="px-2.5 py-1.5 text-right tabular-nums">
-                          {formatClp(entry.monetary.receivedGrossAmountClp)}
-                        </td>
-                        <td />
-                      </tr>
-                    </tfoot>
-                  )}
                 </table>
               </div>
             )}
-          </section>
+          </CollapsibleDetailSection>
+
+          {/* SECCIÓN 7: HISTORIAL Y AUDITORÍA */}
+          <CollapsibleDetailSection
+            title="Historial y auditoría"
+            defaultOpen={false}
+          >
+            <div className="space-y-2 text-[11px] text-theme-text-muted">
+              <div className="grid grid-cols-2 gap-2 rounded border border-theme-border bg-theme-surface px-3 py-2">
+                <CompactMeta
+                  label="Estado validación CxP"
+                  value={effectiveFinancial?.cxpValidationStatus ?? 'Sin incorporar'}
+                />
+                <CompactMeta
+                  label="Validada el"
+                  value={
+                    effectiveFinancial?.cxpValidatedAt
+                      ? formatCivilDate(effectiveFinancial.cxpValidatedAt.slice(0, 10))
+                      : '—'
+                  }
+                />
+              </div>
+
+              {effectiveFinancial?.cxpInvoiceId &&
+                effectiveFinancial.cxpValidationStatus === 'VALIDATED' && (
+                  <div className="rounded border border-theme-border bg-theme-surface px-3 py-2 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        Reapertura administrativa (requiere 0 pagos activos)
+                      </span>
+                      {!isReopeningValidation && (
+                        <button
+                          type="button"
+                          disabled={
+                            effectiveFinancial.financialBalance
+                              .activePaymentsCount > 0
+                          }
+                          onClick={handleStartReopenValidation}
+                          className="rounded border border-amber-500/40 px-2 py-0.5 text-[11px] font-semibold text-amber-700 disabled:opacity-45 dark:text-amber-300"
+                        >
+                          Reabrir validación
+                        </button>
+                      )}
+                    </div>
+                    {isReopeningValidation && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={reopenReason}
+                          onChange={e => setReopenReason(e.target.value)}
+                          placeholder="Motivo de reapertura"
+                          className={cn(erpInputClass, 'h-7 flex-1 text-xs')}
+                        />
+                        <button
+                          type="button"
+                          disabled={isSubmittingReopen}
+                          onClick={() => void handleConfirmReopenValidation()}
+                          className="rounded bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white"
+                        >
+                          Confirmar
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSubmittingReopen}
+                          onClick={handleCancelReopenValidation}
+                          className="rounded border border-theme-border px-2 py-1 text-[11px]"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    )}
+                    {reopenError && (
+                      <p className="text-red-600 dark:text-red-400">
+                        {reopenError}
+                      </p>
+                    )}
+                  </div>
+                )}
+            </div>
+          </CollapsibleDetailSection>
+
+          {/* SECCIÓN 8: INCIDENCIAS INFORMATIVAS */}
+          {(() => {
+            const infoAlerts = alerts.filter(a => a.tone !== 'amber')
+            if (infoAlerts.length === 0) return null
+            return (
+              <CollapsibleDetailSection
+                title="Incidencias informativas"
+                count={infoAlerts.length}
+                defaultOpen={false}
+              >
+                <div className="space-y-1.5">
+                  {infoAlerts.map(alert => (
+                    <div
+                      key={alert.id}
+                      className="rounded border border-theme-border bg-theme-surface px-2.5 py-1.5 text-[11px]"
+                    >
+                      <span className="font-semibold text-theme-text">
+                        {alert.title}:
+                      </span>{' '}
+                      <span className="text-theme-text-muted">
+                        {alert.description}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </CollapsibleDetailSection>
+            )
+          })()}
         </div>
 
         {viewer && (

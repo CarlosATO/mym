@@ -1930,6 +1930,149 @@ export async function cancelCxpPaymentSchedules(input: {
   }
 }
 
+async function enrichPaymentHistoriesWithBatchMeta(
+  admin: ReturnType<typeof storageAdminClient>,
+  histories: Record<string, InvoicePaymentsHistory>,
+): Promise<void> {
+  const paymentIds: string[] = []
+  for (const h of Object.values(histories)) {
+    for (const p of h.payments ?? []) {
+      if (p.id) paymentIds.push(p.id)
+    }
+  }
+  if (paymentIds.length === 0) return
+
+  const { data: metaRows } = await admin
+    .schema('cuentas_por_pagar')
+    .from('invoice_payments')
+    .select(
+      'id, payment_batch_id, origin_account_id, payment_method, bank_reference, voucher_storage_path, voucher_file_name',
+    )
+    .eq('company_id', CAYLO)
+    .in('id', paymentIds)
+
+  if (!Array.isArray(metaRows) || metaRows.length === 0) return
+
+  const batchIds = Array.from(
+    new Set(
+      metaRows
+        .map(r => r.payment_batch_id as string | null)
+        .filter((id): id is string => Boolean(id)),
+    ),
+  )
+  const accountIds = Array.from(
+    new Set(
+      metaRows
+        .map(r => r.origin_account_id as string | null)
+        .filter((id): id is string => Boolean(id)),
+    ),
+  )
+
+  const [batchesRes, accountsRes] = await Promise.all([
+    batchIds.length > 0
+      ? admin
+          .schema('cuentas_por_pagar')
+          .from('payment_batches')
+          .select('id, total_amount')
+          .eq('company_id', CAYLO)
+          .in('id', batchIds)
+      : Promise.resolve({ data: [] as Array<{ id: string; total_amount: number | string }> }),
+    accountIds.length > 0
+      ? admin
+          .schema('cuentas_por_pagar')
+          .from('payment_origin_accounts')
+          .select('id, name')
+          .eq('company_id', CAYLO)
+          .in('id', accountIds)
+      : Promise.resolve({ data: [] as Array<{ id: string; name: string }> }),
+  ])
+
+  const batchTotalById = new Map<string, number>()
+  for (const b of (batchesRes.data ?? []) as Array<{
+    id: string
+    total_amount: number | string
+  }>) {
+    batchTotalById.set(b.id, Number(b.total_amount))
+  }
+
+  const accountNameById = new Map<string, string>()
+  for (const a of (accountsRes.data ?? []) as Array<{ id: string; name: string }>) {
+    accountNameById.set(a.id, a.name)
+  }
+
+  const metaByPaymentId = new Map<
+    string,
+    {
+      payment_batch_id: string | null
+      batch_total_amount: number | null
+      origin_account_id: string | null
+      origin_account_name: string | null
+      payment_method: string | null
+      bank_reference: string | null
+      voucher_storage_path: string | null
+      voucher_file_name: string | null
+    }
+  >()
+
+  for (const row of metaRows as Array<{
+    id: string
+    payment_batch_id: string | null
+    origin_account_id: string | null
+    payment_method: string | null
+    bank_reference: string | null
+    voucher_storage_path: string | null
+    voucher_file_name: string | null
+  }>) {
+    metaByPaymentId.set(row.id, {
+      payment_batch_id: row.payment_batch_id,
+      batch_total_amount: row.payment_batch_id
+        ? (batchTotalById.get(row.payment_batch_id) ?? null)
+        : null,
+      origin_account_id: row.origin_account_id,
+      origin_account_name: row.origin_account_id
+        ? (accountNameById.get(row.origin_account_id) ?? null)
+        : null,
+      payment_method: row.payment_method,
+      bank_reference: row.bank_reference,
+      voucher_storage_path: row.voucher_storage_path,
+      voucher_file_name: row.voucher_file_name,
+    })
+  }
+
+  for (const history of Object.values(histories)) {
+    history.payments = history.payments.map(p => {
+      const meta = metaByPaymentId.get(p.id)
+      return meta ? { ...p, ...meta } : p
+    })
+  }
+}
+
+export async function getCxpPaymentVoucherSignedUrl(
+  voucherPath: string,
+): Promise<{ url: string } | { error: string }> {
+  try {
+    await verifyCxpCayloUserAccess()
+    const cleanPath = String(voucherPath ?? '').trim()
+    if (!cleanPath.startsWith(`${CAYLO}/payment-vouchers/`) || cleanPath.includes('..')) {
+      return { error: 'Ruta de comprobante no autorizada.' }
+    }
+    const { data, error } = await storageAdminClient()
+      .storage.from(SERVICE_DOCUMENT_BUCKET)
+      .createSignedUrl(cleanPath, 300)
+    if (error || !data?.signedUrl) {
+      return { error: 'No se pudo generar el enlace del comprobante.' }
+    }
+    return { url: data.signedUrl }
+  } catch (error) {
+    return {
+      error:
+        error instanceof Error
+          ? error.message
+          : 'No se pudo abrir el comprobante.',
+    }
+  }
+}
+
 async function verifyCxpCayloUserAccess() {
   const supabase = await createClient()
   const {
@@ -2085,6 +2228,7 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
           }
         }
       }
+      await enrichPaymentHistoriesWithBatchMeta(admin, cxpPaymentsByInvoiceId)
     }
 
     const financialView = buildBsaleBodegaFinancialReconciliationView({
@@ -2132,9 +2276,14 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
             res: await getInvoicePayments(invoiceId),
           })),
         )
+        const extraMap: Record<string, InvoicePaymentsHistory> = {}
         for (const item of extraPayments) {
-          if (item.res.ok) cxpPaymentsByInvoiceId[item.invoiceId] = item.res.data
+          if (item.res.ok) {
+            extraMap[item.invoiceId] = item.res.data
+            cxpPaymentsByInvoiceId[item.invoiceId] = item.res.data
+          }
         }
+        await enrichPaymentHistoriesWithBatchMeta(admin, extraMap)
       }
 
       const alreadyRenderedInvoiceIds = new Set(

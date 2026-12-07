@@ -291,6 +291,7 @@ export interface InvoicePaymentRecord {
   reference: string | null
   operation_id: string
   payment_batch_id?: string | null
+  batch_total_amount?: number | null
   origin_account_id?: string | null
   origin_account_name?: string | null
   payment_method?: CxpPaymentMethod | string | null
