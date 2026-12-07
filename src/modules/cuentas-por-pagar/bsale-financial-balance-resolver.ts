@@ -1013,13 +1013,13 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
       entry.category === 'AMBIGUOUS_DOCUMENT_IDENTITY'
 
     // Verificar si la factura tiene su saldo acreditado de manera inequívoca en Cuentas por Pagar
+    // Durante marcha blanca (CxP-10.3), las discrepancias monetarias o de recepción se muestran
+    // como advertencias pero no desactivan una obligación ya validada/reconocida.
     const isValidatedInCxp =
       cxpSummary?.validation_status === 'VALIDATED' &&
       cxpSummary.prior_payment_status !== 'UNREVIEWED' &&
       cxpSummary.total_amount !== null &&
-      Number(cxpSummary.total_amount) > 0 &&
-      !hasUnresolvedMonetaryDiscrepancy &&
-      cxpSummary.discrepancy_status !== 'UNRESOLVED'
+      Number(cxpSummary.total_amount) > 0
 
     const paymentsHistoryRecord =
       cxpInvoiceId && cxpPaymentsByInvoiceId[cxpInvoiceId]
@@ -1299,12 +1299,16 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
     }
 
     // Construir bloqueos reales de pago en orden de prioridad.
-    // Las facturas históricas pendientes en Excel (Vía 1) y servicios conservan su excepción autorizada de recepción.
+    // CxP-10.3 (marcha blanca): las obligaciones reconocidas (VALIDADAS en CxP) y las históricas
+    // pendientes acreditadas en Excel mantienen visibles sus advertencias de discrepancia/recepción,
+    // pero dichas discrepancias no bloquean pagos individuales, agrupados ni abonos.
     const reasons: string[] = []
     let primaryReasonCode: PaymentBlockReasonCode = 'NONE'
     const isDirectPayableHistoricalPending =
       financialBalance.accreditationStatus === 'HISTORICAL_EXCEL_PENDING' &&
       (financialBalance.currentBalanceClp ?? 0) > 0
+    const isRecognizedOrHistoricalPayable =
+      isValidatedInCxp || isDirectPayableHistoricalPending
     const isServiceExpense = cxpCandidate?.purchase_type === 'SERVICES'
 
     if (hasPendingDocumentaryLink) {
@@ -1319,11 +1323,11 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
     }
 
     if (hasUnresolvedMonetaryDiscrepancy) {
-      if (primaryReasonCode === 'NONE') {
+      if (primaryReasonCode === 'NONE' && !isRecognizedOrHistoricalPayable) {
         primaryReasonCode = 'UNRESOLVED_MONETARY_DISCREPANCY'
       }
       reasons.push(
-        `Diferencia monetaria no resuelta entre SII y Bodega (${
+        `Diferencia monetaria entre SII y Bodega (${
           (entry.monetary.differenceClp ?? 0) > 0 ? '+' : ''
         }${(entry.monetary.differenceClp ?? 0).toLocaleString('es-CL')} CLP).`,
       )
@@ -1337,7 +1341,7 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
           'Factura histórica autorizada sin recepción previa en Bodega.',
         )
       } else {
-        if (primaryReasonCode === 'NONE') {
+        if (primaryReasonCode === 'NONE' && !isRecognizedOrHistoricalPayable) {
           primaryReasonCode = 'NO_WAREHOUSE_RECEIPT'
         }
         reasons.push('Factura SII sin recepción vinculada en Bodega.')
@@ -1345,7 +1349,7 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
     }
 
     if (hasUnresolvedDateOrReceiptDiscrepancy && !hasNoWarehouseReceipt) {
-      if (primaryReasonCode === 'NONE') {
+      if (primaryReasonCode === 'NONE' && !isRecognizedOrHistoricalPayable) {
         primaryReasonCode = 'UNRESOLVED_DATE_OR_RECEIPT_DISCREPANCY'
       }
       if (entry.dates.hasInconsistentReceiptDates) {
