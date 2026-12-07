@@ -24,6 +24,7 @@ import {
   getCxpBsaleDocumentSignedUrl,
   getCxpWarehouseReceiptDocuments,
   getCxpWarehouseReceiptDocumentSignedUrl,
+  recognizeBsaleServiceInvoice,
   reopenInvoiceValidation,
   reverseInvoicePayment,
   setInvoiceDueDate,
@@ -52,6 +53,7 @@ import {
   type BsaleBadgeTone,
 } from './bsale-reconciliation-view-model'
 import { InvoicePaymentForm } from './invoice-payment-form'
+import { QuickSupplierModal } from './quick-supplier-modal'
 import { formatClp, formatRut } from './validation-rules'
 
 function createClientOperationUuid(): string {
@@ -227,6 +229,20 @@ function BsaleReconciliationDetailPanelContent({
     tone: 'emerald' | 'red'
     message: string
   } | null>(null)
+  const [showServiceForm, setShowServiceForm] = useState(false)
+  const [serviceDescription, setServiceDescription] = useState('')
+  const [serviceDueDate, setServiceDueDate] = useState(
+    financial?.dueDateInfo.dueDate ??
+      financial?.dueDateInfo.suggestedDueDate ??
+      '',
+  )
+  const [confirmServiceDelivered, setConfirmServiceDelivered] = useState(false)
+  const [confirmUnpaid, setConfirmUnpaid] = useState(false)
+  const [isRecognizingService, setIsRecognizingService] = useState(false)
+  const [serviceError, setServiceError] = useState<string | null>(null)
+  const [serviceSupplierMissing, setServiceSupplierMissing] = useState(false)
+  const [quickSupplierOpen, setQuickSupplierOpen] = useState(false)
+  const serviceRecognitionInFlightRef = useRef(false)
 
   const handlePaymentRegistered = useCallback(
     ({
@@ -358,6 +374,187 @@ function BsaleReconciliationDetailPanelContent({
     () => buildDocumentaryAlertsForEntry(entry),
     [entry],
   )
+
+  const isEligibleForServiceRecognition = useMemo(() => {
+    if (entry.bsaleDocumentId === null) return false
+    if (entry.codeSii !== '33' && entry.codeSii !== '34') return false
+    if (entry.receptionStatus !== 'NO_RECEIPT') return false
+    if (entry.receiptCount > 0) return false
+    if (effectiveFinancial?.cxpInvoiceId) return false
+    if (effectiveFinancial?.financialBalance.isBalanceAccredited) return false
+    const status = effectiveFinancial?.financialBalance.accreditationStatus
+    if (
+      status === 'HISTORICAL_EXCEL_PENDING' ||
+      status === 'HISTORICAL_EXCEL_PAID'
+    ) {
+      return false
+    }
+    if ((effectiveFinancial?.financialBalance.paymentsHistory.length ?? 0) > 0) {
+      return false
+    }
+    if ((entry.monetary.siiTotalAmountClp ?? 0) <= 0) return false
+    if (!entry.siiStatus || entry.siiStatus.length === 0) return false
+    const normalizedStatuses = entry.siiStatus.map(s => s.trim().toUpperCase())
+    if (
+      !normalizedStatuses.includes('ERM') ||
+      !normalizedStatuses.every(s => s === 'ERM' || s === 'ACD')
+    ) {
+      return false
+    }
+    return true
+  }, [entry, effectiveFinancial])
+
+  const handleOpenServiceForm = useCallback(() => {
+    setServiceDescription('')
+    setServiceDueDate(
+      effectiveFinancial?.dueDateInfo.dueDate ??
+        effectiveFinancial?.dueDateInfo.suggestedDueDate ??
+        '',
+    )
+    setConfirmServiceDelivered(false)
+    setConfirmUnpaid(false)
+    setServiceError(null)
+    setServiceSupplierMissing(false)
+    setShowServiceForm(true)
+  }, [effectiveFinancial])
+
+  const handleCancelServiceForm = useCallback(() => {
+    if (isRecognizingService) return
+    setShowServiceForm(false)
+    setServiceError(null)
+    setServiceSupplierMissing(false)
+  }, [isRecognizingService])
+
+  const handleSubmitServiceRecognition = useCallback(async () => {
+    if (
+      isRecognizingService ||
+      serviceRecognitionInFlightRef.current ||
+      entry.bsaleDocumentId === null
+    ) {
+      return
+    }
+    const trimmedDesc = serviceDescription.trim()
+    if (trimmedDesc.length < 3 || trimmedDesc.length > 500) {
+      setServiceError(
+        'Ingresa una descripción breve del servicio (entre 3 y 500 caracteres).',
+      )
+      return
+    }
+    if (!serviceDueDate) {
+      setServiceError('Ingresa la fecha de vencimiento.')
+      return
+    }
+    if (!confirmServiceDelivered || !confirmUnpaid) {
+      setServiceError(
+        'Debes confirmar que el servicio fue prestado y que el monto reconocido está pendiente de pago.',
+      )
+      return
+    }
+
+    serviceRecognitionInFlightRef.current = true
+    setIsRecognizingService(true)
+    setServiceError(null)
+    setServiceSupplierMissing(false)
+
+    try {
+      const result = await recognizeBsaleServiceInvoice({
+        bsaleDocumentId: entry.bsaleDocumentId,
+        serviceDescription: trimmedDesc,
+        dueDate: serviceDueDate,
+        confirmServiceDelivered,
+        confirmUnpaid,
+      })
+
+      if (!result.ok) {
+        setServiceError(result.error)
+        if (result.code === 'SUPPLIER_NOT_FOUND') {
+          setServiceSupplierMissing(true)
+          setQuickSupplierOpen(true)
+        }
+        return
+      }
+
+      const { invoiceId: resolvedId, dueDate: resolvedDueDate, balance } =
+        result.data
+      setDueDateDraft(resolvedDueDate)
+      setShowServiceForm(false)
+      setLocalFinancial(prev => {
+        if (!prev) return prev
+        const totalClp = Math.round(
+          Number(balance.total_amount ?? entry.monetary.siiTotalAmountClp ?? 0),
+        )
+        const ncClp = Math.round(Number(balance.credit_note_amount_clp ?? 0))
+        const currentClp = Math.round(
+          Number(balance.current_balance ?? Math.max(totalClp - ncClp, 0)),
+        )
+        const initialClp = Math.round(
+          Number(balance.initial_balance ?? Math.max(totalClp - ncClp, 0)),
+        )
+        const totalPaidClp = Math.round(Number(balance.total_paid_amount ?? 0))
+        const isFullyPaid = Boolean(balance.is_fully_paid) || currentClp === 0
+        return {
+          ...prev,
+          cxpInvoiceId: resolvedId,
+          cxpValidationStatus: 'VALIDATED',
+          dueDateInfo: {
+            ...prev.dueDateInfo,
+            dueDate: resolvedDueDate,
+            source: 'SAVED',
+            canEditDueDate: true,
+          },
+          financialBalance: {
+            ...prev.financialBalance,
+            accreditationStatus: isFullyPaid
+              ? 'ACCREDITED_PAID'
+              : totalPaidClp > 0
+                ? 'ACCREDITED_PARTIAL_BALANCE'
+                : 'ACCREDITED_OPEN_BALANCE',
+            accreditationLabel: isFullyPaid
+              ? 'Pagada · Saldo $0'
+              : totalPaidClp > 0
+                ? 'Saldo con abonos'
+                : 'Saldo acreditado',
+            accreditationDetail: 'Servicio reconocido desde Bsale · Validada',
+            isBalanceAccredited: true,
+            accreditedTotalAmountClp: totalClp,
+            creditNoteAmountClp: ncClp,
+            initialBalanceClp: initialClp,
+            priorPaidAmountClp: Math.round(
+              Number(balance.prior_paid_amount ?? 0),
+            ),
+            modulePaidAmountClp: Math.round(
+              Number(balance.module_paid_amount ?? 0),
+            ),
+            totalPaidAmountClp: totalPaidClp,
+            currentBalanceClp: currentClp,
+            isFullyPaid,
+            canRegisterPayment: Boolean(balance.can_register_payment ?? !isFullyPaid),
+          },
+        }
+      })
+      onFinancialUpdated?.()
+      router.refresh()
+    } catch (err) {
+      setServiceError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo reconocer la factura de servicio.',
+      )
+    } finally {
+      serviceRecognitionInFlightRef.current = false
+      setIsRecognizingService(false)
+    }
+  }, [
+    confirmServiceDelivered,
+    confirmUnpaid,
+    entry.bsaleDocumentId,
+    entry.monetary.siiTotalAmountClp,
+    isRecognizingService,
+    onFinancialUpdated,
+    router,
+    serviceDescription,
+    serviceDueDate,
+  ])
 
   const handleStartReversal = useCallback((paymentId: string) => {
     setReversingPaymentId(paymentId)
@@ -1539,6 +1736,210 @@ function BsaleReconciliationDetailPanelContent({
                   </div>
                 </div>
 
+                {isEligibleForServiceRecognition && !showServiceForm && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-sky-500/25 bg-sky-500/10 px-3 py-2">
+                    <p className="text-[11px] leading-snug text-sky-900 dark:text-sky-200">
+                      DTE sin recepción en Bodega. Si corresponde a un servicio,
+                      puedes incorporarlo directo a Por pagar.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleOpenServiceForm}
+                      className="shrink-0 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-700"
+                    >
+                      Reconocer como servicio
+                    </button>
+                  </div>
+                )}
+
+                {isEligibleForServiceRecognition && showServiceForm && (
+                  <div className="space-y-3 rounded-lg border border-sky-500/30 bg-theme-surface p-3 shadow-sm">
+                    <div className="flex items-center justify-between gap-2 border-b border-theme-border pb-2">
+                      <span className="text-xs font-bold text-theme-text">
+                        Reconocer factura como servicio
+                      </span>
+                      <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                        Solo lectura Bsale
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 rounded-md border border-theme-border bg-theme-bg/60 p-2.5 text-[11px]">
+                      <div>
+                        <span className="block text-[10px] font-semibold uppercase tracking-wider text-theme-text-muted">
+                          Proveedor
+                        </span>
+                        <span className="font-semibold text-theme-text">
+                          {entry.bsaleSupplierName ||
+                            entry.bodegaSupplierName ||
+                            'Sin nombre'}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] font-semibold uppercase tracking-wider text-theme-text-muted">
+                          RUT
+                        </span>
+                        <span className="font-mono text-theme-text">
+                          {entry.issuerRutNormalized
+                            ? formatRut(entry.issuerRutNormalized)
+                            : '—'}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] font-semibold uppercase tracking-wider text-theme-text-muted">
+                          Documento / Folio
+                        </span>
+                        <span className="font-medium text-theme-text">
+                          DTE {entry.codeSii} · {entry.documentFolio ?? '—'}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] font-semibold uppercase tracking-wider text-theme-text-muted">
+                          Emisión
+                        </span>
+                        <span className="text-theme-text">
+                          {entry.dates.siiEmissionDate
+                            ? formatCivilDate(entry.dates.siiEmissionDate)
+                            : '—'}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] font-semibold uppercase tracking-wider text-theme-text-muted">
+                          Neto / Exento / IVA
+                        </span>
+                        <span className="tabular-nums text-theme-text">
+                          {formatClp(
+                            (entry.monetary.siiNetAmount ?? 0) +
+                              (entry.monetary.siiExemptAmount ?? 0),
+                          )}{' '}
+                          + IVA {formatClp(entry.monetary.siiTaxAmount ?? 0)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] font-semibold uppercase tracking-wider text-theme-text-muted">
+                          Total Bsale
+                        </span>
+                        <span className="font-bold tabular-nums text-theme-text">
+                          {formatClp(entry.monetary.siiTotalAmountClp ?? 0)}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="cxp-bsale-service-desc"
+                        className="mb-1 block text-xs font-medium text-theme-text"
+                      >
+                        Descripción breve del servicio
+                      </label>
+                      <input
+                        id="cxp-bsale-service-desc"
+                        type="text"
+                        value={serviceDescription}
+                        onChange={e => setServiceDescription(e.target.value)}
+                        maxLength={500}
+                        placeholder="Ej. Servicio de flete, mantención, asesoría mensual..."
+                        disabled={isRecognizingService}
+                        className={erpInputClass}
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="cxp-bsale-service-due-date"
+                        className="mb-1 block text-xs font-medium text-theme-text"
+                      >
+                        Fecha de vencimiento
+                      </label>
+                      <input
+                        id="cxp-bsale-service-due-date"
+                        type="date"
+                        value={serviceDueDate}
+                        onChange={e => setServiceDueDate(e.target.value)}
+                        disabled={isRecognizingService}
+                        className={erpInputClass}
+                      />
+                      {!effectiveFinancial?.dueDateInfo.dueDate &&
+                        !effectiveFinancial?.dueDateInfo.suggestedDueDate && (
+                          <p className="mt-1 text-[10px] text-amber-700 dark:text-amber-300">
+                            No hay fecha de vencimiento registrada; ingrésala
+                            manualmente antes de reconocer.
+                          </p>
+                        )}
+                    </div>
+
+                    <div className="space-y-1.5 rounded-md border border-theme-border bg-theme-bg/40 p-2.5 text-xs">
+                      <label className="flex cursor-pointer items-start gap-2">
+                        <input
+                          type="checkbox"
+                          checked={confirmServiceDelivered}
+                          onChange={e =>
+                            setConfirmServiceDelivered(e.target.checked)
+                          }
+                          disabled={isRecognizingService}
+                          className="mt-0.5 h-3.5 w-3.5 rounded border-theme-border"
+                        />
+                        <span className="text-[11px] leading-snug text-theme-text">
+                          Confirmo que el servicio fue efectivamente prestado.
+                        </span>
+                      </label>
+                      <label className="flex cursor-pointer items-start gap-2">
+                        <input
+                          type="checkbox"
+                          checked={confirmUnpaid}
+                          onChange={e => setConfirmUnpaid(e.target.checked)}
+                          disabled={isRecognizingService}
+                          className="mt-0.5 h-3.5 w-3.5 rounded border-theme-border"
+                        />
+                        <span className="text-[11px] leading-snug text-theme-text">
+                          Confirmo que el monto reconocido está pendiente de
+                          pago (sin pagos previos).
+                        </span>
+                      </label>
+                    </div>
+
+                    {serviceError && (
+                      <div className="space-y-1.5 rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-2 text-xs text-red-700 dark:text-red-300">
+                        <p>{serviceError}</p>
+                        {serviceSupplierMissing && (
+                          <button
+                            type="button"
+                            onClick={() => setQuickSupplierOpen(true)}
+                            className="inline-flex items-center rounded border border-red-500/40 bg-red-500/10 px-2 py-1 text-[11px] font-semibold text-red-800 hover:bg-red-500/20 dark:text-red-200"
+                          >
+                            Crear proveedor en QuickSupplierModal
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleCancelServiceForm}
+                        disabled={isRecognizingService}
+                        className="rounded-md border border-theme-border px-3 py-1.5 text-xs font-medium text-theme-text hover:bg-theme-bg disabled:opacity-50"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleSubmitServiceRecognition}
+                        disabled={
+                          isRecognizingService ||
+                          !confirmServiceDelivered ||
+                          !confirmUnpaid
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {isRecognizingService && (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        )}
+                        Reconocer servicio
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {/* Conservar historial de pagos y reversas aun cuando la factura esté en PENDING / UNREVIEWED */}
                 {effectiveFinancial &&
                   effectiveFinancial.financialBalance.paymentsHistory.length >
@@ -2196,6 +2597,16 @@ function BsaleReconciliationDetailPanelContent({
             onClose={() => setViewer(null)}
           />
         )}
+
+        <QuickSupplierModal
+          open={quickSupplierOpen}
+          onClose={() => setQuickSupplierOpen(false)}
+          onCreated={() => {
+            setQuickSupplierOpen(false)
+            setServiceSupplierMissing(false)
+            setServiceError(null)
+          }}
+        />
       </aside>
     </div>
   )

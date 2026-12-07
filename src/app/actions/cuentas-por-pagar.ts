@@ -16,6 +16,7 @@ import type {
   GetInvoicePaymentsResult,
   InvoiceDetail,
   InvoiceInboxSummary,
+  InvoicePaymentBalanceSummary,
   InboxDocument,
   ReceiptDocumentSignedLink,
   ReceiptInvoiceCandidate,
@@ -734,6 +735,118 @@ export async function createServiceInvoice(
     return {
       ok: false,
       error: error instanceof Error ? error.message : 'No se pudo registrar la factura de servicio.',
+    }
+  }
+}
+
+export async function recognizeBsaleServiceInvoice(input: {
+  bsaleDocumentId: number
+  serviceDescription: string
+  dueDate: string
+  confirmServiceDelivered: boolean
+  confirmUnpaid: boolean
+}): Promise<
+  | {
+      ok: true
+      data: {
+        invoiceId: string
+        dueDate: string
+        balance: InvoicePaymentBalanceSummary
+      }
+    }
+  | { ok: false; code?: 'SUPPLIER_NOT_FOUND' | 'ERROR'; error: string }
+> {
+  const bsaleDocumentId = Number(input?.bsaleDocumentId)
+  const serviceDescription = String(input?.serviceDescription ?? '').trim()
+  const dueDate = String(input?.dueDate ?? '').trim()
+
+  if (!Number.isSafeInteger(bsaleDocumentId) || bsaleDocumentId <= 0) {
+    return { ok: false, code: 'ERROR', error: 'Documento Bsale inválido.' }
+  }
+  if (serviceDescription.length < 3) {
+    return {
+      ok: false,
+      code: 'ERROR',
+      error: 'La descripción breve del servicio es obligatoria (mínimo 3 caracteres).',
+    }
+  }
+  if (!CIVIL_DATE_RE.test(dueDate)) {
+    return {
+      ok: false,
+      code: 'ERROR',
+      error: 'Debe ingresar una fecha de vencimiento válida (AAAA-MM-DD).',
+    }
+  }
+  if (!input?.confirmServiceDelivered) {
+    return {
+      ok: false,
+      code: 'ERROR',
+      error: 'Debe confirmar que el servicio fue prestado.',
+    }
+  }
+  if (!input?.confirmUnpaid) {
+    return {
+      ok: false,
+      code: 'ERROR',
+      error: 'Debe confirmar que el monto reconocido está pendiente de pago.',
+    }
+  }
+
+  try {
+    const db = await authorizedClient()
+    const { data, error } = await db.rpc('cxp_recognize_bsale_service_invoice', {
+      p_bsale_document_id: bsaleDocumentId,
+      p_service_description: serviceDescription,
+      p_due_date: dueDate,
+      p_confirm_service_delivered: true,
+      p_confirm_unpaid: true,
+    })
+
+    if (error || !data || typeof data !== 'object') {
+      const msg = extractSafeRpcError(
+        error ?? {},
+        'No se pudo reconocer la factura como servicio.',
+      )
+      const isSupplierMissing =
+        msg.includes('SUPPLIER_NOT_FOUND') ||
+        msg.toLowerCase().includes('no existe un proveedor activo con rut')
+      return {
+        ok: false,
+        code: isSupplierMissing ? 'SUPPLIER_NOT_FOUND' : 'ERROR',
+        error: msg.replace(/^SUPPLIER_NOT_FOUND:\s*/i, ''),
+      }
+    }
+
+    const row = data as {
+      invoice_id?: string
+      due_date?: string
+      balance?: InvoicePaymentBalanceSummary
+    }
+    if (!row.invoice_id || !row.balance) {
+      return {
+        ok: false,
+        code: 'ERROR',
+        error: 'Respuesta incompleta al reconocer la factura de servicio.',
+      }
+    }
+
+    revalidatePath('/dashboard/cuentas-por-pagar')
+    return {
+      ok: true,
+      data: {
+        invoiceId: row.invoice_id,
+        dueDate: row.due_date ?? dueDate,
+        balance: row.balance,
+      },
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'ERROR',
+      error:
+        error instanceof Error
+          ? error.message
+          : 'No se pudo reconocer la factura como servicio.',
     }
   }
 }
