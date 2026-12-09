@@ -806,7 +806,7 @@ export function InvoiceInbox({
   }, [isTriggeringSync, router])
 
   return (
-    <div className="flex w-full flex-col gap-2 md:h-[calc(100vh-5.75rem)]">
+    <div className="flex w-full flex-col gap-1.5 md:h-[calc(100vh-5.75rem)]">
       {/* Encabezado compacto */}
       <header className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-theme-border pb-1.5">
         <div className="flex flex-wrap items-baseline gap-2 min-w-0">
@@ -899,113 +899,94 @@ export function InvoiceInbox({
         </div>
       </header>
 
-      {/* Franja horizontal plana de indicadores financieros con procedencia */}
+      {/* Franja compacta informativa de referencia (no interactiva) */}
       <div
+        role="region"
         aria-label="Resumen financiero de cuentas por pagar"
-        className="shrink-0 grid grid-cols-1 divide-y divide-theme-border border border-theme-border bg-theme-surface sm:grid-cols-2 sm:divide-y-0 sm:divide-x lg:grid-cols-4"
+        className="shrink-0 grid grid-cols-1 divide-y divide-theme-border/60 rounded border border-theme-border/60 bg-theme-surface/50 sm:grid-cols-2 sm:divide-y-0 sm:divide-x lg:grid-cols-4"
       >
-        <button
-          type="button"
-          onClick={() => selectTab('TO_PAY')}
-          title="Deuda total reconocida (incluye Por pagar, Programados y Reconocidas sin recepción)."
-          className={cn(
-            'flex flex-col justify-center px-3 py-1.5 text-left transition-colors hover:bg-theme-surface-hover/60',
-            activeTab === 'TO_PAY' && 'bg-amber-500/[0.06]',
-          )}
-        >
-          <div className="flex items-baseline justify-between gap-2">
-            <span className="text-[10.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
-              Deuda reconocida ({financialSummary.recognizedDebtCount})
-            </span>
-            <span className="text-[14px] font-semibold tabular-nums text-amber-700 dark:text-amber-400">
-              {formatClp(financialSummary.recognizedDebtTotalClp)}
-            </span>
-          </div>
-          <p className="truncate text-[11px] tabular-nums text-theme-text-muted">
-            Por pagar: {formatClp(financialSummary.toPayTotalClp)} · Prog.:{' '}
-            {formatClp(financialSummary.scheduledTotalClp)} · Sin rec.:{' '}
-            {formatClp(financialSummary.siiNoReceiptRecognizedTotalClp)}
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => selectTab('SCHEDULED')}
-          title="Obligaciones con programación de pago total o parcial vigente."
-          className={cn(
-            'flex flex-col justify-center px-3 py-1.5 text-left transition-colors hover:bg-theme-surface-hover/60',
-            activeTab === 'SCHEDULED' && 'bg-sky-500/[0.06]',
-          )}
-        >
-          <div className="flex items-baseline justify-between gap-2">
-            <span className="text-[10.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
-              Programado ({financialSummary.scheduledCount})
-            </span>
-            <span className="text-[14px] font-semibold tabular-nums text-sky-700 dark:text-sky-400">
-              {formatClp(financialSummary.scheduledAmountTotalClp)}
-            </span>
-          </div>
-          <p className="truncate text-[11px] tabular-nums text-theme-text-muted">
-            Saldo: {formatClp(financialSummary.scheduledTotalClp)} · Sin prog.:{' '}
-            {formatClp(financialSummary.scheduledUnscheduledTotalClp)}
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => selectTab('SII_NO_RECEIPT')}
+        <div
           title="Facturas emitidas por SII sin recepción física o administrativa registrada (no pagadas ni programadas)."
-          className={cn(
-            'flex flex-col justify-center px-3 py-1.5 text-left transition-colors hover:bg-theme-surface-hover/60',
-            activeTab === 'SII_NO_RECEIPT' && 'bg-slate-500/[0.07]',
-          )}
+          className="flex flex-col justify-center gap-0.5 px-2.5 py-1 text-left"
         >
-          <div className="flex items-baseline justify-between gap-2">
-            <span className="text-[10.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
+          <div className="flex items-baseline justify-between gap-2 leading-tight">
+            <span className="text-[10px] font-medium uppercase tracking-wide text-theme-text-muted">
               Sin recepción ({financialSummary.siiNoReceiptCount})
             </span>
-            <span className="text-[14px] font-semibold tabular-nums text-theme-text">
+            <span className="text-[12px] font-semibold tabular-nums text-theme-text">
               {formatClp(financialSummary.siiNoReceiptTotalClp)}
             </span>
           </div>
-          <p className="truncate text-[11px] tabular-nums text-theme-text-muted">
+          <p className="truncate text-[10px] leading-tight tabular-nums text-theme-text-muted/90">
             Rec.: {formatClp(financialSummary.siiNoReceiptRecognizedTotalClp)} (
             {financialSummary.siiNoReceiptRecognizedCount}) · Sin clasif.:{' '}
             {formatClp(financialSummary.siiNoReceiptUnclassifiedTotalClp)} (
             {financialSummary.siiNoReceiptUnclassifiedCount})
           </p>
-        </button>
+        </div>
 
-        <button
-          type="button"
-          onClick={() => selectTab('PAID')}
-          title="Pagadas según Excel (saldo $0 histórico) y pagadas acreditadas en el ERP."
-          className={cn(
-            'flex flex-col justify-center px-3 py-1.5 text-left transition-colors hover:bg-theme-surface-hover/60',
-            activeTab === 'PAID' && 'bg-emerald-500/[0.06]',
-          )}
+        <div
+          title="Deuda total reconocida (incluye Por pagar, Programados y Reconocidas sin recepción)."
+          className="flex flex-col justify-center gap-0.5 px-2.5 py-1 text-left"
         >
-          <div className="flex items-baseline justify-between gap-2">
-            <span className="text-[10.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
-              Pagadas ({financialSummary.paidCount})
+          <div className="flex items-baseline justify-between gap-2 leading-tight">
+            <span className="text-[10px] font-medium uppercase tracking-wide text-theme-text-muted">
+              Deuda reconocida ({financialSummary.recognizedDebtCount})
             </span>
-            <span className="text-[14px] font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
-              $0
+            <span className="text-[12px] font-semibold tabular-nums text-amber-700/90 dark:text-amber-400/90">
+              {formatClp(financialSummary.recognizedDebtTotalClp)}
             </span>
           </div>
-          <p className="truncate text-[11px] tabular-nums text-theme-text-muted">
+          <p className="truncate text-[10px] leading-tight tabular-nums text-theme-text-muted/90">
+            Por pagar: {formatClp(financialSummary.toPayTotalClp)} · Prog.:{' '}
+            {formatClp(financialSummary.scheduledTotalClp)} · Sin rec.:{' '}
+            {formatClp(financialSummary.siiNoReceiptRecognizedTotalClp)}
+          </p>
+        </div>
+
+        <div
+          title="Obligaciones con programación de pago total o parcial vigente."
+          className="flex flex-col justify-center gap-0.5 px-2.5 py-1 text-left"
+        >
+          <div className="flex items-baseline justify-between gap-2 leading-tight">
+            <span className="text-[10px] font-medium uppercase tracking-wide text-theme-text-muted">
+              Programado ({financialSummary.scheduledCount})
+            </span>
+            <span className="text-[12px] font-semibold tabular-nums text-sky-700/90 dark:text-sky-400/90">
+              {formatClp(financialSummary.scheduledAmountTotalClp)}
+            </span>
+          </div>
+          <p className="truncate text-[10px] leading-tight tabular-nums text-theme-text-muted/90">
+            Saldo: {formatClp(financialSummary.scheduledTotalClp)} · Sin prog.:{' '}
+            {formatClp(financialSummary.scheduledUnscheduledTotalClp)}
+          </p>
+        </div>
+
+        <div
+          title="Pagadas según Excel (saldo $0 histórico) y pagadas acreditadas en el ERP."
+          className="flex flex-col justify-center gap-0.5 px-2.5 py-1 text-left"
+        >
+          <div className="flex items-baseline justify-between gap-2 leading-tight">
+            <span className="text-[10px] font-medium uppercase tracking-wide text-theme-text-muted">
+              Pagadas
+            </span>
+            <span className="text-[12px] font-semibold tabular-nums text-emerald-700/90 dark:text-emerald-400/90">
+              {financialSummary.paidCount} facturas
+            </span>
+          </div>
+          <p className="truncate text-[10px] leading-tight tabular-nums text-theme-text-muted/90">
             Excel: {financialSummary.historicalExcelPaidCount} (
             {financialCounts?.historicalExcelInformedDateCount ?? 0} inf. /{' '}
             {financialCounts?.historicalExcelAssumedDateCount ?? 0} asum.) · ERP:{' '}
             {financialSummary.accreditedPaidCount}
           </p>
-        </button>
+        </div>
       </div>
 
       {/* Contenedor principal de pestañas, filtros y grilla */}
       <section className="flex min-h-0 flex-1 flex-col overflow-hidden border border-theme-border bg-theme-surface">
         {/* Barra de pestañas horizontales y filtros principales */}
-        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-theme-border px-3">
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-theme-border bg-theme-surface-hover/50 px-3">
           <nav
             aria-label="Vistas de bandeja de facturas"
             className="flex items-center gap-0.5 overflow-x-auto"
@@ -1051,10 +1032,10 @@ export function InvoiceInbox({
                   type="button"
                   onClick={() => selectTab(tab.id)}
                   className={cn(
-                    '-mb-px inline-flex items-center gap-1.5 border-b-2 px-2.5 py-2 text-[12px] whitespace-nowrap transition-colors',
+                    '-mb-px inline-flex cursor-pointer items-center gap-1.5 border-b-2 px-3 py-1.5 text-[12px] whitespace-nowrap transition-colors',
                     isActive
-                      ? 'border-theme-accent font-semibold text-theme-text'
-                      : 'border-transparent font-medium text-theme-text-muted hover:text-theme-text',
+                      ? 'border-theme-accent bg-theme-surface font-semibold text-theme-text'
+                      : 'border-transparent font-medium text-theme-text-muted hover:bg-theme-surface/60 hover:text-theme-text',
                   )}
                 >
                   <span>{tab.label}</span>
