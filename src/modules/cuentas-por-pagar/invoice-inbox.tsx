@@ -60,6 +60,8 @@ import {
   filterBodegaIncidents,
   formatSignedClpDifference,
   getLatestReceiptReceivedDate,
+  hasRegisteredReception,
+  isHistoricalUnreconciledEntry,
   resolveFinancialInboxGroup,
   resolveMonetaryReconciliationBadge,
   resolvePendingBalanceClp,
@@ -74,7 +76,7 @@ import { formatClp, formatRut } from './validation-rules'
 
 const TABLE_PREFS_KEY = 'mym:cxp-bsale-reconciliation:table-v5'
 
-type InboxTabValue = FinancialPrimaryFilterValue | 'INCIDENTS'
+type InboxTabValue = FinancialPrimaryFilterValue
 
 const CXP_BSALE_COLUMNS: OperationalTableColumn[] = [
   {
@@ -421,8 +423,7 @@ export function InvoiceInbox({
     [siiInvoices, effectiveFinancialByKey],
   )
 
-  const financialPrimaryFilter: FinancialPrimaryFilterValue =
-    activeTab === 'INCIDENTS' ? 'ALL' : activeTab
+  const financialPrimaryFilter: FinancialPrimaryFilterValue = activeTab
 
   const paginated = useMemo(
     () =>
@@ -804,13 +805,6 @@ export function InvoiceInbox({
     }
   }, [isTriggeringSync, router])
 
-  const totalToPayCount =
-    financialSummary.historicalExcelPendingCount +
-    financialSummary.confirmedDebtCount
-  const totalToPayClp =
-    financialSummary.historicalExcelPendingTotalClp +
-    financialSummary.confirmedDebtTotalClp
-
   return (
     <div className="flex w-full flex-col gap-2 md:h-[calc(100vh-5.75rem)]">
       {/* Encabezado compacto */}
@@ -913,7 +907,7 @@ export function InvoiceInbox({
         <button
           type="button"
           onClick={() => selectTab('TO_PAY')}
-          title="Por pagar según Excel (columna K) y obligaciones validadas en el ERP."
+          title="Deuda total reconocida (incluye Por pagar, Programados y Reconocidas sin recepción)."
           className={cn(
             'flex flex-col justify-center px-3 py-1.5 text-left transition-colors hover:bg-theme-surface-hover/60',
             activeTab === 'TO_PAY' && 'bg-amber-500/[0.06]',
@@ -921,17 +915,64 @@ export function InvoiceInbox({
         >
           <div className="flex items-baseline justify-between gap-2">
             <span className="text-[10.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
-              Por pagar ({totalToPayCount})
+              Deuda reconocida ({financialSummary.recognizedDebtCount})
             </span>
             <span className="text-[14px] font-semibold tabular-nums text-amber-700 dark:text-amber-400">
-              {formatClp(totalToPayClp)}
+              {formatClp(financialSummary.recognizedDebtTotalClp)}
             </span>
           </div>
           <p className="truncate text-[11px] tabular-nums text-theme-text-muted">
-            Excel: {formatClp(financialSummary.historicalExcelPendingTotalClp)} (
-            {financialSummary.historicalExcelPendingCount}) · ERP:{' '}
-            {formatClp(financialSummary.confirmedDebtTotalClp)} (
-            {financialSummary.confirmedDebtCount})
+            Por pagar: {formatClp(financialSummary.toPayTotalClp)} · Prog.:{' '}
+            {formatClp(financialSummary.scheduledTotalClp)} · Sin rec.:{' '}
+            {formatClp(financialSummary.siiNoReceiptRecognizedTotalClp)}
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => selectTab('SCHEDULED')}
+          title="Obligaciones con programación de pago total o parcial vigente."
+          className={cn(
+            'flex flex-col justify-center px-3 py-1.5 text-left transition-colors hover:bg-theme-surface-hover/60',
+            activeTab === 'SCHEDULED' && 'bg-sky-500/[0.06]',
+          )}
+        >
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-[10.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
+              Programado ({financialSummary.scheduledCount})
+            </span>
+            <span className="text-[14px] font-semibold tabular-nums text-sky-700 dark:text-sky-400">
+              {formatClp(financialSummary.scheduledAmountTotalClp)}
+            </span>
+          </div>
+          <p className="truncate text-[11px] tabular-nums text-theme-text-muted">
+            Saldo: {formatClp(financialSummary.scheduledTotalClp)} · Sin prog.:{' '}
+            {formatClp(financialSummary.scheduledUnscheduledTotalClp)}
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => selectTab('SII_NO_RECEIPT')}
+          title="Facturas emitidas por SII sin recepción física o administrativa registrada (no pagadas ni programadas)."
+          className={cn(
+            'flex flex-col justify-center px-3 py-1.5 text-left transition-colors hover:bg-theme-surface-hover/60',
+            activeTab === 'SII_NO_RECEIPT' && 'bg-slate-500/[0.07]',
+          )}
+        >
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-[10.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
+              Sin recepción ({financialSummary.siiNoReceiptCount})
+            </span>
+            <span className="text-[14px] font-semibold tabular-nums text-theme-text">
+              {formatClp(financialSummary.siiNoReceiptTotalClp)}
+            </span>
+          </div>
+          <p className="truncate text-[11px] tabular-nums text-theme-text-muted">
+            Rec.: {formatClp(financialSummary.siiNoReceiptRecognizedTotalClp)} (
+            {financialSummary.siiNoReceiptRecognizedCount}) · Sin clasif.:{' '}
+            {formatClp(financialSummary.siiNoReceiptUnclassifiedTotalClp)} (
+            {financialSummary.siiNoReceiptUnclassifiedCount})
           </p>
         </button>
 
@@ -959,60 +1000,6 @@ export function InvoiceInbox({
             {financialSummary.accreditedPaidCount}
           </p>
         </button>
-
-        <button
-          type="button"
-          onClick={() => selectTab('UNCLASSIFIED')}
-          title="Documentos Bsale sin clasificación en Excel. No deben presumirse impagos."
-          className={cn(
-            'flex flex-col justify-center px-3 py-1.5 text-left transition-colors hover:bg-theme-surface-hover/60',
-            activeTab === 'UNCLASSIFIED' && 'bg-slate-500/[0.07]',
-          )}
-        >
-          <div className="flex items-baseline justify-between gap-2">
-            <span className="text-[10.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
-              Pendientes
-            </span>
-            <span className="text-[14px] font-semibold tabular-nums text-theme-text">
-              {financialSummary.unclassifiedCount}
-            </span>
-          </div>
-          <p className="truncate text-[11px] text-theme-text-muted">
-            Sin respaldo Excel · No presuntas impagas
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => selectTab('INCIDENTS')}
-          title="Recepciones de Bodega sin documento SII vinculado (FA sin par SII y Guías de Despacho)."
-          className={cn(
-            'flex flex-col justify-center px-3 py-1.5 text-left transition-colors hover:bg-theme-surface-hover/60',
-            activeTab === 'INCIDENTS' && 'bg-amber-500/[0.06]',
-          )}
-        >
-          <div className="flex items-baseline justify-between gap-2">
-            <span className="text-[10.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
-              Conciliación / Incidencias
-            </span>
-            <span
-              className={cn(
-                'text-[14px] font-semibold tabular-nums',
-                bodegaIncidents.length > 0
-                  ? 'text-amber-700 dark:text-amber-400'
-                  : 'text-theme-text',
-              )}
-            >
-              {bodegaIncidents.length}
-            </span>
-          </div>
-          <p className="truncate text-[11px] tabular-nums text-theme-text-muted">
-            {counts.monetaryExactMatchCount} exactas ·{' '}
-            {counts.monetaryAmountDifferenceCount} con dif. ·{' '}
-            {counts.receiptsWithoutBsaleInvoiceCount} FA /{' '}
-            {counts.gdReceiptsWithoutLinkedInvoiceCount} GD
-          </p>
-        </button>
       </div>
 
       {/* Contenedor principal de pestañas, filtros y grilla */}
@@ -1028,11 +1015,11 @@ export function InvoiceInbox({
                 {
                   id: 'TO_PAY',
                   label: 'Por pagar',
-                  count: totalToPayCount,
+                  count: financialSummary.toPayCount,
                 },
                 {
                   id: 'SCHEDULED',
-                  label: 'Programadas',
+                  label: 'Programados',
                   count: financialSummary.scheduledCount,
                 },
                 {
@@ -1041,19 +1028,19 @@ export function InvoiceInbox({
                   count: financialSummary.paidCount,
                 },
                 {
-                  id: 'UNCLASSIFIED',
-                  label: 'Pendientes',
-                  count: financialSummary.unclassifiedCount,
+                  id: 'SII_NO_RECEIPT',
+                  label: 'Emitidas por SII (sin recepción)',
+                  count: financialSummary.siiNoReceiptCount,
+                },
+                {
+                  id: 'INCIDENTS',
+                  label: 'Incidencias',
+                  count: bodegaIncidents.length + financialSummary.incidentsSiiCount,
                 },
                 {
                   id: 'ALL',
                   label: 'Todas',
                   count: financialSummary.totalInvoices,
-                },
-                {
-                  id: 'INCIDENTS',
-                  label: 'Incidencias',
-                  count: bodegaIncidents.length,
                 },
               ] as const
             ).map(tab => {
@@ -1298,13 +1285,21 @@ export function InvoiceInbox({
           </div>
         )}
 
-        {/* Grilla principal o grilla plana de incidencias */}
-        {activeTab === 'INCIDENTS' ? (
-          <div className="max-h-[68vh] flex-1 min-h-0 overflow-auto md:max-h-none">
-            <table
-              aria-label="Incidencias de Bodega sin factura SII vinculada"
-              className="w-full min-w-[820px] table-fixed border-separate border-spacing-0 text-left"
+        {/* Grilla de incidencias de Bodega (cuando aplica en pestaña Incidencias) */}
+        {activeTab === 'INCIDENTS' &&
+          (filteredIncidents.length > 0 || paginated.totalItems === 0) && (
+            <div
+              className={cn(
+                'overflow-auto',
+                paginated.totalItems > 0
+                  ? 'shrink-0 max-h-[32vh] border-b border-theme-border'
+                  : 'max-h-[68vh] flex-1 min-h-0 md:max-h-none',
+              )}
             >
+              <table
+                aria-label="Incidencias de Bodega sin factura SII vinculada"
+                className="w-full min-w-[820px] table-fixed border-separate border-spacing-0 text-left"
+              >
               <colgroup>
                 <col style={{ width: '28%' }} />
                 <col style={{ width: '11%' }} />
@@ -1416,7 +1411,8 @@ export function InvoiceInbox({
               </tbody>
             </table>
           </div>
-        ) : (
+          )}
+        {(activeTab !== 'INCIDENTS' || paginated.totalItems > 0) && (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {selectedKeySet.size > 0 && (
               <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-sky-500/30 bg-sky-500/[0.06] px-3 py-1.5 text-[12px]">
@@ -1740,6 +1736,14 @@ export function InvoiceInbox({
                         >
                           {entry.monetary.receivedGrossAmountClp !== null ? (
                             formatClp(entry.monetary.receivedGrossAmountClp)
+                          ) : financialGroup === 'PAID' &&
+                            !hasRegisteredReception(entry) ? (
+                            <span
+                              className="inline-flex items-center gap-1 font-semibold text-red-600 dark:text-red-400"
+                              title="Factura pagada sin recepción física o administrativa registrada"
+                            >
+                              $0 · Sin rec.
+                            </span>
                           ) : (
                             <span className="text-theme-text-muted">—</span>
                           )}
@@ -1817,6 +1821,10 @@ export function InvoiceInbox({
                                   +{scheduleInfo.activeCount - 1}
                                 </span>
                               )}
+                              <span className="text-[10.5px] font-normal text-theme-text-muted">
+                                · Prog. {formatClp(scheduleInfo.totalScheduledClp)} / Sin prog.{' '}
+                                {formatClp(scheduleInfo.availableToScheduleClp)}
+                              </span>
                               {(scheduleInfo.nextTimingStatus === 'OVERDUE' ||
                                 scheduleInfo.nextTimingStatus === 'TODAY') && (
                                 <ScheduleTimingBadge
@@ -1861,11 +1869,19 @@ export function InvoiceInbox({
                         <td
                           className={cn(
                             'truncate px-2 py-0.5 font-medium',
-                            semanticTextToneClass(compactFinancial.tone),
+                            isHistoricalUnreconciledEntry(entry, financialOverlay)
+                              ? 'text-amber-700 dark:text-amber-400'
+                              : semanticTextToneClass(compactFinancial.tone),
                           )}
-                          title={compactFinancial.title}
+                          title={
+                            isHistoricalUnreconciledEntry(entry, financialOverlay)
+                              ? 'Documento histórico sin conciliar en Excel ni incorporado en Cuentas por Pagar.'
+                              : compactFinancial.title
+                          }
                         >
-                          {compactFinancial.label}
+                          {isHistoricalUnreconciledEntry(entry, financialOverlay)
+                            ? 'Histórico sin conciliar'
+                            : compactFinancial.label}
                         </td>
 
                         {/* 11. Conciliación */}
@@ -1928,6 +1944,19 @@ export function InvoiceInbox({
                   {bodegaIncidents.length}
                 </strong>{' '}
                 incidencias de Bodega
+                {paginated.totalItems > 0 && (
+                  <>
+                    {' · '}
+                    <strong className="font-semibold tabular-nums text-theme-text">
+                      {paginated.startIndex}–{paginated.endIndex}
+                    </strong>{' '}
+                    de{' '}
+                    <strong className="font-semibold tabular-nums text-theme-text">
+                      {paginated.totalItems}
+                    </strong>{' '}
+                    facturas SII
+                  </>
+                )}
               </span>
             ) : (
               <span>
@@ -1948,7 +1977,7 @@ export function InvoiceInbox({
             </span>
           </div>
 
-          {activeTab !== 'INCIDENTS' && (
+          {(activeTab !== 'INCIDENTS' || paginated.totalItems > 0) && (
             <div className="flex items-center gap-1.5">
               <label className="inline-flex items-center gap-1 text-[11px]">
                 <span>Filas:</span>

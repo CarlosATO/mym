@@ -198,6 +198,7 @@ export interface ReconciledInvoiceEntry {
   hasBsalePdf: boolean
   hasBsaleXml: boolean
   hasBodegaAttachment: boolean
+  hasAdministrativeServiceReception?: boolean
   monetary: MonetaryReconciliationDetail
   receptionStatus: ReceptionReconciliationStatus
   dates: DateReconciliationDetail
@@ -521,6 +522,7 @@ export function reconcileBsaleAndBodegaForCaylo(params: {
 
   const warehouseFaReceipts: EnrichedWarehouseReceipt[] = []
   const warehouseOtherReceipts: EnrichedWarehouseReceipt[] = []
+  const adminServiceReceiptKeys = new Set<string>()
 
   for (const receipt of params.receipts) {
     if (receipt.company_id !== companyId) continue
@@ -530,6 +532,24 @@ export function reconcileBsaleAndBodegaForCaylo(params: {
     const po = receipt.purchase_order_id
       ? poById.get(receipt.purchase_order_id)
       : undefined
+
+    // Registrar recepciones administrativas / de servicios (OFFICE o OC SERVICIOS) como evidencia de recepción
+    if (
+      po &&
+      po.company_id === companyId &&
+      receipt.status === 'COMPLETED' &&
+      String(receipt.document_type ?? '').trim().toUpperCase() === 'FA' &&
+      po.is_active !== false &&
+      !['CANCELADA', 'RECHAZADA', 'BORRADOR'].includes(po.status) &&
+      (receipt.receiving_type === 'OFFICE' || (po.po_type ?? 'PRODUCTOS') === 'SERVICIOS')
+    ) {
+      const srvSup = supplierById.get(po.supplier_id)
+      const srvRut = normalizeRutForReconciliation(srvSup?.rut || srvSup?.rut_normalized)
+      const srvFolio = normalizeNumericFolioForReconciliation(receipt.document_number)
+      if (srvRut && srvFolio) {
+        adminServiceReceiptKeys.add(`${srvRut}:${srvFolio}`)
+      }
+    }
 
     if (!isEligibleWarehouseProductReceipt(receipt, po) || !po) {
       excludedNonWarehouseOrServiceReceiptsCount++
@@ -1198,6 +1218,13 @@ export function reconcileBsaleAndBodegaForCaylo(params: {
       hasBsalePdf: Boolean(bsaleDoc.url_pdf && bsaleDoc.url_pdf.trim()),
       hasBsaleXml: Boolean(bsaleDoc.url_xml && bsaleDoc.url_xml.trim()),
       hasBodegaAttachment: false,
+      hasAdministrativeServiceReception: Boolean(
+        bsaleDoc.normalizedRut &&
+          bsaleDoc.normalizedFolio &&
+          adminServiceReceiptKeys.has(
+            `${bsaleDoc.normalizedRut}:${bsaleDoc.normalizedFolio}`,
+          ),
+      ),
       monetary: {
         status: 'UNCOMPARABLE',
         siiExemptAmount: bsaleDoc.exemptAmountNum,

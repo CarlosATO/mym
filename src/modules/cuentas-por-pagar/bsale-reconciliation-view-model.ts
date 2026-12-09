@@ -11,27 +11,49 @@ export const HISTORICAL_PAYMENT_PENDING_LABEL =
 export const HISTORICAL_PAYMENT_PENDING_DESCRIPTION =
   'Los saldos, estados de pago y registro de abonos se habilitarán una vez cargado y conciliado el historial de pagos.'
 
+export const HISTORICAL_UNRECONCILED_CUTOFF_DATE = '2026-11-20'
+
 export type FinancialInboxGroup =
   | 'CONFIRMED_DEBT'
   | 'TO_PAY_EXCEL'
   | 'PAID'
   | 'UNCLASSIFIED'
 
-export type FinancialPrimaryFilterValue =
+export type OperationalInboxTab =
   | 'TO_PAY'
   | 'SCHEDULED'
   | 'PAID'
+  | 'SII_NO_RECEIPT'
+  | 'INCIDENTS'
+
+export type FinancialPrimaryFilterValue =
+  | OperationalInboxTab
   | 'UNCLASSIFIED'
   | 'ALL'
 
 export interface FinancialInboxSummaryCounts {
   totalInvoices: number
+  toPayCount: number
+  toPayTotalClp: number
+  recognizedDebtCount: number
+  recognizedDebtTotalClp: number
   confirmedDebtCount: number
   confirmedDebtTotalClp: number
   historicalExcelPendingCount: number
   historicalExcelPendingTotalClp: number
   scheduledCount: number
   scheduledTotalClp: number
+  scheduledAmountTotalClp: number
+  scheduledUnscheduledTotalClp: number
+  siiNoReceiptCount: number
+  siiNoReceiptTotalClp: number
+  siiNoReceiptRecognizedCount: number
+  siiNoReceiptRecognizedTotalClp: number
+  siiNoReceiptUnclassifiedCount: number
+  siiNoReceiptUnclassifiedTotalClp: number
+  incidentsSiiCount: number
+  incidentsHistoricalUnreconciledCount: number
+  incidentsHistoricalUnreconciledTotalClp: number
   unclassifiedCount: number
   paidCount: number
   historicalExcelPaidCount: number
@@ -399,16 +421,120 @@ export function resolveFinancialInboxGroup(
   return 'UNCLASSIFIED'
 }
 
+export function hasRegisteredReception(
+  entry: ReconciledInvoiceEntry,
+): boolean {
+  return (
+    entry.receptionStatus === 'COMPLETE' ||
+    entry.receptionStatus === 'PARTIAL' ||
+    Boolean(entry.hasAdministrativeServiceReception) ||
+    Boolean(entry.directExpense)
+  )
+}
+
+export function isHistoricalUnreconciledEntry(
+  entry: ReconciledInvoiceEntry,
+  overlay: InvoiceFinancialStatusOverlay | undefined,
+): boolean {
+  const group = resolveFinancialInboxGroup(overlay)
+  if (group !== 'UNCLASSIFIED') return false
+  if (
+    entry.receptionStatus === 'PENDING_DOCUMENT_LINK' ||
+    entry.category === 'RECEIPT_WITHOUT_BSALE_INVOICE' ||
+    entry.category === 'GD_RECEIPT_WITHOUT_LINKED_INVOICE' ||
+    entry.category === 'AMBIGUOUS_DOCUMENT_IDENTITY'
+  ) {
+    return false
+  }
+  return Boolean(
+    entry.dates.siiEmissionDate &&
+      entry.dates.siiEmissionDate <= HISTORICAL_UNRECONCILED_CUTOFF_DATE,
+  )
+}
+
+/**
+ * Clasificación operativa estrictamente excluyente (CxP-10.7).
+ * Ninguna factura puede pertenecer simultáneamente a dos pestañas operativas.
+ */
+export function resolveOperationalInboxTab(
+  entry: ReconciledInvoiceEntry,
+  overlay: InvoiceFinancialStatusOverlay | undefined,
+): OperationalInboxTab {
+  const group = resolveFinancialInboxGroup(overlay)
+  if (group === 'PAID') {
+    return 'PAID'
+  }
+
+  const pendingClp = Math.round(
+    overlay?.financialBalance.currentBalanceClp ??
+      overlay?.financialBalance.historicalPendingExcelEvidence
+        ?.pendingBalanceClp ??
+      0,
+  )
+
+  if (
+    (group === 'CONFIRMED_DEBT' || group === 'TO_PAY_EXCEL') &&
+    overlay?.paymentSchedule.isScheduledActive &&
+    !overlay.financialBalance.isFullyPaid &&
+    pendingClp > 0
+  ) {
+    return 'SCHEDULED'
+  }
+
+  const hasReception = hasRegisteredReception(entry)
+
+  if ((group === 'CONFIRMED_DEBT' || group === 'TO_PAY_EXCEL') && pendingClp > 0) {
+    return hasReception ? 'TO_PAY' : 'SII_NO_RECEIPT'
+  }
+
+  if (
+    entry.receptionStatus === 'PENDING_DOCUMENT_LINK' ||
+    entry.category === 'RECEIPT_WITHOUT_BSALE_INVOICE' ||
+    entry.category === 'GD_RECEIPT_WITHOUT_LINKED_INVOICE' ||
+    entry.category === 'AMBIGUOUS_DOCUMENT_IDENTITY'
+  ) {
+    return 'INCIDENTS'
+  }
+
+  if (
+    entry.dates.siiEmissionDate &&
+    entry.dates.siiEmissionDate <= HISTORICAL_UNRECONCILED_CUTOFF_DATE
+  ) {
+    return 'INCIDENTS'
+  }
+
+  if (!hasReception) {
+    return 'SII_NO_RECEIPT'
+  }
+
+  return 'INCIDENTS'
+}
+
 export function summarizeFinancialInboxGroups(
   siiInvoices: ReconciledInvoiceEntry[],
   financialByKey?: Record<string, InvoiceFinancialStatusOverlay>,
 ): FinancialInboxSummaryCounts {
+  let toPayCount = 0
+  let toPayTotalClp = 0
+  let recognizedDebtCount = 0
+  let recognizedDebtTotalClp = 0
   let confirmedDebtCount = 0
   let confirmedDebtTotalClp = 0
   let historicalExcelPendingCount = 0
   let historicalExcelPendingTotalClp = 0
   let scheduledCount = 0
   let scheduledTotalClp = 0
+  let scheduledAmountTotalClp = 0
+  let scheduledUnscheduledTotalClp = 0
+  let siiNoReceiptCount = 0
+  let siiNoReceiptTotalClp = 0
+  let siiNoReceiptRecognizedCount = 0
+  let siiNoReceiptRecognizedTotalClp = 0
+  let siiNoReceiptUnclassifiedCount = 0
+  let siiNoReceiptUnclassifiedTotalClp = 0
+  let incidentsSiiCount = 0
+  let incidentsHistoricalUnreconciledCount = 0
+  let incidentsHistoricalUnreconciledTotalClp = 0
   let unclassifiedCount = 0
   let paidCount = 0
   let historicalExcelPaidCount = 0
@@ -418,14 +544,26 @@ export function summarizeFinancialInboxGroups(
   for (const entry of siiInvoices) {
     const overlay = financialByKey?.[entry.reconciliationKey]
     const group = resolveFinancialInboxGroup(overlay)
+    const tab = resolveOperationalInboxTab(entry, overlay)
+    const pendingClp = Math.round(
+      overlay?.financialBalance.currentBalanceClp ??
+        overlay?.financialBalance.historicalPendingExcelEvidence
+          ?.pendingBalanceClp ??
+        0,
+    )
+
     if (group === 'CONFIRMED_DEBT') {
       confirmedDebtCount++
       confirmedDebtTotalClp += overlay?.financialBalance.currentBalanceClp ?? 0
+      recognizedDebtCount++
+      recognizedDebtTotalClp += pendingClp
     } else if (group === 'TO_PAY_EXCEL') {
       historicalExcelPendingCount++
       historicalExcelPendingTotalClp +=
         overlay?.financialBalance.historicalPendingExcelEvidence
           ?.pendingBalanceClp ?? 0
+      recognizedDebtCount++
+      recognizedDebtTotalClp += pendingClp
     } else if (group === 'PAID') {
       paidCount++
       if (
@@ -440,38 +578,70 @@ export function summarizeFinancialInboxGroups(
       unclassifiedCount++
     }
 
-    if (
-      (group === 'CONFIRMED_DEBT' || group === 'TO_PAY_EXCEL') &&
-      overlay?.paymentSchedule.isScheduledActive &&
-      !overlay.financialBalance.isFullyPaid
-    ) {
-      const pendingClp =
-        overlay.financialBalance.currentBalanceClp ??
-        overlay.financialBalance.historicalPendingExcelEvidence
-          ?.pendingBalanceClp ??
-        0
-      if (pendingClp > 0) {
-        const dedupeKey =
-          entry.bsaleDocumentId !== null
-            ? `bsale:${entry.bsaleDocumentId}`
-            : entry.reconciliationKey
-        if (!seenScheduledKeys.has(dedupeKey)) {
-          seenScheduledKeys.add(dedupeKey)
-          scheduledCount++
-          scheduledTotalClp += pendingClp
-        }
+    if (tab === 'TO_PAY') {
+      toPayCount++
+      toPayTotalClp += pendingClp
+    } else if (tab === 'SCHEDULED') {
+      const dedupeKey =
+        entry.bsaleDocumentId !== null
+          ? `bsale:${entry.bsaleDocumentId}`
+          : entry.reconciliationKey
+      if (!seenScheduledKeys.has(dedupeKey)) {
+        seenScheduledKeys.add(dedupeKey)
+        scheduledCount++
+        scheduledTotalClp += pendingClp
+        scheduledAmountTotalClp += overlay?.paymentSchedule.totalScheduledClp ?? 0
+        scheduledUnscheduledTotalClp +=
+          overlay?.paymentSchedule.availableToScheduleClp ?? 0
+      }
+    } else if (tab === 'SII_NO_RECEIPT') {
+      siiNoReceiptCount++
+      const amountClp =
+        group === 'CONFIRMED_DEBT' || group === 'TO_PAY_EXCEL'
+          ? pendingClp
+          : Math.round(entry.monetary.siiTotalAmountClp ?? 0)
+      siiNoReceiptTotalClp += amountClp
+      if (group === 'CONFIRMED_DEBT' || group === 'TO_PAY_EXCEL') {
+        siiNoReceiptRecognizedCount++
+        siiNoReceiptRecognizedTotalClp += amountClp
+      } else {
+        siiNoReceiptUnclassifiedCount++
+        siiNoReceiptUnclassifiedTotalClp += amountClp
+      }
+    } else if (tab === 'INCIDENTS') {
+      incidentsSiiCount++
+      if (isHistoricalUnreconciledEntry(entry, overlay)) {
+        incidentsHistoricalUnreconciledCount++
+        incidentsHistoricalUnreconciledTotalClp += Math.round(
+          entry.monetary.siiTotalAmountClp ?? 0,
+        )
       }
     }
   }
 
   return {
     totalInvoices: siiInvoices.length,
+    toPayCount,
+    toPayTotalClp,
+    recognizedDebtCount,
+    recognizedDebtTotalClp,
     confirmedDebtCount,
     confirmedDebtTotalClp,
     historicalExcelPendingCount,
     historicalExcelPendingTotalClp,
     scheduledCount,
     scheduledTotalClp,
+    scheduledAmountTotalClp,
+    scheduledUnscheduledTotalClp,
+    siiNoReceiptCount,
+    siiNoReceiptTotalClp,
+    siiNoReceiptRecognizedCount,
+    siiNoReceiptRecognizedTotalClp,
+    siiNoReceiptUnclassifiedCount,
+    siiNoReceiptUnclassifiedTotalClp,
+    incidentsSiiCount,
+    incidentsHistoricalUnreconciledCount,
+    incidentsHistoricalUnreconciledTotalClp,
     unclassifiedCount,
     paidCount,
     historicalExcelPaidCount,
@@ -1043,40 +1213,17 @@ export function filterAndPaginateBsaleInvoices(
     }
 
     if (financialPrimaryFilter !== 'ALL') {
-      const group = resolveFinancialInboxGroup(
-        params?.financialByKey?.[entry.reconciliationKey],
-      )
-      if (
-        financialPrimaryFilter === 'TO_PAY' &&
-        group !== 'TO_PAY_EXCEL' &&
-        group !== 'CONFIRMED_DEBT'
-      ) {
-        return false
-      }
-      if (financialPrimaryFilter === 'SCHEDULED') {
-        const overlay = params?.financialByKey?.[entry.reconciliationKey]
-        const pendingClp =
-          overlay?.financialBalance.currentBalanceClp ??
-          overlay?.financialBalance.historicalPendingExcelEvidence
-            ?.pendingBalanceClp ??
-          0
-        if (
-          (group !== 'TO_PAY_EXCEL' && group !== 'CONFIRMED_DEBT') ||
-          !overlay?.paymentSchedule.isScheduledActive ||
-          overlay.financialBalance.isFullyPaid ||
-          pendingClp <= 0
-        ) {
+      const overlay = params?.financialByKey?.[entry.reconciliationKey]
+      const group = resolveFinancialInboxGroup(overlay)
+      if (financialPrimaryFilter === 'UNCLASSIFIED') {
+        if (group !== 'UNCLASSIFIED') {
           return false
         }
-      }
-      if (financialPrimaryFilter === 'PAID' && group !== 'PAID') {
-        return false
-      }
-      if (
-        financialPrimaryFilter === 'UNCLASSIFIED' &&
-        group !== 'UNCLASSIFIED'
-      ) {
-        return false
+      } else {
+        const tab = resolveOperationalInboxTab(entry, overlay)
+        if (tab !== financialPrimaryFilter) {
+          return false
+        }
       }
     }
 
