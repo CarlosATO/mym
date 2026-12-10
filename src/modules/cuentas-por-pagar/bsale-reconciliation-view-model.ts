@@ -2,7 +2,10 @@ import type {
   BsaleBodegaReconciliationReport,
   ReconciledInvoiceEntry,
 } from './bsale-bodega-reconciliation'
-import type { InvoiceFinancialStatusOverlay } from './bsale-financial-balance-resolver'
+import {
+  getChileTodayCivilDate,
+  type InvoiceFinancialStatusOverlay,
+} from './bsale-financial-balance-resolver'
 import { formatClp, formatRut } from './validation-rules'
 
 export const HISTORICAL_PAYMENT_PENDING_LABEL =
@@ -37,6 +40,9 @@ export interface FinancialInboxSummaryCounts {
   toPayTotalClp: number
   recognizedDebtCount: number
   recognizedDebtTotalClp: number
+  overdueDebtCount: number
+  overdueDebtTotalClp: number
+  overdueDebtPercentage: number
   confirmedDebtCount: number
   confirmedDebtTotalClp: number
   historicalExcelPendingCount: number
@@ -56,6 +62,7 @@ export interface FinancialInboxSummaryCounts {
   incidentsHistoricalUnreconciledTotalClp: number
   unclassifiedCount: number
   paidCount: number
+  paidTotalClp: number
   historicalExcelPaidCount: number
   accreditedPaidCount: number
 }
@@ -80,6 +87,7 @@ export type BsaleInvoiceSortColumn =
   | 'supplier'
   | 'folio'
   | 'siiAmount'
+  | 'creditNoteAmount'
   | 'paidAmount'
   | 'receivedAmount'
   | 'difference'
@@ -481,10 +489,8 @@ export function resolveOperationalInboxTab(
     return 'SCHEDULED'
   }
 
-  const hasReception = hasRegisteredReception(entry)
-
   if ((group === 'CONFIRMED_DEBT' || group === 'TO_PAY_EXCEL') && pendingClp > 0) {
-    return hasReception ? 'TO_PAY' : 'SII_NO_RECEIPT'
+    return 'TO_PAY'
   }
 
   if (
@@ -503,21 +509,41 @@ export function resolveOperationalInboxTab(
     return 'INCIDENTS'
   }
 
-  if (!hasReception) {
-    return 'SII_NO_RECEIPT'
-  }
+  return 'SII_NO_RECEIPT'
+}
 
-  return 'INCIDENTS'
+export function calculateOverdueDebtPercentage(
+  overdueDebtTotalClp: number,
+  recognizedDebtTotalClp: number,
+): number {
+  if (!Number.isFinite(recognizedDebtTotalClp) || recognizedDebtTotalClp <= 0) {
+    return 0
+  }
+  if (!Number.isFinite(overdueDebtTotalClp) || overdueDebtTotalClp <= 0) {
+    return 0
+  }
+  return (overdueDebtTotalClp / recognizedDebtTotalClp) * 100
+}
+
+export function formatChileanPercentage(percentage: number): string {
+  const safe = Number.isFinite(percentage) ? percentage : 0
+  return `${new Intl.NumberFormat('es-CL', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(safe)}%`
 }
 
 export function summarizeFinancialInboxGroups(
   siiInvoices: ReconciledInvoiceEntry[],
   financialByKey?: Record<string, InvoiceFinancialStatusOverlay>,
+  todayChileDate: string = getChileTodayCivilDate(),
 ): FinancialInboxSummaryCounts {
   let toPayCount = 0
   let toPayTotalClp = 0
   let recognizedDebtCount = 0
   let recognizedDebtTotalClp = 0
+  let overdueDebtCount = 0
+  let overdueDebtTotalClp = 0
   let confirmedDebtCount = 0
   let confirmedDebtTotalClp = 0
   let historicalExcelPendingCount = 0
@@ -537,8 +563,11 @@ export function summarizeFinancialInboxGroups(
   let incidentsHistoricalUnreconciledTotalClp = 0
   let unclassifiedCount = 0
   let paidCount = 0
+  let paidTotalClp = 0
   let historicalExcelPaidCount = 0
   let accreditedPaidCount = 0
+  const seenRecognizedKeys = new Set<string>()
+  const seenOverdueKeys = new Set<string>()
   const seenScheduledKeys = new Set<string>()
 
   for (const entry of siiInvoices) {
@@ -551,21 +580,69 @@ export function summarizeFinancialInboxGroups(
           ?.pendingBalanceClp ??
         0,
     )
+    const dedupeKey =
+      entry.bsaleDocumentId !== null
+        ? `bsale:${entry.bsaleDocumentId}`
+        : entry.reconciliationKey
 
     if (group === 'CONFIRMED_DEBT') {
       confirmedDebtCount++
       confirmedDebtTotalClp += overlay?.financialBalance.currentBalanceClp ?? 0
-      recognizedDebtCount++
-      recognizedDebtTotalClp += pendingClp
+      if (!seenRecognizedKeys.has(dedupeKey)) {
+        seenRecognizedKeys.add(dedupeKey)
+        recognizedDebtCount++
+        recognizedDebtTotalClp += pendingClp
+      }
+      const confirmedDueDate =
+        overlay?.dueDateInfo.source === 'SAVED' ||
+        overlay?.dueDateInfo.source === 'MANUAL'
+          ? overlay.dueDateInfo.dueDate
+          : null
+      if (
+        !overlay?.financialBalance.isFullyPaid &&
+        pendingClp > 0 &&
+        confirmedDueDate &&
+        /^\d{4}-\d{2}-\d{2}$/.test(confirmedDueDate) &&
+        confirmedDueDate < todayChileDate &&
+        !seenOverdueKeys.has(dedupeKey)
+      ) {
+        seenOverdueKeys.add(dedupeKey)
+        overdueDebtCount++
+        overdueDebtTotalClp += pendingClp
+      }
     } else if (group === 'TO_PAY_EXCEL') {
       historicalExcelPendingCount++
       historicalExcelPendingTotalClp +=
         overlay?.financialBalance.historicalPendingExcelEvidence
           ?.pendingBalanceClp ?? 0
-      recognizedDebtCount++
-      recognizedDebtTotalClp += pendingClp
+      if (!seenRecognizedKeys.has(dedupeKey)) {
+        seenRecognizedKeys.add(dedupeKey)
+        recognizedDebtCount++
+        recognizedDebtTotalClp += pendingClp
+      }
+      const confirmedExcelDueDate =
+        overlay?.dueDateInfo.source === 'SAVED' ||
+        overlay?.dueDateInfo.source === 'MANUAL'
+          ? overlay.dueDateInfo.dueDate
+          : null
+      if (
+        !overlay?.financialBalance.isFullyPaid &&
+        pendingClp > 0 &&
+        confirmedExcelDueDate &&
+        /^\d{4}-\d{2}-\d{2}$/.test(confirmedExcelDueDate) &&
+        confirmedExcelDueDate < todayChileDate &&
+        !seenOverdueKeys.has(dedupeKey)
+      ) {
+        seenOverdueKeys.add(dedupeKey)
+        overdueDebtCount++
+        overdueDebtTotalClp += pendingClp
+      }
     } else if (group === 'PAID') {
       paidCount++
+      const paidAmountClp = getDisplayPaidAmountClp(overlay)
+      if (paidAmountClp !== null && Number.isFinite(paidAmountClp)) {
+        paidTotalClp += paidAmountClp
+      }
       if (
         overlay?.financialBalance.accreditationStatus ===
         'HISTORICAL_EXCEL_PAID'
@@ -625,6 +702,12 @@ export function summarizeFinancialInboxGroups(
     toPayTotalClp,
     recognizedDebtCount,
     recognizedDebtTotalClp,
+    overdueDebtCount,
+    overdueDebtTotalClp,
+    overdueDebtPercentage: calculateOverdueDebtPercentage(
+      overdueDebtTotalClp,
+      recognizedDebtTotalClp,
+    ),
     confirmedDebtCount,
     confirmedDebtTotalClp,
     historicalExcelPendingCount,
@@ -644,6 +727,7 @@ export function summarizeFinancialInboxGroups(
     incidentsHistoricalUnreconciledTotalClp,
     unclassifiedCount,
     paidCount,
+    paidTotalClp,
     historicalExcelPaidCount,
     accreditedPaidCount,
   }
@@ -690,6 +774,8 @@ export function resolveInboxFinancialStatus(
   }
   const fb = overlay.financialBalance
   const nc = fb.creditNoteAmountClp ?? 0
+  const nd = fb.debitNoteAmountClp ?? 0
+  const adjustmentDetail = `${nc > 0 ? `NC -${formatClp(nc)}` : ''}${nc > 0 && nd > 0 ? ' · ' : ''}${nd > 0 ? `ND +${formatClp(nd)}` : ''}`
   switch (fb.accreditationStatus) {
     case 'ACCREDITED_PAID':
       return {
@@ -707,15 +793,15 @@ export function resolveInboxFinancialStatus(
       return {
         label: 'Pago parcial',
         detail:
-          nc > 0
-            ? `NC -${formatClp(nc)}`
+          adjustmentDetail
+            ? adjustmentDetail
             : `${fb.activePaymentsCount} abono(s)`,
         tone: 'sky',
       }
     case 'ACCREDITED_OPEN_BALANCE':
       return {
         label: 'Pendiente',
-        detail: nc > 0 ? `NC -${formatClp(nc)}` : 'Acreditada ERP',
+        detail: adjustmentDetail || 'Acreditada ERP',
         tone: 'amber',
       }
     case 'HISTORICAL_EXCEL_PENDING':
@@ -1066,6 +1152,11 @@ function compareEntries(
       const mB = b.monetary.siiTotalAmountClp ?? -1
       return (mA - mB) * factor
     }
+    case 'creditNoteAmount': {
+      const ncA = Math.max(0, Math.round(Number(financialByKey?.[a.reconciliationKey]?.financialBalance.creditNoteAmountClp ?? 0)))
+      const ncB = Math.max(0, Math.round(Number(financialByKey?.[b.reconciliationKey]?.financialBalance.creditNoteAmountClp ?? 0)))
+      return (ncA - ncB) * factor
+    }
     case 'paidAmount': {
       const pA = getDisplayPaidAmountClp(financialByKey?.[a.reconciliationKey])
       const pB = getDisplayPaidAmountClp(financialByKey?.[b.reconciliationKey])
@@ -1153,8 +1244,31 @@ function compareEntries(
   }
 }
 
+export function formatOperationalInboxTabLabel(
+  tab: FinancialPrimaryFilterValue,
+): string {
+  switch (tab) {
+    case 'SII_NO_RECEIPT':
+      return 'Emitidas por SII'
+    case 'TO_PAY':
+      return 'Por pagar'
+    case 'SCHEDULED':
+      return 'Programados'
+    case 'PAID':
+      return 'Pagadas'
+    case 'INCIDENTS':
+      return 'Incidencias'
+    case 'UNCLASSIFIED':
+      return 'Sin clasificar'
+    case 'ALL':
+    default:
+      return 'Todas'
+  }
+}
+
 /**
- * Filtra, ordena y pagina en memoria las 777 facturas SII sin recalcular la conciliación.
+ * Filtra, ordena y pagina en memoria las facturas SII sin recalcular la conciliación.
+ * Cuando hay texto en `searchQuery`, busca transversalmente en todas las pestañas evitando duplicados.
  */
 export function filterAndPaginateBsaleInvoices(
   siiInvoices: ReconciledInvoiceEntry[],
@@ -1212,7 +1326,7 @@ export function filterAndPaginateBsaleInvoices(
       }
     }
 
-    if (financialPrimaryFilter !== 'ALL') {
+    if (!searchQuery && financialPrimaryFilter !== 'ALL') {
       const overlay = params?.financialByKey?.[entry.reconciliationKey]
       const group = resolveFinancialInboxGroup(overlay)
       if (financialPrimaryFilter === 'UNCLASSIFIED') {
@@ -1241,13 +1355,17 @@ export function filterAndPaginateBsaleInvoices(
       return true
     }
 
+    const overlay = params?.financialByKey?.[entry.reconciliationKey]
     const haystack = [
       entry.bsaleSupplierName ?? '',
       entry.bodegaSupplierName ?? '',
+      overlay?.supplierBusinessName ?? '',
+      overlay?.supplierFantasyName ?? '',
       entry.issuerRutNormalized ?? '',
       formatRut(entry.issuerRutNormalized),
       entry.documentFolio ?? '',
       `FA ${entry.documentFolio ?? ''}`,
+      `FE ${entry.documentFolio ?? ''}`,
       entry.codeSii ?? '',
       ...entry.purchaseOrderCorrelatives,
     ]
@@ -1257,7 +1375,19 @@ export function filterAndPaginateBsaleInvoices(
     return haystack.includes(searchQuery)
   })
 
-  const sorted = [...filtered].sort((a, b) =>
+  const deduped: ReconciledInvoiceEntry[] = []
+  const seenKeys = new Set<string>()
+  for (const entry of filtered) {
+    const dedupeKey =
+      entry.bsaleDocumentId !== null
+        ? `bsale:${entry.bsaleDocumentId}`
+        : entry.reconciliationKey
+    if (seenKeys.has(dedupeKey)) continue
+    seenKeys.add(dedupeKey)
+    deduped.push(entry)
+  }
+
+  const sorted = [...deduped].sort((a, b) =>
     compareEntries(a, b, sortColumn, sortDirection, params?.financialByKey),
   )
 

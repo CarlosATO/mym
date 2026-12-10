@@ -63,6 +63,7 @@ import type {
   SaveInvoiceValidationResult,
 } from './types'
 import { formatRut } from './validation-rules'
+import { ClpAmountInput, parseClpDigitsInput } from './payment-schedule-modals'
 
 interface InvoiceFinancialDetailModalProps {
   target: FinancialDetailTarget | null
@@ -1332,13 +1333,11 @@ function InvoiceFinancialDetailModalContent({
                         <span className="mb-0.5 block text-[10px] font-bold uppercase tracking-wider text-theme-text-muted">
                           Monto (CLP)
                         </span>
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          value={amountText}
+                        <ClpAmountInput
+                          value={parseClpDigitsInput(amountText)}
                           disabled={isSubmittingPayment}
-                          onChange={e => {
-                            setAmountText(e.target.value)
+                          onChangeValue={next => {
+                            setAmountText(next === null ? '' : String(next))
                             setPaymentFormError(null)
                           }}
                           placeholder={

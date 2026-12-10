@@ -88,12 +88,12 @@ test('Contrato SQL estático: configuración segura por defecto, elegibilidad, c
   assert.doesNotMatch(migrationSql, /set_config\('cuentas_por_pagar\.auto_recognition_context'/)
 })
 
-test('Resolver financiero: diferencias de $0, $499 y $500 en factura validada no bloquean pago; $501 sí bloquea', () => {
+test('Resolver financiero: diferencias monetarias en factura validada se advierten sin bloquear pago', () => {
   const cases = [
     { diff: 0, status: 'EXACT_MATCH', expectedBlocked: false },
     { diff: 499, status: 'AMOUNT_DIFFERENCE', expectedBlocked: false },
     { diff: 500, status: 'AMOUNT_DIFFERENCE', expectedBlocked: false },
-    { diff: 501, status: 'AMOUNT_DIFFERENCE', expectedBlocked: true },
+    { diff: 501, status: 'AMOUNT_DIFFERENCE', expectedBlocked: false },
   ]
 
   for (const c of cases) {
@@ -189,4 +189,11 @@ test('Resolver financiero: cambio posterior al reconocimiento (PENDING + UNRESOL
   assert.equal(overlay.paymentBlock.canRegisterPayment, false)
   assert.equal(overlay.paymentBlock.isBlocked, true)
   assert.equal(overlay.financialBalance.paymentsHistory.length, 1)
+
+  const missingHistory = buildBsaleBodegaFinancialReconciliationView({
+    report: { entries: [entry] },
+    cxpCandidates: [{ candidate_id: 'c-777', invoice_id: 'inv-777', issuer_rut: '761234567', document_type: '33', document_folio: '777' }],
+    cxpSummaries: [{ id: 'inv-777', issuer_rut: '761234567', document_type: '33', document_folio: '777', validation_status: 'PENDING', total_amount: 100000, prior_payment_status: 'NO_PRIOR_PAYMENTS', discrepancy_status: 'UNRESOLVED' }],
+  }).financialByKey[entry.reconciliationKey]
+  assert.equal(missingHistory.paymentBlock.canRegisterPayment, false, 'No asumir ausencia de pagos si falló la carga de historial')
 })

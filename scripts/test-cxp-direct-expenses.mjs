@@ -2,10 +2,22 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
-import {
+import { registerHooks } from 'node:module'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('.') && !path.extname(specifier) && context.parentURL?.startsWith('file:')) {
+      const candidate = path.resolve(path.dirname(fileURLToPath(context.parentURL)), `${specifier}.ts`)
+      if (fs.existsSync(candidate)) return nextResolve(pathToFileURL(candidate).href, context)
+    }
+    return nextResolve(specifier, context)
+  },
+})
+const {
   applyDirectExpenseToCounts,
   buildDirectExpenseReconciliationItem,
-} from '../src/modules/cuentas-por-pagar/direct-expense-utils.ts'
+} = await import('../src/modules/cuentas-por-pagar/direct-expense-utils.ts')
 
 const ROOT = process.cwd()
 const read = rel => fs.readFileSync(path.join(ROOT, rel), 'utf8')

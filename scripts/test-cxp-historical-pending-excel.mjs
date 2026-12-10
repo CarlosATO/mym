@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
+import { createHash } from 'node:crypto'
 import {
   EXPECTED_CREDIT_NOTE_TOTAL_CLP,
   EXPECTED_EXCEL_SHA256,
@@ -36,13 +37,14 @@ test('Contrato SQL de migración 20261123201000: integridad, inmutabilidad y per
   assert.doesNotMatch(migrationSql, /historical_paid_excel_records/)
 })
 
-test('Extracción, cuadratura exacta e idempotencia del lote de 70 facturas pendientes', () => {
+test('Extracción, cuadratura exacta e idempotencia del lote de 70 facturas pendientes', t => {
   const candidatePaths = [
     path.join(process.env.HOME || '', 'Downloads', 'COMPRAS(1).xlsx'),
     path.join(process.env.HOME || '', 'Downloads', 'COMPRAS.xlsx'),
   ]
-  const excelPath = candidatePaths.find(p => fs.existsSync(p))
+  const excelPath = candidatePaths.find(p => fs.existsSync(p) && createHash('sha256').update(fs.readFileSync(p)).digest('hex') === EXPECTED_EXCEL_SHA256)
   if (!excelPath) {
+    t.skip('No está disponible el Excel histórico identificado por su SHA-256')
     return
   }
 

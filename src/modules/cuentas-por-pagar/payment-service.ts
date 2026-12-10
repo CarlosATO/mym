@@ -57,12 +57,14 @@ function hasAtMostTwoDecimals(value: number): boolean {
 export interface InvoiceFinancialBreakdown {
   totalAmountClp: number
   creditNoteAmountClp: number
+  debitNoteAmountClp: number
   netPayableAmountClp: number
   initialBalanceClp: number
   priorPaidAmountClp: number
   modulePaidAmountClp: number
   totalPaidAmountClp: number
   currentBalanceClp: number
+  creditBalanceClp: number
   isFullyPaid: boolean
   canRegisterPayment: boolean
 }
@@ -74,6 +76,7 @@ export interface InvoiceFinancialBreakdown {
 export function computeInvoiceFinancialBreakdown(params: {
   totalAmount: number
   creditNoteAmountClp?: number | null
+  debitNoteAmountClp?: number | null
   priorPaymentStatus: InvoicePaymentBalanceSummary['prior_payment_status']
   historicalInitialBalance?: number | null
   modulePaidAmount?: number | null
@@ -81,6 +84,8 @@ export function computeInvoiceFinancialBreakdown(params: {
   const totalAmountClp = Math.round(Number(params.totalAmount) * 100) / 100
   const creditNoteAmountClp =
     Math.round(Number(params.creditNoteAmountClp ?? 0) * 100) / 100
+  const debitNoteAmountClp =
+    Math.round(Number(params.debitNoteAmountClp ?? 0) * 100) / 100
   const modulePaidAmountClp =
     Math.round(Number(params.modulePaidAmount ?? 0) * 100) / 100
 
@@ -90,7 +95,10 @@ export function computeInvoiceFinancialBreakdown(params: {
   if (!Number.isFinite(creditNoteAmountClp) || creditNoteAmountClp < 0) {
     return { ok: false, error: 'El monto de nota de crédito no puede ser negativo.' }
   }
-  if (creditNoteAmountClp > totalAmountClp) {
+  if (!Number.isFinite(debitNoteAmountClp) || debitNoteAmountClp < 0) {
+    return { ok: false, error: 'La nota de débito no puede ser negativa.' }
+  }
+  if (creditNoteAmountClp > totalAmountClp + debitNoteAmountClp) {
     return {
       ok: false,
       error: 'La nota de crédito no puede superar el monto original de la factura.',
@@ -101,7 +109,7 @@ export function computeInvoiceFinancialBreakdown(params: {
   }
 
   const netPayableAmountClp =
-    Math.round((totalAmountClp - creditNoteAmountClp) * 100) / 100
+    Math.round((totalAmountClp - creditNoteAmountClp + debitNoteAmountClp) * 100) / 100
 
   let initialBalanceClp = netPayableAmountClp
   if (params.priorPaymentStatus === 'NO_PRIOR_PAYMENTS') {
@@ -114,16 +122,19 @@ export function computeInvoiceFinancialBreakdown(params: {
         error: 'Falta el saldo inicial histórico para pagos parciales previos.',
       }
     }
-    initialBalanceClp = Math.round(Number(rawInitial) * 100) / 100
-    if (initialBalanceClp <= 0 || initialBalanceClp >= netPayableAmountClp) {
+    const historicalInitialBalanceClp = Math.round(Number(rawInitial) * 100) / 100
+    if (historicalInitialBalanceClp <= 0 || historicalInitialBalanceClp >= totalAmountClp) {
       return {
         ok: false,
         error:
           'El saldo inicial histórico debe ser mayor a 0 y menor al monto neto tras notas de crédito.',
       }
     }
+    initialBalanceClp = Math.round(
+      (netPayableAmountClp - (totalAmountClp - historicalInitialBalanceClp)) * 100,
+    ) / 100
   } else if (params.priorPaymentStatus === 'FULLY_PAID_PRIOR') {
-    initialBalanceClp = 0
+    initialBalanceClp = Math.round((netPayableAmountClp - totalAmountClp) * 100) / 100
   } else {
     return {
       ok: false,
@@ -131,31 +142,28 @@ export function computeInvoiceFinancialBreakdown(params: {
     }
   }
 
-  const priorPaidAmountClp =
-    Math.round(Math.max(0, netPayableAmountClp - initialBalanceClp) * 100) / 100
+  const priorPaidAmountClp = params.priorPaymentStatus === 'NO_PRIOR_PAYMENTS'
+    ? 0
+    : Math.round((totalAmountClp - Number(params.historicalInitialBalance ?? 0)) * 100) / 100
   const totalPaidAmountClp =
     Math.round((priorPaidAmountClp + modulePaidAmountClp) * 100) / 100
-  const currentBalanceClp =
-    Math.round((initialBalanceClp - modulePaidAmountClp) * 100) / 100
-
-  if (currentBalanceClp < 0) {
-    return {
-      ok: false,
-      error: 'Los pagos superan el saldo neto permitido (el saldo no puede ser negativo).',
-    }
-  }
+  const rawBalanceClp = Math.round((initialBalanceClp - modulePaidAmountClp) * 100) / 100
+  const currentBalanceClp = Math.max(rawBalanceClp, 0)
+  const creditBalanceClp = Math.max(-rawBalanceClp, 0)
 
   return {
     ok: true,
     data: {
       totalAmountClp,
       creditNoteAmountClp,
+      debitNoteAmountClp,
       netPayableAmountClp,
       initialBalanceClp,
       priorPaidAmountClp,
       modulePaidAmountClp,
       totalPaidAmountClp,
       currentBalanceClp,
+      creditBalanceClp,
       isFullyPaid: currentBalanceClp === 0,
       canRegisterPayment: currentBalanceClp > 0,
     },
@@ -263,7 +271,8 @@ function normalizeBalanceSummary(raw: Record<string, unknown>): InvoicePaymentBa
     company_id: String(raw.company_id),
     validation_status: raw.validation_status as InvoicePaymentBalanceSummary['validation_status'],
     total_amount: raw.total_amount == null ? null : Number(raw.total_amount),
-    credit_note_amount_clp: Number(raw.credit_note_amount_clp ?? 0),
+     credit_note_amount_clp: Number(raw.credit_note_amount_clp ?? 0),
+     debit_note_amount_clp: Number(raw.debit_note_amount_clp ?? 0),
     net_payable_amount:
       raw.net_payable_amount == null ? null : Number(raw.net_payable_amount),
     prior_payment_status: raw.prior_payment_status as InvoicePaymentBalanceSummary['prior_payment_status'],
@@ -275,7 +284,8 @@ function normalizeBalanceSummary(raw: Record<string, unknown>): InvoicePaymentBa
     prior_paid_amount: raw.prior_paid_amount == null ? null : Number(raw.prior_paid_amount),
     module_paid_amount: Number(raw.module_paid_amount ?? 0),
     total_paid_amount: raw.total_paid_amount == null ? null : Number(raw.total_paid_amount),
-    current_balance: raw.current_balance == null ? null : Number(raw.current_balance),
+     current_balance: raw.current_balance == null ? null : Number(raw.current_balance),
+     credit_balance_clp: Number(raw.credit_balance_clp ?? 0),
     payment_count: Number(raw.payment_count ?? 0),
     reversed_payment_count: Number(raw.reversed_payment_count ?? 0),
     reversed_amount: Number(raw.reversed_amount ?? 0),
@@ -408,7 +418,16 @@ export async function executeRegisterInvoicePayment(
 ): Promise<RegisterInvoicePaymentResult> {
   const operationId = typeof input?.operationId === 'string' ? input.operationId : ''
 
-  if (!input || !isUuid(input.invoiceId)) {
+  const hasValidInvoiceId = Boolean(input && isUuid(input.invoiceId))
+  const validBsaleDocumentId =
+    input &&
+    typeof input.bsaleDocumentId === 'number' &&
+    Number.isInteger(input.bsaleDocumentId) &&
+    input.bsaleDocumentId > 0
+      ? input.bsaleDocumentId
+      : null
+
+  if (!input || (!hasValidInvoiceId && validBsaleDocumentId === null)) {
     return {
       ok: false,
       code: 'VALIDATION_ERROR',
@@ -467,11 +486,12 @@ export async function executeRegisterInvoicePayment(
 
   try {
     const { data, error } = await db.rpc('cxp_register_invoice_payment', {
-      p_invoice_id: input.invoiceId,
+      p_invoice_id: hasValidInvoiceId ? input.invoiceId : null,
       p_payment_date: input.paymentDate,
       p_amount: Math.round(input.amount * 100) / 100,
       p_operation_id: input.operationId,
       p_reference: trimmedReference,
+      p_bsale_document_id: validBsaleDocumentId,
     })
 
     if (error) {

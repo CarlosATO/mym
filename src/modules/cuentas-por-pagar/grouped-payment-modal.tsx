@@ -22,6 +22,7 @@ import {
   type CxpPaymentMethod,
   type PaymentOriginAccount,
 } from './types'
+import { ClpAmountInput, parseClpDigitsInput } from './payment-schedule-modals'
 
 function todaySantiagoCivilDate(): string {
   return new Intl.DateTimeFormat('en-CA', {
@@ -446,13 +447,12 @@ export function GroupedPaymentModal({
                       {formatClp(c.pendingBalanceClp)}
                     </td>
                     <td className="px-2 py-1.5 text-right">
-                      <input
-                        type="number"
-                        min={1}
-                        max={c.pendingBalanceClp}
-                        step={1}
-                        value={amtVal}
-                        onChange={e => handleAmountChange(c, e.target.value)}
+                      <ClpAmountInput
+                        value={parseClpDigitsInput(amtVal)}
+                        disabled={isSubmitting}
+                        onChangeValue={next =>
+                          handleAmountChange(c, next === null ? '' : String(next))
+                        }
                         className={cn(
                           erpInputClass,
                           'h-7 w-28 text-right text-xs tabular-nums',
@@ -475,14 +475,11 @@ export function GroupedPaymentModal({
                                 {formatCivilDate(s.scheduledPaymentDate)} (pend.{' '}
                                 {formatClp(s.remainingAmountClp)})
                               </span>
-                              <input
-                                type="number"
-                                min={0}
-                                max={s.remainingAmountClp}
-                                step={1}
-                                value={allocMap[s.id] ?? ''}
-                                onChange={e => {
-                                  const next = e.target.value
+                              <ClpAmountInput
+                                value={parseClpDigitsInput(allocMap[s.id] ?? '')}
+                                disabled={isSubmitting}
+                                onChangeValue={nextValue => {
+                                  const next = nextValue === null ? '' : String(nextValue)
                                   setError(null)
                                   setAllocationsByKey(prev => ({
                                     ...prev,

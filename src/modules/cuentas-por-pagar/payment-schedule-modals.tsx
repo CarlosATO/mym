@@ -1,6 +1,6 @@
 'use client'
 
-import { useMemo, useState } from 'react'
+import { useId, useMemo, useRef, useState } from 'react'
 import { Calendar, Plus, Trash2, X } from 'lucide-react'
 import { erpInputClass } from '@/lib/form-styles'
 import { cn } from '@/lib/utils'
@@ -20,6 +20,93 @@ function formatClp(amount: number | null | undefined): string {
     return '—'
   }
   return `$${Math.round(amount).toLocaleString('es-CL')}`
+}
+
+export function toCivilDateInputValue(
+  dateStr: string | null | undefined,
+): string {
+  if (!dateStr) return ''
+  const match = /^(\d{4}-\d{2}-\d{2})/.exec(dateStr.trim())
+  return match ? match[1] : ''
+}
+
+export function parseClpDigitsInput(raw: string): number | null {
+  const digits = raw.replace(/\D/g, '')
+  if (!digits) return null
+  const parsed = Number.parseInt(digits, 10)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null
+}
+
+export function formatClpInputDisplay(amount: number | null | undefined): string {
+  if (amount === null || amount === undefined || !Number.isFinite(amount) || amount < 0) {
+    return ''
+  }
+  return `$${Math.round(amount).toLocaleString('es-CL')}`
+}
+
+export function ClpAmountInput({
+  value,
+  onChangeValue,
+  ariaLabel,
+  placeholder = '$0',
+  disabled = false,
+  className,
+}: {
+  value: number | null
+  onChangeValue: (next: number | null) => void
+  ariaLabel?: string
+  placeholder?: string
+  disabled?: boolean
+  className?: string
+}) {
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const displayValue = formatClpInputDisplay(value)
+
+  return (
+    <input
+      ref={inputRef}
+      type="text"
+      inputMode="numeric"
+      aria-label={ariaLabel}
+      disabled={disabled}
+      value={displayValue}
+      placeholder={placeholder}
+      onChange={e => {
+        const el = e.currentTarget
+        const raw = el.value
+        const caret = el.selectionStart ?? raw.length
+        const digitsBeforeCaret = raw.slice(0, caret).replace(/\D/g, '').length
+        const nextNum = parseClpDigitsInput(raw)
+        const nextFormatted = formatClpInputDisplay(nextNum)
+
+        onChangeValue(nextNum)
+
+        requestAnimationFrame(() => {
+          const target = inputRef.current
+          if (!target || document.activeElement !== target) return
+          if (digitsBeforeCaret === 0) {
+            const firstDigitIdx = nextFormatted.search(/\d/)
+            const pos = firstDigitIdx >= 0 ? firstDigitIdx : nextFormatted.length
+            target.setSelectionRange(pos, pos)
+            return
+          }
+          let seen = 0
+          let nextCaret = nextFormatted.length
+          for (let i = 0; i < nextFormatted.length; i++) {
+            if (/\d/.test(nextFormatted[i])) {
+              seen++
+              if (seen === digitsBeforeCaret) {
+                nextCaret = i + 1
+                break
+              }
+            }
+          }
+          target.setSelectionRange(nextCaret, nextCaret)
+        })
+      }}
+      className={className}
+    />
+  )
 }
 
 function formatCivilDate(dateStr: string | null | undefined): string {
@@ -108,7 +195,7 @@ interface DraftScheduleRow {
   localKey: string
   id: string | null
   scheduledPaymentDate: string
-  amountInput: string
+  amountClp: number | null
 }
 
 export function ObligationScheduleModal({
@@ -136,8 +223,11 @@ export function ObligationScheduleModal({
       return initialActive.map(item => ({
         localKey: item.id,
         id: item.id,
-        scheduledPaymentDate: item.scheduledPaymentDate,
-        amountInput: String(Math.round(item.scheduledAmountClp)),
+        scheduledPaymentDate: toCivilDateInputValue(item.scheduledPaymentDate),
+        amountClp:
+          item.scheduledAmountClp > 0
+            ? Math.round(item.scheduledAmountClp)
+            : null,
       }))
     }
     return [
@@ -145,10 +235,10 @@ export function ObligationScheduleModal({
         localKey: createAttemptUuid(),
         id: null,
         scheduledPaymentDate: '',
-        amountInput:
+        amountClp:
           target.pendingBalanceClp > 0
-            ? String(Math.round(target.pendingBalanceClp))
-            : '',
+            ? Math.round(target.pendingBalanceClp)
+            : null,
       },
     ]
   })
@@ -158,7 +248,7 @@ export function ObligationScheduleModal({
   const totalScheduledDraft = useMemo(
     () =>
       rows.reduce((sum, row) => {
-        const n = Number(row.amountInput)
+        const n = row.amountClp ?? 0
         return sum + (Number.isFinite(n) && n > 0 ? Math.round(n) : 0)
       }, 0),
     [rows],
@@ -181,7 +271,7 @@ export function ObligationScheduleModal({
         localKey: createAttemptUuid(),
         id: null,
         scheduledPaymentDate: '',
-        amountInput: availableClp > 0 ? String(availableClp) : '',
+        amountClp: availableClp > 0 ? availableClp : null,
       },
     ])
   }
@@ -193,7 +283,7 @@ export function ObligationScheduleModal({
         setError('Todas las filas deben tener una fecha programada.')
         return
       }
-      const amt = Number(row.amountInput)
+      const amt = row.amountClp ?? 0
       if (!Number.isFinite(amt) || amt <= 0) {
         setError('Todos los montos programados deben ser mayores a 0.')
         return
@@ -214,7 +304,7 @@ export function ObligationScheduleModal({
         items: rows.map(r => ({
           id: r.id,
           scheduledPaymentDate: r.scheduledPaymentDate,
-          scheduledAmount: Math.round(Number(r.amountInput)),
+          scheduledAmount: Math.round(r.amountClp ?? 0),
         })),
         operationId: createAttemptUuid(),
       })
@@ -329,9 +419,9 @@ export function ObligationScheduleModal({
               {rows.map((row, idx) => (
                 <div
                   key={row.localKey}
-                  className="flex items-center gap-2 rounded border border-theme-border bg-theme-bg/40 p-1.5"
+                  className="grid grid-cols-[1.5rem_minmax(0,1fr)_9.5rem_1.75rem] items-center gap-2 rounded border border-theme-border bg-theme-bg/40 p-1.5"
                 >
-                  <span className="w-5 text-center text-[10px] font-semibold text-theme-text-muted">
+                  <span className="text-center text-[10px] font-semibold tabular-nums text-theme-text-muted">
                     #{idx + 1}
                   </span>
                   <input
@@ -349,36 +439,31 @@ export function ObligationScheduleModal({
                         ),
                       )
                     }}
-                    className={cn(erpInputClass, 'h-7 flex-1 px-2 text-xs')}
+                    className={cn(
+                      erpInputClass,
+                      'h-7 w-full min-w-0 px-2 text-xs tabular-nums',
+                    )}
                   />
-                  <div className="relative w-36">
-                    <span className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-[11px] text-theme-text-muted">
-                      $
-                    </span>
-                    <input
-                      type="number"
-                      min={1}
-                      step={1}
-                      aria-label={`Monto programación ${idx + 1}`}
-                      value={row.amountInput}
-                      onChange={e => {
-                        const val = e.target.value
-                        setError(null)
-                        setRows(prev =>
-                          prev.map(r =>
-                            r.localKey === row.localKey
-                              ? { ...r, amountInput: val }
-                              : r,
-                          ),
-                        )
-                      }}
-                      placeholder="Monto CLP"
-                      className={cn(
-                        erpInputClass,
-                        'h-7 w-full pl-5 pr-2 text-right text-xs tabular-nums',
-                      )}
-                    />
-                  </div>
+                  <ClpAmountInput
+                    ariaLabel={`Monto programación ${idx + 1}`}
+                    value={row.amountClp}
+                    disabled={isSaving}
+                    onChangeValue={nextNum => {
+                      setError(null)
+                      setRows(prev =>
+                        prev.map(r =>
+                          r.localKey === row.localKey
+                            ? { ...r, amountClp: nextNum }
+                            : r,
+                        ),
+                      )
+                    }}
+                    placeholder="$0"
+                    className={cn(
+                      erpInputClass,
+                      'h-7 w-full px-2 text-right text-xs font-medium tabular-nums',
+                    )}
+                  />
                   <button
                     type="button"
                     disabled={isSaving}
@@ -389,7 +474,7 @@ export function ObligationScheduleModal({
                       )
                     }}
                     title="Quitar esta programación"
-                    className="rounded p-1 text-theme-text-muted hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded text-theme-text-muted hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -477,14 +562,15 @@ export function BulkScheduleModal({
   onClose: () => void
   onSaved: () => void
 }) {
+  const commonDateId = useId()
   const [scheduledDate, setScheduledDate] = useState('')
-  const [amountsByKey, setAmountsByKey] = useState<Record<string, string>>(() => {
-    const initial: Record<string, string> = {}
+  const [amountsByKey, setAmountsByKey] = useState<Record<string, number | null>>(() => {
+    const initial: Record<string, number | null> = {}
     for (const c of candidates) {
       initial[c.reconciliationKey] =
         c.availableToScheduleClp > 0
-          ? String(Math.round(c.availableToScheduleClp))
-          : ''
+          ? Math.round(c.availableToScheduleClp)
+          : null
     }
     return initial
   })
@@ -494,7 +580,7 @@ export function BulkScheduleModal({
   const totalToSchedule = useMemo(
     () =>
       candidates.reduce((sum, c) => {
-        const n = Number(amountsByKey[c.reconciliationKey] ?? 0)
+        const n = amountsByKey[c.reconciliationKey] ?? 0
         return sum + (Number.isFinite(n) && n > 0 ? Math.round(n) : 0)
       }, 0),
     [candidates, amountsByKey],
@@ -514,7 +600,7 @@ export function BulkScheduleModal({
     }> = []
 
     for (const c of candidates) {
-      const amt = Math.round(Number(amountsByKey[c.reconciliationKey] ?? 0))
+      const amt = Math.round(amountsByKey[c.reconciliationKey] ?? 0)
       if (!Number.isFinite(amt) || amt <= 0) {
         setError(`Ingrese un monto válido mayor a 0 para ${c.folioLabel}.`)
         return
@@ -571,21 +657,25 @@ export function BulkScheduleModal({
         </div>
 
         <div className="mt-3 space-y-3 text-xs">
-          <div className="flex flex-wrap items-end justify-between gap-3">
-            <label className="block space-y-1">
-              <span className="font-medium text-theme-text">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-theme-border bg-theme-bg/50 px-3 py-2">
+            <div className="flex flex-col gap-1">
+              <label
+                htmlFor={commonDateId}
+                className="block text-[11px] font-medium text-theme-text"
+              >
                 Fecha programada común
-              </span>
+              </label>
               <input
+                id={commonDateId}
                 type="date"
                 value={scheduledDate}
                 onChange={e => {
                   setScheduledDate(e.target.value)
                   setError(null)
                 }}
-                className={cn(erpInputClass, 'h-8 w-48')}
+                className={cn(erpInputClass, 'h-7 w-44 px-2 text-xs tabular-nums')}
               />
-            </label>
+            </div>
             <div className="text-right">
               <p className="text-[10px] font-semibold uppercase tracking-wide text-theme-text-muted">
                 Total a programar
@@ -600,53 +690,51 @@ export function BulkScheduleModal({
             <table className="w-full border-collapse text-left text-[11px]">
               <thead className="sticky top-0 bg-theme-bg text-[10px] uppercase text-theme-text-muted">
                 <tr>
-                  <th className="px-2 py-1.5">Obligación / Proveedor</th>
-                  <th className="px-2 py-1.5 text-right">Saldo</th>
-                  <th className="px-2 py-1.5 text-right">Disponible</th>
-                  <th className="px-2 py-1.5 text-right">Monto a programar</th>
+                  <th className="px-2.5 py-1.5">Obligación / Proveedor</th>
+                  <th className="px-2.5 py-1.5 text-right">Saldo</th>
+                  <th className="px-2.5 py-1.5 text-right">Disponible</th>
+                  <th className="px-2.5 py-1.5 text-right">Monto a programar</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-theme-border">
                 {candidates.map(c => {
-                  const val = amountsByKey[c.reconciliationKey] ?? ''
-                  const num = Number(val)
+                  const val = amountsByKey[c.reconciliationKey] ?? null
                   const exceeds =
-                    Number.isFinite(num) && num > c.availableToScheduleClp
+                    val !== null && val > c.availableToScheduleClp
                   return (
                     <tr key={c.reconciliationKey}>
-                      <td className="px-2 py-1.5">
+                      <td className="px-2.5 py-1.5">
                         <div className="font-medium text-theme-text">
                           {c.folioLabel}
                         </div>
-                        <div className="truncate max-w-[220px] text-[10px] text-theme-text-muted">
+                        <div className="max-w-[220px] truncate text-[10px] text-theme-text-muted">
                           {c.supplierName}
                         </div>
                       </td>
-                      <td className="px-2 py-1.5 text-right tabular-nums text-theme-text">
+                      <td className="px-2.5 py-1.5 text-right tabular-nums text-theme-text">
                         {formatClp(c.pendingBalanceClp)}
                       </td>
-                      <td className="px-2 py-1.5 text-right tabular-nums text-emerald-700 dark:text-emerald-400">
+                      <td className="px-2.5 py-1.5 text-right tabular-nums text-emerald-700 dark:text-emerald-400">
                         {formatClp(c.availableToScheduleClp)}
                       </td>
-                      <td className="px-2 py-1.5 text-right">
-                        <input
-                          type="number"
-                          min={1}
-                          max={c.availableToScheduleClp}
-                          step={1}
+                      <td className="px-2.5 py-1.5 text-right">
+                        <ClpAmountInput
+                          ariaLabel={`Monto a programar ${c.folioLabel}`}
                           value={val}
-                          onChange={e => {
-                            const nextVal = e.target.value
+                          disabled={isSaving}
+                          onChangeValue={nextVal => {
                             setError(null)
                             setAmountsByKey(prev => ({
                               ...prev,
                               [c.reconciliationKey]: nextVal,
                             }))
                           }}
+                          placeholder="$0"
                           className={cn(
                             erpInputClass,
-                            'h-7 w-32 text-right text-xs tabular-nums',
-                            exceeds && 'border-red-500 text-red-600',
+                            'h-7 w-36 px-2 text-right text-xs font-medium tabular-nums',
+                            exceeds &&
+                              'border-red-500 text-red-600 dark:text-red-400',
                           )}
                         />
                       </td>

@@ -250,20 +250,27 @@ export async function getReceiptInvoiceDueDates(): Promise<Array<{
 export async function setInvoiceDueDate(input: {
   candidateId?: string
   invoiceId?: string
+  bsaleDocumentId?: number
   dueDate: string | null
 }): Promise<{ ok: true; data: { candidate_id: string | null; invoice_id: string | null; due_date: string | null; validation_status?: string } } | { ok: false; error: string }> {
-  if (!input || ((input.candidateId === undefined) === (input.invoiceId === undefined)) ||
+  const hasCandidate = input?.candidateId !== undefined
+  const hasInvoice = input?.invoiceId !== undefined
+  const hasBsale = input?.bsaleDocumentId !== undefined
+  if (!input || (!hasCandidate && !hasInvoice && !hasBsale) ||
       (input.candidateId !== undefined && !isUuid(input.candidateId)) || (input.invoiceId !== undefined && !isUuid(input.invoiceId)) ||
+      (input.bsaleDocumentId !== undefined && (!Number.isInteger(input.bsaleDocumentId) || input.bsaleDocumentId <= 0)) ||
       (input.dueDate !== null && (typeof input.dueDate !== 'string' || !CIVIL_DATE_RE.test(input.dueDate)))) {
     return { ok: false, error: 'Factura o fecha de vencimiento inválida.' }
   }
   try {
     const db = await authorizedClient()
-    const { data, error } = await db.rpc('cxp_set_due_date', {
+    const rpcArgs = {
       p_candidate_id: input.candidateId ?? null,
       p_invoice_id: input.invoiceId ?? null,
       p_due_date: input.dueDate,
-    })
+      ...(hasBsale ? { p_bsale_document_id: input.bsaleDocumentId ?? null } : {}),
+    }
+    const { data, error } = await db.rpc('cxp_set_due_date', rpcArgs)
     if (error || !data) return { ok: false, error: extractSafeRpcError(error ?? {}, 'No se pudo guardar el vencimiento.') }
     revalidatePath('/dashboard/cuentas-por-pagar')
     return { ok: true, data }
@@ -1092,29 +1099,7 @@ export async function registerInvoicePayment(
   const operationId = typeof input?.operationId === 'string' ? input.operationId : ''
   try {
     const db = await authorizedClient()
-    let targetInvoiceId = typeof input?.invoiceId === 'string' ? input.invoiceId.trim() : ''
-
-    if (!targetInvoiceId && typeof input?.bsaleDocumentId === 'number') {
-      const incorporated = await executeEnableHistoricalPreBodegaInvoice(
-        db,
-        input.bsaleDocumentId,
-      )
-      if (!incorporated.ok) {
-        return {
-          ok: false,
-          code: incorporated.code,
-          error: incorporated.error,
-          uncertainOutcome: false,
-          operationId,
-        }
-      }
-      targetInvoiceId = incorporated.invoiceId
-    }
-
-    const result = await executeRegisterInvoicePayment(db, {
-      ...input,
-      invoiceId: targetInvoiceId,
-    })
+    const result = await executeRegisterInvoicePayment(db, input)
     if (result.ok) {
       revalidatePath('/dashboard/cuentas-por-pagar')
     }
@@ -2150,7 +2135,7 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
       admin
         .schema('adquisiciones')
         .from('suppliers')
-        .select('id, business_name, rut, rut_normalized, payment_terms, credit_days'),
+        .select('id, business_name, fantasy_name, rut, rut_normalized, payment_terms, credit_days'),
       fetchHistoricalPaidExcelExactMatchesForCaylo(supabase),
       fetchHistoricalPendingExcelExactMatchesForCaylo(supabase),
       fetchThirdPartyAdjustmentLinksForCaylo(supabase),
@@ -2627,6 +2612,73 @@ export async function syncCxpBsaleThirdPartyDocumentsAction(): Promise<
         error instanceof Error
           ? error.message
           : 'No se pudo encolar la sincronización de Bsale.',
+    }
+  }
+}
+
+export async function recognizeManualDebts(
+  bsaleDocumentIds: number[],
+): Promise<
+  | {
+      ok: true
+      data: {
+        recognized_count: number
+        already_recognized_count: number
+        total_processed: number
+        invoice_ids: string[]
+      }
+    }
+  | { ok: false; error: string }
+> {
+  if (!Array.isArray(bsaleDocumentIds) || bsaleDocumentIds.length === 0) {
+    return { ok: false, error: 'Seleccione al menos una factura para reconocer.' }
+  }
+  const uniqueIds = Array.from(
+    new Set(
+      bsaleDocumentIds.filter(
+        id => typeof id === 'number' && Number.isInteger(id) && id > 0,
+      ),
+    ),
+  )
+  if (uniqueIds.length === 0) {
+    return { ok: false, error: 'Las facturas seleccionadas no poseen documento Bsale válido.' }
+  }
+  if (uniqueIds.length > 100) {
+    return { ok: false, error: 'Puede reconocer como máximo 100 facturas por operación.' }
+  }
+  try {
+    const db = await authorizedClient()
+    const { data, error } = await db.rpc('cxp_recognize_manual_obligations', {
+      p_bsale_document_ids: uniqueIds,
+    })
+    if (error || !data) {
+      return {
+        ok: false,
+        error: extractSafeRpcError(
+          error ?? {},
+          'No se pudo reconocer la deuda seleccionada.',
+        ),
+      }
+    }
+    revalidatePath('/dashboard/cuentas-por-pagar')
+    return {
+      ok: true,
+      data: {
+        recognized_count: Number(data.recognized_count ?? 0),
+        already_recognized_count: Number(data.already_recognized_count ?? 0),
+        total_processed: Number(data.total_processed ?? uniqueIds.length),
+        invoice_ids: Array.isArray(data.invoice_ids)
+          ? (data.invoice_ids as string[])
+          : [],
+      },
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'No se pudo reconocer la deuda seleccionada.',
     }
   }
 }

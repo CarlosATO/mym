@@ -1182,17 +1182,17 @@ async function runUnitTests() {
     /Sin recepción en Bodega/
   )
 
-  // Factura operativa (>= 2026-10-01) sin recepción debe conservar el bloqueo de recepción en Bodega
+  // Una factura acreditada como pagada conserva su estado, aun sin recepción en Bodega.
   const finExcelAssumed =
     financialViewWithExcel.financialByKey[unmatchedOperational9991.reconciliationKey]
   assert.equal(
     finExcelAssumed.financialBalance.accreditationStatus,
     'HISTORICAL_EXCEL_PAID'
   )
-  assert.equal(finExcelAssumed.paymentBlock.primaryReasonCode, 'NO_WAREHOUSE_RECEIPT')
+  assert.equal(finExcelAssumed.paymentBlock.primaryReasonCode, 'ALREADY_FULLY_PAID')
   assert.equal(
     finExcelAssumed.paymentBlock.primaryReasonLabel,
-    'Pago bloqueado · Sin recepción en Bodega'
+    'Factura pagada (Saldo $0)'
   )
   assert.equal(finExcelAssumed.financialBalance.currentBalanceClp, 0)
   assert.equal(
@@ -1281,7 +1281,7 @@ async function runUnitTests() {
     siiInvoices.length
   )
 
-  // 2) FA 98958: Bloqueada por discrepancia monetaria (-$25.479), vencimiento sugerido desde OC (30 días -> 2026-11-27), saldo NO acreditado (null)
+  // 2) FA 98958: saldo histórico sin acreditar y discrepancia informativa.
   const fin98958 = financialView.financialByKey[fa98958.reconciliationKey]
   assert.ok(fin98958)
   assert.equal(fin98958.dueDateInfo.dueDate, '2026-11-27')
@@ -1290,12 +1290,12 @@ async function runUnitTests() {
   assert.equal(fin98958.financialBalance.currentBalanceClp, null)
   assert.equal(
     fin98958.financialBalance.accreditationStatus,
-    'BLOCKED_BY_DISCREPANCY'
+    'UNACCREDITED_HISTORICAL_PAYMENT'
   )
   assert.equal(fin98958.paymentBlock.isBlocked, true)
   assert.equal(
     fin98958.paymentBlock.primaryReasonCode,
-    'UNRESOLVED_MONETARY_DISCREPANCY'
+    'UNACCREDITED_PRIOR_PAYMENTS'
   )
 
   // 3) FA 1605: OC con "PRE PAGO" no adivina días de crédito (dueDate: null, Por confirmar), bloqueada por discrepancia (+2.677.500)
@@ -1344,7 +1344,7 @@ async function runUnitTests() {
   assert.doesNotMatch(inboxSource, /incorporateReceiptInvoices/)
   assert.doesNotMatch(detailPanelSource, /registerInvoicePayment/)
   assert.doesNotMatch(detailPanelSource, /confirmInvoiceFromFinancialPanel/)
-  assert.match(detailPanelSource, /HISTORICAL_PAYMENT_PENDING_LABEL/)
+  assert.match(detailPanelSource, /resolveFinancialAccreditationBadge/)
   assert.match(detailPanelSource, /getCxpBsaleDocumentSignedUrl/)
   assert.match(detailPanelSource, /getCxpWarehouseReceiptDocumentSignedUrl/)
 

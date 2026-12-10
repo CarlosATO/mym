@@ -1,5 +1,8 @@
 import { createAdminClient } from '@/lib/supabase/admin'
 import { composeBsaleProtectedSignal } from '@/lib/integraciones/bsale-sync-coordinator'
+import { createSupabaseCxpTributaryReferencePersistence } from '@/lib/integraciones/cxp-tributary-reference-persistence'
+import { createBsaleTributaryXmlUrlRecovery, processCxpTributaryDocument } from '@/lib/integraciones/cxp-tributary-reference-sync'
+import { runCxpTributaryOperationalJob, type TributaryWork } from '@/lib/integraciones/cxp-tributary-operational-job'
 import type {
   BsaleSyncQueueManager,
   BsaleSyncQueuedRequest,
@@ -140,6 +143,45 @@ export async function executeCxpThirdPartyDocumentsSyncJob(
     )
   }
 
+  // La variable debe habilitarse expresamente; las RPC también comprueban la frontera SQL.
+  const tributaryEnabled = process.env.CXP_TRIBUTARY_AUTOMATION_ENABLED === 'true'
+  const rpc = async (name: string, parameters: Record<string, unknown>) => {
+    const { data, error } = await admin.schema('public').rpc(name, parameters)
+    if (error) throw new Error('Error en operación tributaria CxP')
+    return data
+  }
+  const persistence = createSupabaseCxpTributaryReferencePersistence({
+    schema: () => ({ rpc: async (name, parameters) => {
+      const { data, error } = await admin.schema('public').rpc(name, parameters)
+      return { data, error }
+    } }),
+  })
+  const tributary = await runCxpTributaryOperationalJob(request.companyId, tributaryEnabled, {
+    claim: async (companyId, limit) => {
+      const data = await rpc('cxp_claim_tributary_xml_work', { p_company_id: companyId, p_limit: limit })
+      if (!Array.isArray(data)) throw new Error('Respuesta tributaria inválida')
+      return data as TributaryWork[]
+    },
+    process: document => processCxpTributaryDocument(document, {
+      enabled: true,
+      persistence,
+      recoverUrl: createBsaleTributaryXmlUrlRecovery(document.companyId),
+      signal: AbortSignal.timeout(20_000),
+    }),
+    finish: async (work, success, result) => {
+      const finished = await rpc('cxp_finish_tributary_xml_work', {
+        p_company_id: work.companyId, p_bsale_document_id: work.bsaleDocumentId,
+        p_lease_id: work.leaseId, p_success: success, p_result: result,
+      })
+      if (finished !== true) throw new Error('Reserva tributaria vencida')
+    },
+    retryPending: async (companyId, limit) => {
+      const data = await rpc('cxp_retry_tributary_pending', { p_company_id: companyId, p_limit: limit })
+      if (!data || typeof data !== 'object') throw new Error('Respuesta tributaria inválida')
+      return data as { attempted: number; failed: number }
+    },
+  })
+
   return {
     summary: {
       mode,
@@ -151,6 +193,7 @@ export async function executeCxpThirdPartyDocumentsSyncJob(
       upsertedUpdatedCount: summary.upsertedUpdatedCount,
       companyId: request.companyId,
       requestedBy: request.requestedBy,
+      tributary,
     },
   }
 }

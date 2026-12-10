@@ -1045,6 +1045,9 @@ export function buildFinancialStripModel(args: {
   } else if (payments.reversed_payment_count > 0) {
     balanceSubtext = `${payments.reversed_payment_count} ${payments.reversed_payment_count === 1 ? 'movimiento reversado' : 'movimientos reversados'}`
   }
+  if ((payments.credit_balance_clp ?? 0) > 0) {
+    balanceSubtext = `Saldo a favor ${formatFinancialClp(payments.credit_balance_clp, { allowDecimals: true })}`
+  }
 
   return {
     totalLabel: formatFinancialClp(payments.total_amount, { allowDecimals: true }),

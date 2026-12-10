@@ -49,6 +49,7 @@ export interface PurchaseOrderPaymentTermsInput {
 export interface SupplierCreditTermsInput {
   id: string
   business_name?: string | null
+  fantasy_name?: string | null
   rut?: string | null
   rut_normalized?: string | null
   payment_terms?: string | null
@@ -162,6 +163,7 @@ export interface ThirdPartyAdjustmentLinkInput {
   source_observation: string | null
   adjustment_amount_clp: number | null
   allocation_amount_clp: number | null
+  adjustment_pdf_url?: string | null
 }
 
 export interface LinkedThirdPartyAdjustment {
@@ -172,6 +174,7 @@ export interface LinkedThirdPartyAdjustment {
   adjustmentFolio: string
   adjustmentEmissionDate: string | null
   adjustmentAmountClp: number
+  adjustmentPdfUrl?: string | null
   allocationAmountClp: number | null
   effectiveAmountClp: number
   evidenceStatus: string
@@ -189,6 +192,7 @@ export interface ResolvedInvoiceFinancialBalance {
   siiTotalAmountClp: number | null
   accreditedTotalAmountClp: number | null
   creditNoteAmountClp: number | null
+  debitNoteAmountClp?: number | null
   initialBalanceClp: number | null
   priorPaidAmountClp: number | null
   modulePaidAmountClp: number | null
@@ -419,9 +423,29 @@ export function suggestScheduleAllocations(
 export interface ResolvedPaymentBlockInfo {
   isBlocked: boolean
   canRegisterPayment: boolean
+  operableBalanceClp?: number | null
   primaryReasonCode: PaymentBlockReasonCode
   primaryReasonLabel: string
   reasons: string[]
+}
+
+/**
+ * Retorna el saldo operable efectivo en CLP para una obligación financiera
+ * (acreditada, histórica pendiente Excel o SII válida operable sin clasificación previa),
+ * considerando NC/ND y pagos anteriores. Retorna 0 si está pagada o bloqueada.
+ */
+export function resolveEffectiveOperableBalanceClp(
+  overlay: InvoiceFinancialStatusOverlay | null | undefined,
+): number {
+  if (!overlay || overlay.financialBalance.isFullyPaid) return 0
+  if (!overlay.paymentBlock.canRegisterPayment) return 0
+  const raw =
+    overlay.financialBalance.currentBalanceClp ??
+    overlay.financialBalance.historicalPendingExcelEvidence
+      ?.pendingBalanceClp ??
+    overlay.paymentBlock.operableBalanceClp ??
+    0
+  return Math.max(0, Math.round(raw))
 }
 
 export interface InvoiceFinancialStatusOverlay {
@@ -439,8 +463,12 @@ export interface InvoiceFinancialStatusOverlay {
   financialBalance: ResolvedInvoiceFinancialBalance
   paymentBlock: ResolvedPaymentBlockInfo
   linkedAdjustments: LinkedThirdPartyAdjustment[]
+  /** Importe histórico Excel con identidad SII exacta, independiente del estado del saldo. */
+  historicalExcelCreditNoteAmountClp?: number | null
   paymentSchedule: ResolvedPaymentScheduleInfo
   effectivePaymentDate: string | null
+  supplierBusinessName?: string | null
+  supplierFantasyName?: string | null
 }
 
 export interface BsaleFinancialSummaryCounts {
@@ -561,9 +589,13 @@ export function resolveEntryDueDateInfo(params: {
     entry.dates.receiptDocumentDates[0] ??
     null
 
+  const isSiiCanceled = Boolean(
+    entry.siiStatus?.some(s => s.trim().toUpperCase().includes('ANU')),
+  )
   const canEditDueDate =
     Boolean(cxpCandidate?.candidate_id && !cxpCandidate.blocked_reason) ||
-    Boolean(cxpSummary?.id)
+    Boolean(cxpSummary?.id) ||
+    (!isSiiCanceled && entry.bsaleDocumentId !== null)
 
   // Evaluar términos de OC vinculadas y proveedor para conocer los días de crédito aplicables
   const linkedPos = entry.purchaseOrderIds
@@ -638,7 +670,7 @@ export function resolveEntryDueDateInfo(params: {
           ? `Proveedor: ${supplier.payment_terms}`
           : null
 
-  // 1. Si existe factura incorporada con due_date guardado en cuentas_por_pagar.invoices
+  // 1. Si existe factura incorporada con due_date confirmado en cuentas_por_pagar.invoices
   if (cxpSummary?.due_date) {
     return {
       dueDate: cxpSummary.due_date,
@@ -898,6 +930,7 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
       adjustmentFolio: String(link.adjustment_folio ?? '').trim() || 'S/F',
       adjustmentEmissionDate: link.adjustment_emission_date ?? null,
       adjustmentAmountClp,
+      adjustmentPdfUrl: link.adjustment_pdf_url ?? null,
       allocationAmountClp,
       effectiveAmountClp,
       evidenceStatus: link.evidence_status,
@@ -1034,7 +1067,14 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
         0,
         Math.round(Number(cxpSummary.credit_note_amount_clp ?? 0)),
       )
-      const netPayableAfterNc = Math.max(0, accreditedTotal - creditNoteClp)
+      const debitNoteClp = Math.max(
+        0,
+        Math.round(Number(cxpSummary.debit_note_amount_clp ?? 0)),
+      )
+      const netPayableAfterNc = Math.max(
+        0,
+        accreditedTotal - creditNoteClp + debitNoteClp,
+      )
       let initialBalance = netPayableAfterNc
       if (cxpSummary.prior_payment_status === 'PARTIAL_PRIOR_PAYMENTS') {
         initialBalance = Math.min(
@@ -1086,8 +1126,8 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
       let accreditationDetail =
         reversedCount > 0 && totalPaid === 0
           ? `${reversedCount} pago(s) anulado(s) · Saldo disponible`
-          : creditNoteClp > 0 && totalPaid === 0
-            ? `Validada · NC $${creditNoteClp.toLocaleString('es-CL')}`
+          : (creditNoteClp > 0 || debitNoteClp > 0) && totalPaid === 0
+            ? `Validada · NC $${creditNoteClp.toLocaleString('es-CL')} · ND $${debitNoteClp.toLocaleString('es-CL')}`
             : `Validada · Pagado $${totalPaid.toLocaleString('es-CL')}`
 
       if (isFullyPaid) {
@@ -1109,8 +1149,9 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
         accreditationDetail,
         isBalanceAccredited: true,
         siiTotalAmountClp: entry.monetary.siiTotalAmountClp,
-        accreditedTotalAmountClp: accreditedTotal,
-        creditNoteAmountClp: creditNoteClp,
+          accreditedTotalAmountClp: accreditedTotal,
+          creditNoteAmountClp: creditNoteClp,
+          debitNoteAmountClp: debitNoteClp,
         initialBalanceClp: resolvedInitialBalance,
         priorPaidAmountClp: priorPaid,
         modulePaidAmountClp: modulePaid,
@@ -1257,8 +1298,7 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
           },
         }
       } else {
-        const isBlockedByDiscrepancy =
-          hasUnresolvedMonetaryDiscrepancy || hasPendingDocumentaryLink
+        const isBlockedByDiscrepancy = hasPendingDocumentaryLink
         const preservedReversedCount =
           paymentsHistoryRecord?.reversed_payment_count ?? 0
         const preservedReversedAmount = Math.round(
@@ -1310,6 +1350,55 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
     const isRecognizedOrHistoricalPayable =
       isValidatedInCxp || isDirectPayableHistoricalPending
     const isServiceExpense = cxpCandidate?.purchase_type === 'SERVICES'
+    const isHistoricalUnreconciledDoc = Boolean(
+      entry.dates.siiEmissionDate && entry.dates.siiEmissionDate <= '2026-11-20',
+    )
+    const hasBlockingSiiToken = (entry.siiStatus ?? []).some(tok =>
+      ['RCD', 'RFP', 'RFT', 'ANU', 'REC', 'RECHAZADO', 'ANULADO'].includes(
+        tok.trim().toUpperCase(),
+      ),
+    )
+    const linkedAdjustments =
+      entry.bsaleDocumentId !== null
+        ? (linkedAdjustmentsByTargetBsaleId.get(entry.bsaleDocumentId) ?? [])
+        : []
+    const historicalCreditSource =
+      entry.bsaleDocumentId !== null && (entry.codeSii === '33' || entry.codeSii === '34')
+        ? historicalExcelByBsaleId.get(entry.bsaleDocumentId) ??
+          historicalPendingExcelByBsaleId.get(entry.bsaleDocumentId)
+        : undefined
+    const historicalExcelCreditNoteAmountClp =
+      historicalCreditSource && entry.issuerRutNormalized && entry.documentFolio &&
+      historicalCreditSource.issuer_rut_normalized === entry.issuerRutNormalized &&
+      historicalCreditSource.document_folio === entry.documentFolio
+        ? Math.max(0, Math.round(Number(historicalCreditSource.credit_note_amount_clp ?? 0)))
+        : null
+    const linkedNcClp = linkedAdjustments
+      .filter(a => a.adjustmentCodeSii === '61')
+      .reduce((acc, a) => acc + a.effectiveAmountClp, 0)
+    const linkedNdClp = linkedAdjustments
+      .filter(a => a.adjustmentCodeSii === '56')
+      .reduce((acc, a) => acc + a.effectiveAmountClp, 0)
+    const effectiveDirectSiiBalanceClp =
+      entry.monetary.siiTotalAmountClp !== null
+        ? Math.max(
+            0,
+            Math.round(entry.monetary.siiTotalAmountClp) -
+              linkedNcClp +
+              linkedNdClp,
+          )
+        : null
+    const isDirectPayableSiiDocument =
+      !isRecognizedOrHistoricalPayable &&
+      (!cxpInvoiceId || (paymentsHistoryRecord !== null && paymentsHistoryRecord.payment_count === 0)) &&
+      !financialBalance.isFullyPaid &&
+      entry.bsaleDocumentId !== null &&
+      (entry.codeSii === '33' || entry.codeSii === '34') &&
+      !hasPendingDocumentaryLink &&
+      !hasBlockingSiiToken &&
+      !isHistoricalUnreconciledDoc &&
+      (effectiveDirectSiiBalanceClp ?? 0) > 0 &&
+      cxpSummary?.validation_status !== 'REJECTED'
 
     if (hasPendingDocumentaryLink) {
       primaryReasonCode = 'PENDING_DOCUMENTARY_LINK'
@@ -1323,9 +1412,6 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
     }
 
     if (hasUnresolvedMonetaryDiscrepancy) {
-      if (primaryReasonCode === 'NONE' && !isRecognizedOrHistoricalPayable) {
-        primaryReasonCode = 'UNRESOLVED_MONETARY_DISCREPANCY'
-      }
       reasons.push(
         `Diferencia monetaria entre SII y Bodega (${
           (entry.monetary.differenceClp ?? 0) > 0 ? '+' : ''
@@ -1341,17 +1427,13 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
           'Factura histórica autorizada sin recepción previa en Bodega.',
         )
       } else {
-        if (primaryReasonCode === 'NONE' && !isRecognizedOrHistoricalPayable) {
-          primaryReasonCode = 'NO_WAREHOUSE_RECEIPT'
-        }
-        reasons.push('Factura SII sin recepción vinculada en Bodega.')
+        reasons.push(
+          'Factura SII sin recepción vinculada en Bodega (control informativo).',
+        )
       }
     }
 
     if (hasUnresolvedDateOrReceiptDiscrepancy && !hasNoWarehouseReceipt) {
-      if (primaryReasonCode === 'NONE' && !isRecognizedOrHistoricalPayable) {
-        primaryReasonCode = 'UNRESOLVED_DATE_OR_RECEIPT_DISCREPANCY'
-      }
       if (entry.dates.hasInconsistentReceiptDates) {
         reasons.push(
           'Las recepciones consolidadas registran múltiples fechas de documento distintas.',
@@ -1363,18 +1445,22 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
       }
     }
 
-    const linkedAdjustments =
-      entry.bsaleDocumentId !== null
-        ? (linkedAdjustmentsByTargetBsaleId.get(entry.bsaleDocumentId) ?? [])
-        : []
-
-    if (!financialBalance.isBalanceAccredited && !isDirectPayableHistoricalPending) {
-      if (primaryReasonCode === 'NONE') {
-        primaryReasonCode = 'UNACCREDITED_PRIOR_PAYMENTS'
+    if (
+      !financialBalance.isBalanceAccredited &&
+      !isDirectPayableHistoricalPending
+    ) {
+      if (isDirectPayableSiiDocument) {
+        reasons.push(
+          'Sin clasificación financiera previa: al programar o pagar se reconocerá la obligación por el total SII.',
+        )
+      } else {
+        if (primaryReasonCode === 'NONE') {
+          primaryReasonCode = 'UNACCREDITED_PRIOR_PAYMENTS'
+        }
+        reasons.push(
+          'Sin clasificación financiera acreditada (no se asume impaga ni se habilita para pago).',
+        )
       }
-      reasons.push(
-        'Sin clasificación financiera acreditada (no se asume impaga ni se habilita para pago).',
-      )
     }
 
     if (
@@ -1386,28 +1472,29 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
       reasons.push('La factura ya se encuentra íntegramente pagada (Saldo $0).')
     }
 
+    const operableAmountClp =
+      financialBalance.currentBalanceClp ??
+      (isDirectPayableSiiDocument ? effectiveDirectSiiBalanceClp : null) ??
+      0
+
     const canRegisterPayment =
-      (financialBalance.isBalanceAccredited || isDirectPayableHistoricalPending) &&
+      (financialBalance.isBalanceAccredited ||
+        isDirectPayableHistoricalPending ||
+        isDirectPayableSiiDocument) &&
       !financialBalance.isFullyPaid &&
       primaryReasonCode === 'NONE' &&
-      (financialBalance.currentBalanceClp ?? 0) > 0
+      operableAmountClp > 0
 
     const isBlocked = !canRegisterPayment && !financialBalance.isFullyPaid
 
     const primaryReasonLabel =
       primaryReasonCode === 'ALREADY_FULLY_PAID'
         ? 'Factura pagada (Saldo $0)'
-        : primaryReasonCode === 'UNRESOLVED_MONETARY_DISCREPANCY'
-          ? 'Pago bloqueado · Diferencia de monto SII vs. Bodega'
-          : primaryReasonCode === 'PENDING_DOCUMENTARY_LINK'
-            ? 'Pago bloqueado · Sin vínculo documental SII'
-            : primaryReasonCode === 'NO_WAREHOUSE_RECEIPT'
-              ? 'Pago bloqueado · Sin recepción en Bodega'
-              : primaryReasonCode === 'UNRESOLVED_DATE_OR_RECEIPT_DISCREPANCY'
-                ? 'Pago bloqueado · Discrepancia de fecha por validar'
-                : primaryReasonCode === 'UNACCREDITED_PRIOR_PAYMENTS'
-                  ? 'Sin clasificar · Excluida de pago'
-                  : 'Habilitada para registro de pagos'
+        : primaryReasonCode === 'PENDING_DOCUMENTARY_LINK'
+          ? 'Pago bloqueado · Sin vínculo documental SII'
+          : primaryReasonCode === 'UNACCREDITED_PRIOR_PAYMENTS'
+            ? 'Sin clasificar · Excluida de pago'
+            : 'Habilitada para registro de pagos'
 
     const matchedSchedules: PaymentScheduleInput[] = [
       ...(cxpInvoiceId ? (paymentSchedulesByInvoiceId.get(cxpInvoiceId) ?? []) : []),
@@ -1418,6 +1505,7 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
     const pendingForScheduleClp =
       financialBalance.currentBalanceClp ??
       financialBalance.historicalPendingExcelEvidence?.pendingBalanceClp ??
+      (isDirectPayableSiiDocument ? effectiveDirectSiiBalanceClp : null) ??
       0
     const paymentSchedule = resolvePaymentScheduleInfo({
       schedules: matchedSchedules,
@@ -1464,13 +1552,23 @@ export function buildBsaleBodegaFinancialReconciliationView(params: {
       paymentBlock: {
         isBlocked,
         canRegisterPayment,
+        operableBalanceClp: canRegisterPayment ? operableAmountClp : 0,
         primaryReasonCode,
         primaryReasonLabel,
         reasons,
       },
       linkedAdjustments,
+      historicalExcelCreditNoteAmountClp,
       paymentSchedule,
       effectivePaymentDate,
+      supplierBusinessName:
+        (entry.issuerRutNormalized
+          ? suppliersByRut.get(entry.issuerRutNormalized)?.business_name
+          : null) ?? null,
+      supplierFantasyName:
+        (entry.issuerRutNormalized
+          ? suppliersByRut.get(entry.issuerRutNormalized)?.fantasy_name
+          : null) ?? null,
     }
 
     financialByKey[entry.reconciliationKey] = overlay

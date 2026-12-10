@@ -1,6 +1,8 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { resolveUndocumentedHistoricalCreditClp } from './historical-credit-display'
+
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   AlertTriangle,
@@ -10,6 +12,7 @@ import {
   FileText,
   Loader2,
   Lock,
+  Pencil,
   ReceiptText,
   Wallet,
   X,
@@ -31,6 +34,7 @@ import { cn } from '@/lib/utils'
 import { PurchaseOrderInvoiceViewerModal } from '@/modules/adquisiciones/ordenes-compra/purchase-order-invoice-viewer-modal'
 import type { ReconciledInvoiceEntry } from './bsale-bodega-reconciliation'
 import {
+  resolveEffectiveOperableBalanceClp,
   resolvePaymentScheduleInfo,
   type InvoiceFinancialStatusOverlay,
   type ResolvedPaymentScheduleInfo,
@@ -39,6 +43,8 @@ import {
   ObligationScheduleModal,
   ScheduleTimingBadge,
 } from './payment-schedule-modals'
+import { DueDateEditModal } from './due-date-edit-modal'
+import { RecognizeDebtModal } from './recognize-debt-modal'
 import {
   resolveOperationIdForAttempt,
   type OperationAttemptTracker,
@@ -82,6 +88,13 @@ interface BsaleReconciliationDetailPanelProps {
     reconciliationKey: string,
     next: ResolvedPaymentScheduleInfo,
   ) => void
+  onDueDateUpdated?: (
+    reconciliationKey: string,
+    next: {
+      dueDateInfo: InvoiceFinancialStatusOverlay['dueDateInfo']
+      cxpInvoiceId: string | null
+    },
+  ) => void
 }
 
 type ViewerMode =
@@ -122,29 +135,34 @@ function StripMetric({
   value,
   subtext,
   tone = 'default',
+  action,
 }: {
   label: string
   value: string
   subtext: string | null
   tone?: 'default' | 'match' | 'difference' | 'muted'
+  action?: ReactNode
 }) {
   return (
     <div className="min-w-0 px-3 py-2">
       <p className="truncate text-[10px] font-bold uppercase tracking-wider text-theme-text-muted">
         {label}
       </p>
-      <p
-        className={cn(
-          'truncate text-sm font-bold tabular-nums',
-          tone === 'match' && 'text-emerald-700 dark:text-emerald-300',
-          tone === 'difference' && 'text-amber-700 dark:text-amber-300',
-          tone === 'muted' && 'text-theme-text-muted',
-          tone === 'default' && 'text-theme-text',
-        )}
-        title={value}
-      >
-        {value}
-      </p>
+      <div className="flex items-center gap-1.5 min-w-0">
+        <p
+          className={cn(
+            'truncate text-sm font-bold tabular-nums',
+            tone === 'match' && 'text-emerald-700 dark:text-emerald-300',
+            tone === 'difference' && 'text-amber-700 dark:text-amber-300',
+            tone === 'muted' && 'text-theme-text-muted',
+            tone === 'default' && 'text-theme-text',
+          )}
+          title={value}
+        >
+          {value}
+        </p>
+        {action}
+      </div>
       {subtext && (
         <p
           className="truncate text-[10.5px] leading-tight text-theme-text-muted"
@@ -190,6 +208,7 @@ function BsaleReconciliationDetailPanelContent({
   onClose,
   onFinancialUpdated,
   onScheduleUpdated,
+  onDueDateUpdated,
 }: {
   entry: ReconciledInvoiceEntry
   financial?: InvoiceFinancialStatusOverlay | null
@@ -199,13 +218,23 @@ function BsaleReconciliationDetailPanelContent({
     reconciliationKey: string,
     next: ResolvedPaymentScheduleInfo,
   ) => void
+  onDueDateUpdated?: (
+    reconciliationKey: string,
+    next: {
+      dueDateInfo: InvoiceFinancialStatusOverlay['dueDateInfo']
+      cxpInvoiceId: string | null
+    },
+  ) => void
 }) {
   const router = useRouter()
   const [viewer, setViewer] = useState<ViewerMode | null>(null)
   const [loadingBodegaDocs, setLoadingBodegaDocs] = useState(false)
   const [docError, setDocError] = useState<string | null>(null)
+  const [isDueDateModalOpen, setIsDueDateModalOpen] = useState(false)
   const [dueDateDraft, setDueDateDraft] = useState(
-    financial?.dueDateInfo.dueDate ?? '',
+    financial?.dueDateInfo.dueDate ??
+      financial?.dueDateInfo.suggestedDueDate ??
+      '',
   )
   const [savingDueDate, setSavingDueDate] = useState(false)
   const [dueDateFeedback, setDueDateFeedback] = useState<{
@@ -225,6 +254,8 @@ function BsaleReconciliationDetailPanelContent({
   const [isSubmittingReversal, setIsSubmittingReversal] = useState(false)
   const reversalAttemptRef = useRef<OperationAttemptTracker | null>(null)
   const [isScheduleModalOpen, setIsScheduleModalOpen] = useState(false)
+  const [isRecognizeDebtModalOpen, setIsRecognizeDebtModalOpen] =
+    useState(false)
   const [cancellingScheduleId, setCancellingScheduleId] = useState<string | null>(
     null,
   )
@@ -260,6 +291,7 @@ function BsaleReconciliationDetailPanelContent({
       balance: {
         total_amount?: number | null
         credit_note_amount_clp?: number | null
+        debit_note_amount_clp?: number | null
         initial_balance?: number | null
         prior_paid_amount?: number | null
         module_paid_amount?: number | null
@@ -281,11 +313,14 @@ function BsaleReconciliationDetailPanelContent({
         const ncClp = Math.round(
           Number(balance.credit_note_amount_clp ?? prev.financialBalance.creditNoteAmountClp ?? 0),
         )
+        const ndClp = Math.round(
+          Number(balance.debit_note_amount_clp ?? prev.financialBalance.debitNoteAmountClp ?? 0),
+        )
         const currentClp = Math.round(Number(balance.current_balance ?? 0))
         const totalPaidClp = Math.round(Number(balance.total_paid_amount ?? 0))
         const priorPaidClp = Math.round(Number(balance.prior_paid_amount ?? 0))
         const modulePaidClp = Math.round(Number(balance.module_paid_amount ?? 0))
-        const initialClp = Math.round(Number(balance.initial_balance ?? totalClp - ncClp))
+        const initialClp = Math.round(Number(balance.initial_balance ?? totalClp - ncClp + ndClp))
         const isFullyPaid = Boolean(balance.is_fully_paid) || currentClp === 0
         const activeCount = nextHistory.filter(p => !p.is_reversed).length
         const reversedCount = nextHistory.filter(p => p.is_reversed).length
@@ -313,6 +348,7 @@ function BsaleReconciliationDetailPanelContent({
             isBalanceAccredited: true,
             accreditedTotalAmountClp: totalClp,
             creditNoteAmountClp: ncClp,
+            debitNoteAmountClp: ndClp,
             initialBalanceClp: initialClp,
             priorPaidAmountClp: priorPaidClp,
             modulePaidAmountClp: modulePaidClp,
@@ -487,11 +523,12 @@ function BsaleReconciliationDetailPanelContent({
           Number(balance.total_amount ?? entry.monetary.siiTotalAmountClp ?? 0),
         )
         const ncClp = Math.round(Number(balance.credit_note_amount_clp ?? 0))
+        const ndClp = Math.round(Number(balance.debit_note_amount_clp ?? 0))
         const currentClp = Math.round(
-          Number(balance.current_balance ?? Math.max(totalClp - ncClp, 0)),
+          Number(balance.current_balance ?? Math.max(totalClp - ncClp + ndClp, 0)),
         )
         const initialClp = Math.round(
-          Number(balance.initial_balance ?? Math.max(totalClp - ncClp, 0)),
+          Number(balance.initial_balance ?? Math.max(totalClp - ncClp + ndClp, 0)),
         )
         const totalPaidClp = Math.round(Number(balance.total_paid_amount ?? 0))
         const isFullyPaid = Boolean(balance.is_fully_paid) || currentClp === 0
@@ -521,6 +558,7 @@ function BsaleReconciliationDetailPanelContent({
             isBalanceAccredited: true,
             accreditedTotalAmountClp: totalClp,
             creditNoteAmountClp: ncClp,
+            debitNoteAmountClp: ndClp,
             initialBalanceClp: initialClp,
             priorPaidAmountClp: Math.round(
               Number(balance.prior_paid_amount ?? 0),
@@ -838,24 +876,89 @@ function BsaleReconciliationDetailPanelContent({
     router,
   ])
 
+  const openDueDateModal = useCallback(() => {
+    const preloaded =
+      effectiveFinancial?.dueDateInfo.dueDate ??
+      effectiveFinancial?.dueDateInfo.suggestedDueDate ??
+      ''
+    setDueDateDraft(preloaded)
+    setDueDateFeedback(null)
+    setIsDueDateModalOpen(true)
+  }, [effectiveFinancial])
+
   const handleSaveDueDate = useCallback(async () => {
-    if (!financial?.dueDateInfo.canEditDueDate || !dueDateDraft) return
+    const canEdit =
+      Boolean(effectiveFinancial?.dueDateInfo.canEditDueDate) ||
+      entry.bsaleDocumentId !== null
+    if (!canEdit || !dueDateDraft) {
+      setDueDateFeedback({
+        tone: 'red',
+        message: 'Seleccione una fecha de vencimiento válida.',
+      })
+      return
+    }
+    const issueDateStr =
+      entry.dates.siiEmissionDate ?? entry.dates.receiptDocumentDates[0] ?? null
+    if (issueDateStr && dueDateDraft < issueDateStr) {
+      setDueDateFeedback({
+        tone: 'red',
+        message: `El vencimiento no puede ser anterior a la emisión (${formatCivilDate(issueDateStr)}).`,
+      })
+      return
+    }
     setSavingDueDate(true)
     setDueDateFeedback(null)
     try {
+      const candidateId = effectiveFinancial?.cxpCandidateId ?? undefined
+      const invoiceId = effectiveFinancial?.cxpInvoiceId ?? undefined
       const res = await setInvoiceDueDate({
-        candidateId: financial.cxpCandidateId ?? undefined,
-        invoiceId: financial.cxpInvoiceId ?? undefined,
+        candidateId,
+        invoiceId,
+        bsaleDocumentId:
+          entry.bsaleDocumentId !== null ? entry.bsaleDocumentId : undefined,
         dueDate: dueDateDraft,
       })
       if (!res.ok) {
         setDueDateFeedback({ tone: 'red', message: res.error })
         return
       }
+      const nextDueDateInfo: InvoiceFinancialStatusOverlay['dueDateInfo'] = {
+        ...(effectiveFinancial?.dueDateInfo ?? {
+          dueDate: dueDateDraft,
+          suggestedDueDate: null,
+          source: 'MANUAL',
+          sourceLabel: 'Confirmado manualmente',
+          creditDaysApplied: null,
+          rawTermsSummary: null,
+          hasAmbiguousPurchaseOrderTerms: false,
+          canEditDueDate: true,
+        }),
+        dueDate: dueDateDraft,
+        source: 'MANUAL',
+        sourceLabel: 'Confirmado manualmente',
+        canEditDueDate: true,
+      }
+      const resolvedInvoiceId =
+        res.data.invoice_id ?? effectiveFinancial?.cxpInvoiceId ?? null
+      setLocalFinancial(prev =>
+        prev
+          ? {
+              ...prev,
+              cxpInvoiceId: resolvedInvoiceId,
+              dueDateInfo: nextDueDateInfo,
+            }
+          : prev,
+      )
+      onDueDateUpdated?.(entry.reconciliationKey, {
+        dueDateInfo: nextDueDateInfo,
+        cxpInvoiceId: resolvedInvoiceId,
+      })
       setDueDateFeedback({
         tone: 'emerald',
-        message: `Vencimiento actualizado a ${formatCivilDate(dueDateDraft)}.`,
+        message: `Vencimiento confirmado: ${formatCivilDate(dueDateDraft)}.`,
       })
+      setIsDueDateModalOpen(false)
+      onFinancialUpdated?.()
       router.refresh()
     } catch {
       setDueDateFeedback({
@@ -865,7 +968,17 @@ function BsaleReconciliationDetailPanelContent({
     } finally {
       setSavingDueDate(false)
     }
-  }, [dueDateDraft, financial, router])
+  }, [
+    dueDateDraft,
+    effectiveFinancial,
+    entry.bsaleDocumentId,
+    entry.dates.receiptDocumentDates,
+    entry.dates.siiEmissionDate,
+    entry.reconciliationKey,
+    onDueDateUpdated,
+    onFinancialUpdated,
+    router,
+  ])
 
   const supplierDisplayName =
     entry.bodegaSupplierName ||
@@ -1109,6 +1222,24 @@ function BsaleReconciliationDetailPanelContent({
           const totalPaidClp =
             fb?.totalPaidAmountClp ?? fb?.modulePaidAmountClp ?? 0
           const dueDateStr = effectiveFinancial?.dueDateInfo.dueDate ?? null
+          const dueDateSource = effectiveFinancial?.dueDateInfo.source ?? 'UNKNOWN'
+          const isDueDateConfirmed =
+            Boolean(dueDateStr) &&
+            (dueDateSource === 'SAVED' || dueDateSource === 'MANUAL')
+          const dueDateDisplayValue = dueDateStr
+            ? isDueDateConfirmed
+              ? formatCivilDate(dueDateStr)
+              : `Ref. ${formatCivilDate(dueDateStr)}`
+            : 'Por confirmar'
+          const isSiiCanceled = Boolean(
+            entry.siiStatus?.some(s => s.trim().toUpperCase().includes('ANU')),
+          )
+          const canEditDueDateHeader =
+            !fb?.isFullyPaid &&
+            fb?.accreditationStatus !== 'HISTORICAL_EXCEL_PAID' &&
+            !isSiiCanceled &&
+            (Boolean(effectiveFinancial?.dueDateInfo.canEditDueDate) ||
+              entry.bsaleDocumentId !== null)
           const nextScheduledStr = sched?.scheduledPaymentDate ?? null
 
           return (
@@ -1175,20 +1306,37 @@ function BsaleReconciliationDetailPanelContent({
               />
               <StripMetric
                 label="Vencimiento / Próx. pago"
-                value={dueDateStr ? formatCivilDate(dueDateStr) : 'Sin venc.'}
+                value={dueDateDisplayValue}
                 subtext={
                   nextScheduledStr
                     ? `Próx. pago: ${formatCivilDate(nextScheduledStr)}`
-                    : sched?.nextTimingStatus === 'FULFILLED'
-                      ? 'Programación cumplida'
-                      : 'Sin fecha programada'
+                    : isDueDateConfirmed
+                      ? 'Vencimiento confirmado'
+                      : dueDateStr
+                        ? `Referencial (${effectiveFinancial?.dueDateInfo.sourceLabel ?? 'Por confirmar'})`
+                        : sched?.nextTimingStatus === 'FULFILLED'
+                          ? 'Programación cumplida'
+                          : 'Sin fecha programada'
                 }
                 tone={
                   sched?.nextTimingStatus === 'OVERDUE'
                     ? 'difference'
-                    : nextScheduledStr
+                    : isDueDateConfirmed || nextScheduledStr
                       ? 'match'
                       : 'muted'
+                }
+                action={
+                  canEditDueDateHeader ? (
+                    <button
+                      type="button"
+                      onClick={openDueDateModal}
+                      title="Editar o confirmar vencimiento"
+                      aria-label="Editar vencimiento"
+                      className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded border border-theme-border bg-theme-surface text-theme-text-muted transition-colors hover:border-sky-500 hover:text-sky-600 dark:hover:text-sky-400"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                  ) : null
                 }
               />
             </section>
@@ -1203,7 +1351,7 @@ function BsaleReconciliationDetailPanelContent({
 
         {/* CONTENIDO INTERNO CON DESPLAZAMIENTO */}
         <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-theme-border">
-          {/* INCIDENCIAS BLOQUEANTES (SIEMPRE VISIBLES) */}
+          {/* ADVERTENCIAS INFORMATIVAS Y BLOQUEOS REALES */}
           {(() => {
             const blockingAlerts = alerts.filter(a => a.tone === 'amber')
             const hasBlockingPayment = Boolean(
@@ -1211,7 +1359,21 @@ function BsaleReconciliationDetailPanelContent({
                 effectiveFinancial.paymentBlock.primaryReasonCode !==
                   'ALREADY_FULLY_PAID',
             )
-            if (!hasBlockingPayment && blockingAlerts.length === 0) return null
+            const showNoReceiptInfoWarning =
+              !hasBlockingPayment &&
+              !effectiveFinancial?.financialBalance.isFullyPaid &&
+              entry.receptionStatus === 'NO_RECEIPT' &&
+              !entry.hasAdministrativeServiceReception &&
+              !entry.directExpense
+
+            if (
+              !hasBlockingPayment &&
+              !showNoReceiptInfoWarning &&
+              blockingAlerts.length === 0
+            ) {
+              return null
+            }
+
             return (
               <section className="bg-amber-500/[0.06] px-3.5 py-2 space-y-1.5">
                 {hasBlockingPayment && effectiveFinancial && (
@@ -1226,6 +1388,20 @@ function BsaleReconciliationDetailPanelContent({
                           {effectiveFinancial.paymentBlock.reasons.join(' · ')}
                         </p>
                       )}
+                    </div>
+                  </div>
+                )}
+                {showNoReceiptInfoWarning && (
+                  <div className="flex items-start gap-2 rounded border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[11px] text-sky-900 dark:text-sky-200">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                    <div>
+                      <span className="font-semibold">
+                        Sin recepción en Bodega (control informativo):
+                      </span>{' '}
+                      <span>
+                        La ausencia de recepción no impide operar. Puedes
+                        programar pagos o registrar abonos/pagos directamente.
+                      </span>
                     </div>
                   </div>
                 )}
@@ -1247,17 +1423,10 @@ function BsaleReconciliationDetailPanelContent({
 
           {/* ACCIONES PRINCIPALES (SIN DUPLICADOS) */}
           {(() => {
-            const fb = effectiveFinancial?.financialBalance
             const sched = effectiveFinancial?.paymentSchedule
-            const pendingClp = Math.round(
-              fb?.currentBalanceClp ??
-                fb?.historicalPendingExcelEvidence?.pendingBalanceClp ??
-                0,
-            )
-            const canPay = Boolean(
-              effectiveFinancial?.paymentBlock.canRegisterPayment &&
-                pendingClp > 0,
-            )
+            const pendingClp =
+              resolveEffectiveOperableBalanceClp(effectiveFinancial)
+            const canPay = pendingClp > 0
             const canSchedule = canPay
 
             return (
@@ -1290,6 +1459,32 @@ function BsaleReconciliationDetailPanelContent({
                         Reconocer como servicio
                       </button>
                     )}
+                    {!effectiveFinancial?.financialBalance.isFullyPaid &&
+                      !effectiveFinancial?.cxpInvoiceId &&
+                      entry.bsaleDocumentId !== null &&
+                      (entry.codeSii === '33' || entry.codeSii === '34') &&
+                      !entry.siiStatus?.some(s =>
+                        s.trim().toUpperCase().includes('ANU'),
+                      ) &&
+                      effectiveFinancial?.paymentBlock.primaryReasonCode !==
+                        'PENDING_DOCUMENTARY_LINK' &&
+                      effectiveFinancial?.paymentBlock.primaryReasonCode !==
+                        'UNACCREDITED_PRIOR_PAYMENTS' &&
+                      effectiveFinancial?.financialBalance.accreditationStatus !==
+                        'HISTORICAL_EXCEL_PAID' &&
+                      effectiveFinancial?.financialBalance.accreditationStatus !==
+                        'HISTORICAL_EXCEL_PENDING' &&
+                      resolveEffectiveOperableBalanceClp(effectiveFinancial) >
+                        0 && (
+                        <button
+                          type="button"
+                          onClick={() => setIsRecognizeDebtModalOpen(true)}
+                          className="inline-flex h-7 items-center gap-1 rounded-md bg-amber-600 px-2.5 text-xs font-semibold text-white hover:bg-amber-700"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          <span>Reconocer deuda</span>
+                        </button>
+                      )}
                     {canSchedule && (
                       <button
                         type="button"
@@ -1448,12 +1643,8 @@ function BsaleReconciliationDetailPanelContent({
           {/* SECCIÓN 1: PROGRAMACIONES */}
           {effectiveFinancial && (() => {
             const sched = effectiveFinancial.paymentSchedule
-            const pendingClp = Math.round(
-              effectiveFinancial.financialBalance.currentBalanceClp ??
-                effectiveFinancial.financialBalance
-                  .historicalPendingExcelEvidence?.pendingBalanceClp ??
-                0,
-            )
+            const pendingClp =
+              resolveEffectiveOperableBalanceClp(effectiveFinancial)
             const activeItems = sched.items.filter(i => i.status === 'ACTIVE')
             const historyItems = sched.items.filter(
               i => i.status === 'FULFILLED' || i.status === 'CANCELLED',
@@ -1611,41 +1802,6 @@ function BsaleReconciliationDetailPanelContent({
                     {scheduleFeedback.message}
                   </p>
                 )}
-
-                {isScheduleModalOpen && (
-                  <ObligationScheduleModal
-                    target={{
-                      reconciliationKey: entry.reconciliationKey,
-                      invoiceId: effectiveFinancial.cxpInvoiceId,
-                      bsaleDocumentId: entry.bsaleDocumentId,
-                      folioLabel: entry.directExpense
-                        ? entry.documentFolio
-                          ? `Folio ${entry.documentFolio}`
-                          : entry.directExpense.concept
-                        : `FA ${entry.documentFolio ?? 'S/F'}`,
-                      supplierName:
-                        entry.bodegaSupplierName ||
-                        entry.bsaleSupplierName ||
-                        'Proveedor sin nombre',
-                      dueDate: effectiveFinancial.dueDateInfo.dueDate,
-                      pendingBalanceClp: pendingClp,
-                      isFullyPaid:
-                        effectiveFinancial.financialBalance.isFullyPaid,
-                      scheduleInfo: sched,
-                    }}
-                    onClose={() => setIsScheduleModalOpen(false)}
-                    onSaved={(reconciliationKey, resolved) => {
-                      setLocalFinancial(prev =>
-                        prev ? { ...prev, paymentSchedule: resolved } : prev,
-                      )
-                      onScheduleUpdated?.(reconciliationKey, resolved)
-                      setScheduleFeedback({
-                        tone: 'emerald',
-                        message: 'Programación actualizada.',
-                      })
-                    }}
-                  />
-                )}
               </CollapsibleDetailSection>
             )
           })()}
@@ -1766,16 +1922,29 @@ function BsaleReconciliationDetailPanelContent({
             )
           })()}
 
-          {/* SECCIÓN 4: NOTAS DE CRÉDITO Y DÉBITO */}
-          <CollapsibleDetailSection
-            title="Notas de crédito y débito"
-            count={effectiveFinancial?.linkedAdjustments.length ?? 0}
-            defaultOpen={false}
-          >
-            {effectiveFinancial &&
-            effectiveFinancial.linkedAdjustments.length > 0 ? (
+           {/* SECCIÓN 4: NOTAS DE CRÉDITO Y DÉBITO */}
+          {(() => {
+            const historicalCreditAmount = resolveUndocumentedHistoricalCreditClp(effectiveFinancial)
+            const hasHistoricalCredit = historicalCreditAmount > 0
+            const linkedAdjustments = effectiveFinancial?.linkedAdjustments ?? []
+
+            return (
+              <CollapsibleDetailSection
+                title="Notas de crédito y débito"
+                count={linkedAdjustments.length + (hasHistoricalCredit ? 1 : 0)}
+                defaultOpen={false}
+              >
+            {linkedAdjustments.length > 0 || hasHistoricalCredit ? (
               <div className="divide-y divide-theme-border rounded border border-theme-border bg-theme-surface px-2.5">
-                {effectiveFinancial.linkedAdjustments.map(adj => (
+                {hasHistoricalCredit && (
+                  <div className="grid grid-cols-[auto_1fr_auto] items-center gap-x-2 gap-y-0.5 py-1.5 text-[11px]">
+                    <span className="font-semibold text-amber-800 dark:text-amber-200">NC histórica</span>
+                    <span className="min-w-0 truncate text-theme-text">Folio y documento tributario no disponibles</span>
+                    <span className="font-bold tabular-nums text-theme-text">{formatClp(historicalCreditAmount)}</span>
+                    <span className="col-span-2 text-[10px] text-theme-text-muted">Origen Excel · sin respaldo documental individualizado</span>
+                  </div>
+                )}
+                {linkedAdjustments.map(adj => (
                   <div
                     key={adj.id}
                     className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-[11px]"
@@ -1800,7 +1969,9 @@ function BsaleReconciliationDetailPanelContent({
                 Sin notas de crédito ni débito vinculadas.
               </p>
             )}
-          </CollapsibleDetailSection>
+              </CollapsibleDetailSection>
+            )
+          })()}
 
           {/* SECCIÓN 5: DOCUMENTO TRIBUTARIO Y VENCIMIENTO */}
           <CollapsibleDetailSection title="Documento tributario" defaultOpen={false}>
@@ -2085,6 +2256,42 @@ function BsaleReconciliationDetailPanelContent({
           })()}
         </div>
 
+        {isScheduleModalOpen && effectiveFinancial && (
+          <ObligationScheduleModal
+            target={{
+              reconciliationKey: entry.reconciliationKey,
+              invoiceId: effectiveFinancial.cxpInvoiceId,
+              bsaleDocumentId: entry.bsaleDocumentId,
+              folioLabel: entry.directExpense
+                ? entry.documentFolio
+                  ? `Folio ${entry.documentFolio}`
+                  : entry.directExpense.concept
+                : `FA ${entry.documentFolio ?? 'S/F'}`,
+              supplierName:
+                entry.bodegaSupplierName ||
+                entry.bsaleSupplierName ||
+                'Proveedor sin nombre',
+              dueDate: effectiveFinancial.dueDateInfo.dueDate,
+              pendingBalanceClp:
+                resolveEffectiveOperableBalanceClp(effectiveFinancial),
+              isFullyPaid: effectiveFinancial.financialBalance.isFullyPaid,
+              scheduleInfo: effectiveFinancial.paymentSchedule,
+            }}
+            onClose={() => setIsScheduleModalOpen(false)}
+            onSaved={(reconciliationKey, resolved) => {
+              setLocalFinancial(prev =>
+                prev ? { ...prev, paymentSchedule: resolved } : prev,
+              )
+              onScheduleUpdated?.(reconciliationKey, resolved)
+              setScheduleFeedback({
+                tone: 'emerald',
+                message: 'Programación actualizada.',
+              })
+              router.refresh()
+            }}
+          />
+        )}
+
         {viewer && (
           <PurchaseOrderInvoiceViewerModal
             key={`${viewer.kind}:${viewer.initialDocumentId ?? viewer.documents[0]?.id ?? 'doc'}`}
@@ -2096,6 +2303,91 @@ function BsaleReconciliationDetailPanelContent({
             onClose={() => setViewer(null)}
           />
         )}
+
+        <DueDateEditModal
+          target={
+            isDueDateModalOpen
+              ? {
+                  reconciliationKey: entry.reconciliationKey,
+                  folioTitle,
+                  supplierDisplayName,
+                  issueDate:
+                    entry.dates.siiEmissionDate ??
+                    entry.dates.receiptDocumentDates[0] ??
+                    null,
+                  candidateId: effectiveFinancial?.cxpCandidateId ?? null,
+                  invoiceId: effectiveFinancial?.cxpInvoiceId ?? null,
+                  bsaleDocumentId: entry.bsaleDocumentId,
+                  dueDateInfo: effectiveFinancial?.dueDateInfo ?? null,
+                }
+              : null
+          }
+          onClose={() => setIsDueDateModalOpen(false)}
+          onSaved={({ dueDateInfo: nextDueDateInfo, cxpInvoiceId: resolvedInvoiceId }) => {
+            setLocalFinancial(prev =>
+              prev
+                ? {
+                    ...prev,
+                    cxpInvoiceId: resolvedInvoiceId,
+                    dueDateInfo: nextDueDateInfo,
+                  }
+                : prev,
+            )
+            onDueDateUpdated?.(entry.reconciliationKey, {
+              dueDateInfo: nextDueDateInfo,
+              cxpInvoiceId: resolvedInvoiceId,
+            })
+            setDueDateDraft(nextDueDateInfo.dueDate ?? '')
+            setDueDateFeedback({
+              tone: 'emerald',
+              message: nextDueDateInfo.dueDate
+                ? `Vencimiento confirmado: ${formatCivilDate(nextDueDateInfo.dueDate)}.`
+                : 'Vencimiento actualizado.',
+            })
+            onFinancialUpdated?.()
+            router.refresh()
+          }}
+        />
+
+        <RecognizeDebtModal
+          targets={
+            isRecognizeDebtModalOpen && entry.bsaleDocumentId !== null
+              ? [
+                  {
+                    reconciliationKey: entry.reconciliationKey,
+                    bsaleDocumentId: entry.bsaleDocumentId,
+                    folioTitle,
+                    supplierDisplayName,
+                    amountClp:
+                      resolveEffectiveOperableBalanceClp(effectiveFinancial),
+                  },
+                ]
+              : []
+          }
+          onClose={() => setIsRecognizeDebtModalOpen(false)}
+          onSuccess={({ invoiceIds }) => {
+            const recognizedId = invoiceIds[0] ?? null
+            setLocalFinancial(prev =>
+              prev
+                ? {
+                    ...prev,
+                    cxpInvoiceId: recognizedId ?? prev.cxpInvoiceId,
+                    cxpValidationStatus: 'VALIDATED',
+                    financialBalance: {
+                      ...prev.financialBalance,
+                      accreditationStatus: 'ACCREDITED_OPEN_BALANCE',
+                      accreditationLabel: 'Por pagar',
+                      isBalanceAccredited: true,
+                      currentBalanceClp:
+                        resolveEffectiveOperableBalanceClp(prev),
+                    },
+                  }
+                : prev,
+            )
+            onFinancialUpdated?.()
+            router.refresh()
+          }}
+        />
 
         <QuickSupplierModal
           open={quickSupplierOpen}
@@ -2117,6 +2409,7 @@ export function BsaleReconciliationDetailPanel({
   onClose,
   onFinancialUpdated,
   onScheduleUpdated,
+  onDueDateUpdated,
 }: BsaleReconciliationDetailPanelProps) {
   if (!entry) return null
   return (
@@ -2127,6 +2420,7 @@ export function BsaleReconciliationDetailPanel({
       onClose={onClose}
       onFinancialUpdated={onFinancialUpdated}
       onScheduleUpdated={onScheduleUpdated}
+      onDueDateUpdated={onDueDateUpdated}
     />
   )
 }

@@ -31,6 +31,7 @@ import {
   type PaymentOriginAccount,
   type PriorPaymentStatus,
 } from './types'
+import { ClpAmountInput, parseClpDigitsInput } from './payment-schedule-modals'
 
 function todaySantiagoCivilDate(): string {
   return new Intl.DateTimeFormat('en-CA', {
@@ -408,15 +409,13 @@ export function InvoicePaymentForm({
             <span className="mb-0.5 block text-[10px] font-bold uppercase tracking-wider text-theme-text-muted">
               Monto (CLP)
             </span>
-            <input
-              type="text"
-              inputMode="numeric"
-              value={amountText}
+            <ClpAmountInput
+              value={parseClpDigitsInput(amountText)}
               disabled={isSubmitting}
-              onChange={e => {
-                setAmountText(e.target.value)
+              onChangeValue={next => {
+                setAmountText(next === null ? '' : String(next))
                 setFormError(null)
-                const n = Math.round(Number(e.target.value))
+                const n = Math.round(next ?? Number.NaN)
                 if (Number.isFinite(n) && n > 0) {
                   syncSuggestedAllocations(n)
                 }
@@ -557,16 +556,15 @@ export function InvoicePaymentForm({
                     {formatCivilDate(s.scheduledPaymentDate)} · pend.{' '}
                     {formatFinancialClp(s.remainingAmountClp)}
                   </span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={s.remainingAmountClp}
-                    step={1}
-                    value={allocationsById[s.id] ?? ''}
-                    onChange={e => {
-                      const val = e.target.value
+                  <ClpAmountInput
+                    value={parseClpDigitsInput(allocationsById[s.id] ?? '')}
+                    disabled={isSubmitting}
+                    onChangeValue={next => {
                       setFormError(null)
-                      setAllocationsById(prev => ({ ...prev, [s.id]: val }))
+                      setAllocationsById(prev => ({
+                        ...prev,
+                        [s.id]: next === null ? '' : String(next),
+                      }))
                     }}
                     placeholder="0"
                     className={cn(

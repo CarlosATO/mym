@@ -75,7 +75,7 @@ function makeEntry(overrides = {}) {
   }
 }
 
-test('1. Elegibilidad de pago directo: factura post 20/11/2026 sin validación ERP no se habilita por fecha/monto', () => {
+test('1. Factura SII reciente sin recepción es operable por reconocimiento directo', () => {
   const entry = makeEntry({
     reconciliationKey: '33:761234567:501',
     bsaleDocumentId: 501,
@@ -97,12 +97,12 @@ test('1. Elegibilidad de pago directo: factura post 20/11/2026 sin validación E
   const overlay = view.financialByKey[entry.reconciliationKey]
   assert.equal(overlay.financialBalance.isBalanceAccredited, false)
   assert.equal(overlay.financialBalance.currentBalanceClp, null)
-  assert.equal(overlay.paymentBlock.canRegisterPayment, false)
-  assert.equal(overlay.paymentBlock.isBlocked, true)
-  assert.equal(overlay.paymentBlock.primaryReasonCode, 'NO_WAREHOUSE_RECEIPT')
+  assert.equal(overlay.paymentBlock.canRegisterPayment, true)
+  assert.equal(overlay.paymentBlock.isBlocked, false)
+  assert.equal(overlay.paymentBlock.primaryReasonCode, 'NONE')
 })
 
-test('1b. Elegibilidad: factura validada con discrepancia monetaria no resuelta permanece bloqueada', () => {
+test('1b. Factura validada con discrepancia monetaria conserva advertencia sin bloquear pago', () => {
   const entry = makeEntry({
     reconciliationKey: '33:761234567:502',
     bsaleDocumentId: 502,
@@ -135,8 +135,8 @@ test('1b. Elegibilidad: factura validada con discrepancia monetaria no resuelta 
   })
 
   const overlay = view.financialByKey[entry.reconciliationKey]
-  assert.equal(overlay.paymentBlock.canRegisterPayment, false)
-  assert.equal(overlay.paymentBlock.primaryReasonCode, 'UNRESOLVED_MONETARY_DISCREPANCY')
+  assert.equal(overlay.paymentBlock.canRegisterPayment, true)
+  assert.ok(overlay.paymentBlock.reasons.some(reason => reason.includes('Diferencia monetaria')))
 })
 
 test('2. Identidad documental: sin cruce entre tipo 33 y 34, sin default FA y rechazo de ambigüedad', () => {
@@ -298,7 +298,7 @@ test('3. Integridad de saldos y ajustes: NC disminuye, ND desde compute_invoice_
   assert.equal(view.financialByKey[entry.reconciliationKey].linkedAdjustments.length, 1)
 })
 
-test('4. Programación de pagos: independiente de estado financiero, sigue en Por pagar y en Programadas sin considerarse pagada', () => {
+test('4. Programación activa pertenece exclusivamente a Programadas y conserva deuda reconocida', () => {
   const entry = makeEntry({
     reconciliationKey: '33:761234567:800',
     bsaleDocumentId: 800,
@@ -347,7 +347,7 @@ test('4. Programación de pagos: independiente de estado financiero, sigue en Po
   const inToPay = filterAndPaginateBsaleInvoices([entry], { financialPrimaryFilter: 'TO_PAY', financialByKey: view.financialByKey })
   const inScheduled = filterAndPaginateBsaleInvoices([entry], { financialPrimaryFilter: 'SCHEDULED', financialByKey: view.financialByKey })
   const inPaid = filterAndPaginateBsaleInvoices([entry], { financialPrimaryFilter: 'PAID', financialByKey: view.financialByKey })
-  assert.equal(inToPay.totalItems, 1)
+  assert.equal(inToPay.totalItems, 0)
   assert.equal(inScheduled.totalItems, 1)
   assert.equal(inPaid.totalItems, 0)
 })

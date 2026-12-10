@@ -1,5 +1,7 @@
 'use client'
 
+import { resolveUndocumentedHistoricalCreditClp } from './historical-credit-display'
+
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import {
@@ -7,14 +9,18 @@ import {
   Calendar,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   Clock,
   CreditCard,
+  ExternalLink,
   FilterX,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
   SlidersHorizontal,
+  X,
 } from 'lucide-react'
 import {
   getCxpBsaleSyncStatusAction,
@@ -33,10 +39,11 @@ import type {
   BsaleBodegaReconciliationReport,
   ReconciledInvoiceEntry,
 } from './bsale-bodega-reconciliation'
-import type {
-  BsaleFinancialSummaryCounts,
-  InvoiceFinancialStatusOverlay,
-  ResolvedPaymentScheduleInfo,
+import {
+  resolveEffectiveOperableBalanceClp,
+  type BsaleFinancialSummaryCounts,
+  type InvoiceFinancialStatusOverlay,
+  type ResolvedPaymentScheduleInfo,
 } from './bsale-financial-balance-resolver'
 import {
   BulkScheduleModal,
@@ -46,6 +53,14 @@ import {
   type ObligationScheduleTarget,
 } from './payment-schedule-modals'
 import {
+  DueDateEditModal,
+  type DueDateModalTarget,
+} from './due-date-edit-modal'
+import {
+  RecognizeDebtModal,
+  type RecognizeDebtTarget,
+} from './recognize-debt-modal'
+import {
   GroupedPaymentModal,
   type GroupedPaymentCandidate,
 } from './grouped-payment-modal'
@@ -54,16 +69,20 @@ import { BsaleReconciliationDetailPanel } from './bsale-reconciliation-detail-pa
 import { DirectExpenseModal } from './direct-expense-modal'
 import {
   buildBsaleSupplierFilterOptions,
+  calculateOverdueDebtPercentage,
   extractBodegaIncidentsFromReport,
   extractSiiInvoicesFromReport,
   filterAndPaginateBsaleInvoices,
   filterBodegaIncidents,
+  formatChileanPercentage,
+  formatOperationalInboxTabLabel,
   formatSignedClpDifference,
   getLatestReceiptReceivedDate,
   hasRegisteredReception,
   isHistoricalUnreconciledEntry,
   resolveFinancialInboxGroup,
   resolveMonetaryReconciliationBadge,
+  resolveOperationalInboxTab,
   resolvePendingBalanceClp,
   resolvePhysicalReceptionBadge,
   summarizeFinancialInboxGroups,
@@ -138,6 +157,15 @@ const CXP_BSALE_COLUMNS: OperationalTableColumn[] = [
     maxWidth: 160,
     sortable: true,
     sortKey: 'siiAmount',
+    sortType: 'number',
+  },
+  {
+    id: 'creditNoteAmount',
+    defaultWidth: 104,
+    minWidth: 86,
+    maxWidth: 160,
+    sortable: true,
+    sortKey: 'creditNoteAmount',
     sortType: 'number',
   },
   {
@@ -251,7 +279,7 @@ function resolveCompactFinancialState(
       const basis =
         ev?.paymentDateBasis === 'EXCEL_COLUMN_H' ? 'Informada' : 'Asumida'
       return {
-        label: 'Pagada (Excel)',
+        label: 'Pagadas según Excel',
         tone: 'emerald',
         title: `Pagada según Excel · Ref. ${ev?.referencePaymentDate ? formatCivilDate(ev.referencePaymentDate) : '—'} (${basis})`,
       }
@@ -263,7 +291,7 @@ function resolveCompactFinancialState(
           ? `Orig. ${formatClp(ev.originalAmountClp)} − NC ${formatClp(ev.creditNoteAmountClp)}`
           : 'Saldo según Excel col. K · Sin validar ERP'
       return {
-        label: 'Pendiente (Excel)',
+        label: 'Por pagar según Excel',
         tone: 'amber',
         title: detail,
       }
@@ -325,6 +353,14 @@ function resolveCompactReceptionLabel(entry: ReconciledInvoiceEntry): string {
   return 'Sin recepción'
 }
 
+function adjustmentStatusLabel(status: string, isHistorical: boolean): string {
+  if (isHistorical || status === 'CROSSCHECKED_EXCEL_BSALE') {
+    return 'Histórica Excel'
+  }
+  if (status === 'VERIFIED_TAX_REFERENCE') return 'Validada automáticamente'
+  return 'Evidencia tributaria'
+}
+
 export function InvoiceInbox({
   report,
   financialByKey,
@@ -367,15 +403,29 @@ export function InvoiceInbox({
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
   const [activeDetailKey, setActiveDetailKey] = useState<string | null>(null)
+  const [expandedAdjustmentKey, setExpandedAdjustmentKey] = useState<string | null>(null)
   const [rawSelectedKeys, setSelectedKeys] = useState<string[]>([])
   const [scheduleOverrides, setScheduleOverrides] = useState<
     Record<string, ResolvedPaymentScheduleInfo>
+  >({})
+  const [dueDateOverrides, setDueDateOverrides] = useState<
+    Record<
+      string,
+      {
+        dueDateInfo: InvoiceFinancialStatusOverlay['dueDateInfo']
+        cxpInvoiceId: string | null
+      }
+    >
   >({})
   const [isBulkScheduleModalOpen, setIsBulkScheduleModalOpen] = useState(false)
   const [isGroupedPaymentModalOpen, setIsGroupedPaymentModalOpen] =
     useState(false)
   const [singleScheduleTarget, setSingleScheduleTarget] =
     useState<ObligationScheduleTarget | null>(null)
+  const [dueDateModalTarget, setDueDateModalTarget] =
+    useState<DueDateModalTarget | null>(null)
+  const [isRecognizeDebtModalOpen, setIsRecognizeDebtModalOpen] =
+    useState(false)
 
   const {
     widths,
@@ -401,22 +451,32 @@ export function InvoiceInbox({
 
   const effectiveFinancialByKey = useMemo(() => {
     if (!financialByKey) return undefined
-    const overrideKeys = Object.keys(scheduleOverrides)
-    if (overrideKeys.length === 0) return financialByKey
+    const scheduleKeys = Object.keys(scheduleOverrides)
+    const dueDateKeys = Object.keys(dueDateOverrides)
+    if (scheduleKeys.length === 0 && dueDateKeys.length === 0) {
+      return financialByKey
+    }
     const merged: Record<string, InvoiceFinancialStatusOverlay> = {}
     for (const [key, overlay] of Object.entries(financialByKey)) {
-      const ov = scheduleOverrides[key]
-      if (ov) {
+      const schedOv = scheduleOverrides[key]
+      const dueOv = dueDateOverrides[key]
+      if (schedOv || dueOv) {
         merged[key] = {
           ...overlay,
-          paymentSchedule: ov,
+          ...(schedOv ? { paymentSchedule: schedOv } : {}),
+          ...(dueOv
+            ? {
+                dueDateInfo: dueOv.dueDateInfo,
+                cxpInvoiceId: dueOv.cxpInvoiceId ?? overlay.cxpInvoiceId,
+              }
+            : {}),
         }
       } else {
         merged[key] = overlay
       }
     }
     return merged
-  }, [financialByKey, scheduleOverrides])
+  }, [financialByKey, scheduleOverrides, dueDateOverrides])
 
   const financialSummary = useMemo(
     () => summarizeFinancialInboxGroups(siiInvoices, effectiveFinancialByKey),
@@ -424,6 +484,7 @@ export function InvoiceInbox({
   )
 
   const financialPrimaryFilter: FinancialPrimaryFilterValue = activeTab
+  const isGlobalSearchActive = searchQuery.trim() !== ''
 
   const paginated = useMemo(
     () =>
@@ -466,18 +527,7 @@ export function InvoiceInbox({
     const keys = new Set<string>()
     for (const entry of siiInvoices) {
       const overlay = effectiveFinancialByKey?.[entry.reconciliationKey]
-      const group = resolveFinancialInboxGroup(overlay)
-      const pendingClp =
-        overlay?.financialBalance.currentBalanceClp ??
-        overlay?.financialBalance.historicalPendingExcelEvidence
-          ?.pendingBalanceClp ??
-        0
-      if (
-        (group === 'TO_PAY_EXCEL' || group === 'CONFIRMED_DEBT') &&
-        overlay?.paymentBlock.canRegisterPayment &&
-        !overlay.financialBalance.isFullyPaid &&
-        pendingClp > 0
-      ) {
+      if (resolveEffectiveOperableBalanceClp(overlay) > 0) {
         keys.add(entry.reconciliationKey)
       }
     }
@@ -497,9 +547,11 @@ export function InvoiceInbox({
   const selectedTotalPendingClp = useMemo(() => {
     let total = 0
     for (const key of selectedKeySet) {
-      const pending = resolvePendingBalanceClp(effectiveFinancialByKey?.[key])
-      if (pending != null && Number.isFinite(pending) && pending > 0) {
-        total += Math.round(pending)
+      const pending = resolveEffectiveOperableBalanceClp(
+        effectiveFinancialByKey?.[key],
+      )
+      if (pending > 0) {
+        total += pending
       }
     }
     return total
@@ -525,11 +577,7 @@ export function InvoiceInbox({
       const entry = entryByKey.get(key)
       const overlay = effectiveFinancialByKey?.[key]
       if (!entry || !overlay) continue
-      const pendingClp =
-        overlay.financialBalance.currentBalanceClp ??
-        overlay.financialBalance.historicalPendingExcelEvidence
-          ?.pendingBalanceClp ??
-        0
+      const pendingClp = resolveEffectiveOperableBalanceClp(overlay)
       const supplierName =
         entry.bodegaSupplierName ||
         entry.bsaleSupplierName ||
@@ -548,6 +596,36 @@ export function InvoiceInbox({
         pendingBalanceClp: Math.round(pendingClp),
         alreadyScheduledClp: overlay.paymentSchedule.totalScheduledClp,
         availableToScheduleClp: overlay.paymentSchedule.availableToScheduleClp,
+      })
+    }
+    return list
+  }, [selectedKeys, siiInvoices, effectiveFinancialByKey])
+
+  const selectedRecognizableTargets = useMemo<RecognizeDebtTarget[]>(() => {
+    if (selectedKeys.length === 0) return []
+    const entryByKey = new Map(siiInvoices.map(e => [e.reconciliationKey, e]))
+    const list: RecognizeDebtTarget[] = []
+    for (const key of selectedKeys) {
+      const entry = entryByKey.get(key)
+      const overlay = effectiveFinancialByKey?.[key]
+      if (!entry || !overlay || entry.bsaleDocumentId === null) continue
+      if (overlay.cxpInvoiceId || overlay.financialBalance.isFullyPaid) continue
+      if (resolveFinancialInboxGroup(overlay) !== 'UNCLASSIFIED') continue
+      const amountClp = resolveEffectiveOperableBalanceClp(overlay)
+      if (amountClp <= 0) continue
+      const supplierName =
+        entry.bodegaSupplierName ||
+        entry.bsaleSupplierName ||
+        'Proveedor sin nombre'
+      const folioPrefix = entry.codeSii === '34' ? 'FE' : 'FA'
+      list.push({
+        reconciliationKey: key,
+        bsaleDocumentId: entry.bsaleDocumentId,
+        folioTitle: entry.documentFolio
+          ? `${folioPrefix} ${entry.documentFolio}`
+          : `${folioPrefix} S/F`,
+        supplierDisplayName: supplierName,
+        amountClp: Math.round(amountClp),
       })
     }
     return list
@@ -579,11 +657,7 @@ export function InvoiceInbox({
         continue
       }
       supplierIds.add(entry.supplierId)
-      const pendingClp =
-        overlay.financialBalance.currentBalanceClp ??
-        overlay.financialBalance.historicalPendingExcelEvidence
-          ?.pendingBalanceClp ??
-        0
+      const pendingClp = resolveEffectiveOperableBalanceClp(overlay)
       const supplierName =
         entry.bodegaSupplierName ||
         entry.bsaleSupplierName ||
@@ -684,6 +758,43 @@ export function InvoiceInbox({
     searchQuery.trim() !== '' ||
     supplierRut !== 'ALL' ||
     advancedFilterCount > 0
+
+  const filteredTabSummary = useMemo(() => {
+    const filtered = filterAndPaginateBsaleInvoices(siiInvoices, {
+      searchQuery,
+      supplierRut,
+      folioQuery,
+      dateFrom,
+      dateTo,
+      receiptDateFrom,
+      receiptDateTo,
+      // Tab metrics must be calculated from the complete filtered set.
+      financialPrimaryFilter: 'ALL',
+      reconciliationFilter,
+      sortColumn,
+      sortDirection,
+      page: 1,
+      pageSize: Math.max(1, siiInvoices.length),
+      financialByKey: effectiveFinancialByKey,
+    })
+    return summarizeFinancialInboxGroups(
+      filtered.allFilteredItems,
+      effectiveFinancialByKey,
+    )
+  }, [
+    siiInvoices,
+    searchQuery,
+    supplierRut,
+    folioQuery,
+    dateFrom,
+    dateTo,
+    receiptDateFrom,
+    receiptDateTo,
+    reconciliationFilter,
+    sortColumn,
+    sortDirection,
+    effectiveFinancialByKey,
+  ])
 
   const resetFilters = useCallback(() => {
     setSearchQuery('')
@@ -816,10 +927,78 @@ export function InvoiceInbox({
           <span className="text-xs font-medium text-theme-text-muted">
             Caylo
           </span>
-          <span className="hidden sm:inline text-[11px] text-theme-text-muted">
+          <span className="hidden xl:inline text-[11px] text-theme-text-muted">
             · {financialSummary.totalInvoices} facturas SII 33/34 ·{' '}
             {counts.deferredBsaleNotesTotal} notas 61/56 fuera de deuda
           </span>
+        </div>
+
+        <div
+          role="region"
+          aria-label="Indicadores financieros principales"
+          className="flex flex-wrap items-baseline gap-x-3.5 gap-y-0.5 text-[11px]"
+        >
+          <div
+            className="inline-flex items-baseline gap-1 whitespace-nowrap"
+            title="Suma de todos los saldos pendientes reconocidos, independientemente de su recepción o programación."
+          >
+            <span className="text-theme-text-muted">Deuda total:</span>
+            <span className="text-[12px] font-semibold tabular-nums text-theme-text">
+              {formatClp(financialSummary.recognizedDebtTotalClp)}
+            </span>
+          </div>
+
+          <div
+            className="inline-flex items-baseline gap-1 whitespace-nowrap"
+            title="Suma de saldos pendientes reconocidos con vencimiento confirmado anterior a la fecha actual de Chile (excluye vencimientos por confirmar o referenciales)."
+          >
+            <span className="text-theme-text-muted">Deuda atrasada:</span>
+            <span className="text-[12px] font-semibold tabular-nums text-red-600 dark:text-red-400">
+              {formatClp(financialSummary.overdueDebtTotalClp)}
+            </span>
+          </div>
+
+          <div
+            className="inline-flex items-baseline gap-1 whitespace-nowrap"
+            title="Suma de los montos pendientes de las programaciones vigentes."
+          >
+            <span className="text-theme-text-muted">Deuda programada:</span>
+            <span className="text-[12px] font-semibold tabular-nums text-blue-600 dark:text-blue-400">
+              {formatClp(financialSummary.scheduledAmountTotalClp)}
+            </span>
+          </div>
+
+          {(() => {
+            const pct = calculateOverdueDebtPercentage(
+              financialSummary.overdueDebtTotalClp,
+              financialSummary.recognizedDebtTotalClp,
+            )
+            const barWidth = Math.min(100, Math.max(0, pct))
+            return (
+              <div
+                className="inline-flex items-center gap-1.5 whitespace-nowrap"
+                title="Porcentaje de deuda atrasada sobre la deuda total reconocida (deuda atrasada / deuda total × 100)."
+              >
+                <span className="text-theme-text-muted">% atrasada:</span>
+                <span className="text-[12px] font-semibold tabular-nums text-red-600 dark:text-red-400">
+                  {formatChileanPercentage(pct)}
+                </span>
+                <div
+                  className="h-1.5 w-14 overflow-hidden rounded-full bg-red-100 dark:bg-red-950/60"
+                  role="progressbar"
+                  aria-label="Porcentaje de deuda atrasada"
+                  aria-valuenow={Number(pct.toFixed(2))}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <div
+                    className="h-full rounded-full bg-red-600 dark:bg-red-500 transition-[width] duration-300"
+                    style={{ width: `${barWidth}%` }}
+                  />
+                </div>
+              </div>
+            )
+          })()}
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 text-[11px]">
@@ -899,90 +1078,6 @@ export function InvoiceInbox({
         </div>
       </header>
 
-      {/* Franja compacta informativa de referencia (no interactiva) */}
-      <div
-        role="region"
-        aria-label="Resumen financiero de cuentas por pagar"
-        className="shrink-0 grid grid-cols-1 divide-y divide-theme-border/60 rounded border border-theme-border/60 bg-theme-surface/50 sm:grid-cols-2 sm:divide-y-0 sm:divide-x lg:grid-cols-4"
-      >
-        <div
-          title="Facturas emitidas por SII sin recepción física o administrativa registrada (no pagadas ni programadas)."
-          className="flex flex-col justify-center gap-0.5 px-2.5 py-1 text-left"
-        >
-          <div className="flex items-baseline justify-between gap-2 leading-tight">
-            <span className="text-[10px] font-medium uppercase tracking-wide text-theme-text-muted">
-              Sin recepción ({financialSummary.siiNoReceiptCount})
-            </span>
-            <span className="text-[12px] font-semibold tabular-nums text-theme-text">
-              {formatClp(financialSummary.siiNoReceiptTotalClp)}
-            </span>
-          </div>
-          <p className="truncate text-[10px] leading-tight tabular-nums text-theme-text-muted/90">
-            Rec.: {formatClp(financialSummary.siiNoReceiptRecognizedTotalClp)} (
-            {financialSummary.siiNoReceiptRecognizedCount}) · Sin clasif.:{' '}
-            {formatClp(financialSummary.siiNoReceiptUnclassifiedTotalClp)} (
-            {financialSummary.siiNoReceiptUnclassifiedCount})
-          </p>
-        </div>
-
-        <div
-          title="Deuda total reconocida (incluye Por pagar, Programados y Reconocidas sin recepción)."
-          className="flex flex-col justify-center gap-0.5 px-2.5 py-1 text-left"
-        >
-          <div className="flex items-baseline justify-between gap-2 leading-tight">
-            <span className="text-[10px] font-medium uppercase tracking-wide text-theme-text-muted">
-              Deuda reconocida ({financialSummary.recognizedDebtCount})
-            </span>
-            <span className="text-[12px] font-semibold tabular-nums text-amber-700/90 dark:text-amber-400/90">
-              {formatClp(financialSummary.recognizedDebtTotalClp)}
-            </span>
-          </div>
-          <p className="truncate text-[10px] leading-tight tabular-nums text-theme-text-muted/90">
-            Por pagar: {formatClp(financialSummary.toPayTotalClp)} · Prog.:{' '}
-            {formatClp(financialSummary.scheduledTotalClp)} · Sin rec.:{' '}
-            {formatClp(financialSummary.siiNoReceiptRecognizedTotalClp)}
-          </p>
-        </div>
-
-        <div
-          title="Obligaciones con programación de pago total o parcial vigente."
-          className="flex flex-col justify-center gap-0.5 px-2.5 py-1 text-left"
-        >
-          <div className="flex items-baseline justify-between gap-2 leading-tight">
-            <span className="text-[10px] font-medium uppercase tracking-wide text-theme-text-muted">
-              Programado ({financialSummary.scheduledCount})
-            </span>
-            <span className="text-[12px] font-semibold tabular-nums text-sky-700/90 dark:text-sky-400/90">
-              {formatClp(financialSummary.scheduledAmountTotalClp)}
-            </span>
-          </div>
-          <p className="truncate text-[10px] leading-tight tabular-nums text-theme-text-muted/90">
-            Saldo: {formatClp(financialSummary.scheduledTotalClp)} · Sin prog.:{' '}
-            {formatClp(financialSummary.scheduledUnscheduledTotalClp)}
-          </p>
-        </div>
-
-        <div
-          title="Pagadas según Excel (saldo $0 histórico) y pagadas acreditadas en el ERP."
-          className="flex flex-col justify-center gap-0.5 px-2.5 py-1 text-left"
-        >
-          <div className="flex items-baseline justify-between gap-2 leading-tight">
-            <span className="text-[10px] font-medium uppercase tracking-wide text-theme-text-muted">
-              Pagadas
-            </span>
-            <span className="text-[12px] font-semibold tabular-nums text-emerald-700/90 dark:text-emerald-400/90">
-              {financialSummary.paidCount} facturas
-            </span>
-          </div>
-          <p className="truncate text-[10px] leading-tight tabular-nums text-theme-text-muted/90">
-            Excel: {financialSummary.historicalExcelPaidCount} (
-            {financialCounts?.historicalExcelInformedDateCount ?? 0} inf. /{' '}
-            {financialCounts?.historicalExcelAssumedDateCount ?? 0} asum.) · ERP:{' '}
-            {financialSummary.accreditedPaidCount}
-          </p>
-        </div>
-      </div>
-
       {/* Contenedor principal de pestañas, filtros y grilla */}
       <section className="flex min-h-0 flex-1 flex-col overflow-hidden border border-theme-border bg-theme-surface">
         {/* Barra de pestañas horizontales y filtros principales */}
@@ -994,34 +1089,47 @@ export function InvoiceInbox({
             {(
               [
                 {
+                  id: 'SII_NO_RECEIPT',
+                  label: 'Emitidas por SII',
+                  count: filteredTabSummary.siiNoReceiptCount,
+                  amount: filteredTabSummary.siiNoReceiptTotalClp,
+                  amountTone: 'unrecognized',
+                },
+                {
                   id: 'TO_PAY',
                   label: 'Por pagar',
-                  count: financialSummary.toPayCount,
+                  count: filteredTabSummary.toPayCount,
+                  amount: filteredTabSummary.toPayTotalClp,
+                  amountTone: 'default',
                 },
                 {
                   id: 'SCHEDULED',
                   label: 'Programados',
-                  count: financialSummary.scheduledCount,
+                  count: filteredTabSummary.scheduledCount,
+                  amount: filteredTabSummary.scheduledTotalClp,
+                  amountTone: 'scheduled',
                 },
                 {
                   id: 'PAID',
                   label: 'Pagadas',
-                  count: financialSummary.paidCount,
-                },
-                {
-                  id: 'SII_NO_RECEIPT',
-                  label: 'Emitidas por SII (sin recepción)',
-                  count: financialSummary.siiNoReceiptCount,
+                  count: filteredTabSummary.paidCount,
+                  amount: filteredTabSummary.paidTotalClp,
+                  amountTone: 'paid',
                 },
                 {
                   id: 'INCIDENTS',
                   label: 'Incidencias',
-                  count: bodegaIncidents.length + financialSummary.incidentsSiiCount,
+                  count:
+                    filteredIncidents.length + filteredTabSummary.incidentsSiiCount,
+                  amount: undefined,
+                  amountTone: undefined,
                 },
                 {
                   id: 'ALL',
                   label: 'Todas',
-                  count: financialSummary.totalInvoices,
+                  count: filteredTabSummary.totalInvoices,
+                  amount: undefined,
+                  amountTone: undefined,
                 },
               ] as const
             ).map(tab => {
@@ -1042,15 +1150,103 @@ export function InvoiceInbox({
                   <span className="tabular-nums text-[11px] text-theme-text-muted">
                     ({tab.count})
                   </span>
+                  {tab.id === 'PAID' && hasActiveFilters && tab.amount !== undefined && (
+                    <span
+                      className="tabular-nums text-[10px] font-semibold text-emerald-700 dark:text-emerald-400"
+                      title="Pagos registrados y acreditados en ERP. Los antecedentes históricos sin monto comprobable no se incluyen."
+                    >
+                      · {formatClp(tab.amount)} ERP
+                    </span>
+                  )}
+                  {tab.id !== 'PAID' && tab.amount !== undefined && (
+                    <span
+                      className={cn(
+                        'tabular-nums text-[10px] font-semibold',
+                        tab.amountTone === 'unrecognized'
+                          ? 'text-amber-700 dark:text-amber-400'
+                          : tab.amountTone === 'scheduled'
+                            ? 'text-sky-700 dark:text-sky-400'
+                            : 'text-theme-text-muted',
+                      )}
+                    >
+                      · {formatClp(tab.amount)}
+                    </span>
+                  )}
                 </button>
               )
             })}
           </nav>
 
           <div className="flex flex-wrap items-center gap-1.5 py-1.5 w-full xl:w-auto">
-            <label className="relative flex-1 sm:flex-none sm:w-52">
+            {selectedKeySet.size > 0 && (
+              <div
+                role="region"
+                aria-label="Acciones de selección múltiple"
+                className="inline-flex h-7 items-center gap-1.5 rounded border border-sky-500/30 bg-sky-500/[0.08] px-2 text-[11px] whitespace-nowrap"
+              >
+                <span className="font-semibold tabular-nums text-sky-800 dark:text-sky-300">
+                  {selectedKeySet.size} sel.
+                </span>
+                <span
+                  className="text-sky-700/50 dark:text-sky-300/40"
+                  aria-hidden="true"
+                >
+                  ·
+                </span>
+                <span className="font-bold tabular-nums text-sky-900 dark:text-sky-200">
+                  {formatClp(selectedTotalPendingClp)}
+                </span>
+                {selectedRecognizableTargets.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setIsRecognizeDebtModalOpen(true)}
+                    className="inline-flex h-5 items-center gap-1 rounded bg-amber-600 px-2 text-[10.5px] font-semibold text-white hover:bg-amber-700"
+                    title="Reconocer financieramente las facturas seleccionadas sin clasificar"
+                  >
+                    <span>Reconocer deuda</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={!groupedPaymentSelection.canRegister}
+                  onClick={() => setIsGroupedPaymentModalOpen(true)}
+                  title={
+                    groupedPaymentSelection.reason ??
+                    'Registrar pago individual o agrupado del beneficiario'
+                  }
+                  className="inline-flex h-5 items-center gap-1 rounded bg-emerald-600 px-2 text-[10.5px] font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <CreditCard className="h-3 w-3" />
+                  <span>Registrar pago</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsBulkScheduleModalOpen(true)}
+                  className="inline-flex h-5 items-center gap-1 rounded bg-sky-600 px-2 text-[10.5px] font-semibold text-white hover:bg-sky-700"
+                >
+                  <Calendar className="h-3 w-3" />
+                  <span>Programar pago</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedKeys([])}
+                  title="Limpiar selección"
+                  aria-label="Limpiar selección"
+                  className="inline-flex h-5 items-center rounded border border-theme-border bg-theme-surface px-1.5 text-[10.5px] font-medium text-theme-text hover:bg-theme-surface-hover"
+                >
+                  Limpiar selección
+                </button>
+              </div>
+            )}
+
+            <label
+              className={cn(
+                'relative flex-1 sm:flex-none',
+                selectedKeySet.size > 0 ? 'sm:w-44' : 'sm:w-56',
+              )}
+            >
               <span className="sr-only">
-                Buscar proveedor, RUT, folio u OC
+                Buscar por folio, proveedor, fantasía, RUT u OC
               </span>
               <Search className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-theme-text-muted" />
               <input
@@ -1059,32 +1255,52 @@ export function InvoiceInbox({
                   setSearchQuery(e.target.value)
                   setPage(1)
                 }}
-                placeholder="Buscar proveedor, RUT, folio u OC…"
-                className={cn(erpInputClass, 'h-7 w-full rounded pl-7 pr-2 text-xs')}
+                placeholder="Folio, proveedor, fantasía, RUT, OC…"
+                className={cn(
+                  erpInputClass,
+                  'h-7 w-full rounded pl-7 text-xs',
+                  isGlobalSearchActive ? 'pr-7' : 'pr-2',
+                )}
               />
+              {isGlobalSearchActive && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('')
+                    setPage(1)
+                  }}
+                  aria-label="Limpiar búsqueda"
+                  title="Limpiar búsqueda y volver a la pestaña"
+                  className="absolute right-1.5 top-1.5 inline-flex h-4 w-4 items-center justify-center rounded text-theme-text-muted hover:bg-theme-bg hover:text-theme-text"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
             </label>
 
-            <label className="sm:w-52">
-              <span className="sr-only">Filtrar por proveedor</span>
-              <select
-                value={supplierRut}
-                onChange={e => {
-                  setSupplierRut(e.target.value)
-                  setPage(1)
-                }}
-                className={cn(erpSelectClass, 'h-7 w-full rounded px-2 text-xs')}
-                aria-label="Filtrar por proveedor"
-              >
-                <option value="ALL">
-                  Todos los proveedores ({supplierOptions.length})
-                </option>
-                {supplierOptions.map(sup => (
-                  <option key={sup.rutNormalized} value={sup.rutNormalized}>
-                    {sup.supplierName} ({sup.invoiceCount})
+            {selectedKeySet.size === 0 && (
+              <label className="sm:w-52">
+                <span className="sr-only">Filtrar por proveedor</span>
+                <select
+                  value={supplierRut}
+                  onChange={e => {
+                    setSupplierRut(e.target.value)
+                    setPage(1)
+                  }}
+                  className={cn(erpSelectClass, 'h-7 w-full rounded px-2 text-xs')}
+                  aria-label="Filtrar por proveedor"
+                >
+                  <option value="ALL">
+                    Todos los proveedores ({supplierOptions.length})
                   </option>
-                ))}
-              </select>
-            </label>
+                  {supplierOptions.map(sup => (
+                    <option key={sup.rutNormalized} value={sup.rutNormalized}>
+                      {sup.supplierName} ({sup.invoiceCount})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
 
             <button
               type="button"
@@ -1266,8 +1482,34 @@ export function InvoiceInbox({
           </div>
         )}
 
-        {/* Grilla de incidencias de Bodega (cuando aplica en pestaña Incidencias) */}
-        {activeTab === 'INCIDENTS' &&
+            {isGlobalSearchActive && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-theme-border bg-sky-50/70 px-3 py-1 text-[11px] text-sky-900 dark:bg-sky-950/30 dark:text-sky-200">
+                <span>
+                  Búsqueda global en todas las pestañas:{' '}
+                  <strong className="font-semibold tabular-nums">
+                    {paginated.totalItems}
+                  </strong>{' '}
+                  {paginated.totalItems === 1 ? 'resultado' : 'resultados'} para{' '}
+                  <strong className="font-semibold">
+                    «{searchQuery.trim()}»
+                  </strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('')
+                    setPage(1)
+                  }}
+                  className="font-semibold text-sky-700 hover:underline dark:text-sky-300"
+                >
+                  Limpiar y volver a {formatOperationalInboxTabLabel(activeTab)}
+                </button>
+              </div>
+            )}
+
+            {/* Grilla de incidencias de Bodega (cuando aplica en pestaña Incidencias) */}
+        {!isGlobalSearchActive &&
+          activeTab === 'INCIDENTS' &&
           (filteredIncidents.length > 0 || paginated.totalItems === 0) && (
             <div
               className={cn(
@@ -1393,59 +1635,8 @@ export function InvoiceInbox({
             </table>
           </div>
           )}
-        {(activeTab !== 'INCIDENTS' || paginated.totalItems > 0) && (
+        {(isGlobalSearchActive || activeTab !== 'INCIDENTS' || paginated.totalItems > 0) && (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            {selectedKeySet.size > 0 && (
-              <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-sky-500/30 bg-sky-500/[0.06] px-3 py-1.5 text-[12px]">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-semibold text-sky-800 dark:text-sky-300">
-                    {selectedKeySet.size} obligación(es) elegible(s) seleccionada(s)
-                  </span>
-                  <span
-                    className="text-sky-700/60 dark:text-sky-300/50"
-                    aria-hidden="true"
-                  >
-                    |
-                  </span>
-                  <span className="text-sky-900 dark:text-sky-200">
-                    Total seleccionado:{' '}
-                    <strong className="font-bold tabular-nums">
-                      {formatClp(selectedTotalPendingClp)}
-                    </strong>
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={!groupedPaymentSelection.canRegister}
-                    onClick={() => setIsGroupedPaymentModalOpen(true)}
-                    title={
-                      groupedPaymentSelection.reason ??
-                      'Registrar pago individual o agrupado del beneficiario'
-                    }
-                    className="inline-flex h-6 items-center gap-1 rounded bg-emerald-600 px-2.5 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <CreditCard className="h-3 w-3" />
-                    <span>Registrar pago</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setIsBulkScheduleModalOpen(true)}
-                    className="inline-flex h-6 items-center gap-1 rounded bg-sky-600 px-2.5 text-[11px] font-semibold text-white hover:bg-sky-700"
-                  >
-                    <Calendar className="h-3 w-3" />
-                    <span>Programar pago</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedKeys([])}
-                    className="inline-flex h-6 items-center rounded border border-theme-border bg-theme-surface px-2 text-[11px] font-medium text-theme-text hover:bg-theme-surface-hover"
-                  >
-                    Limpiar
-                  </button>
-                </div>
-              </div>
-            )}
             <div className="max-h-[68vh] flex-1 min-h-0 overflow-auto md:max-h-none">
             <table
               style={{ width: `${totalTableWidth}px`, minWidth: '100%' }}
@@ -1488,10 +1679,13 @@ export function InvoiceInbox({
                   {renderSortableHeader('supplier', 'Proveedor')}
                   {renderSortableHeader('folio', 'Folio')}
                   {renderSortableHeader('dueDate', 'Vencimiento')}
-                  {renderSortableHeader('siiAmount', 'Monto SII', {
-                    align: 'right',
-                  })}
-                  {renderSortableHeader('receivedAmount', 'Monto recibido', {
+                   {renderSortableHeader('siiAmount', 'Monto SII', {
+                     align: 'right',
+                   })}
+                   {renderSortableHeader('creditNoteAmount', 'Monto NC', {
+                     align: 'right',
+                   })}
+                   {renderSortableHeader('receivedAmount', 'Monto recibido', {
                     align: 'right',
                   })}
                   {renderSortableHeader('difference', 'Diferencia', {
@@ -1542,6 +1736,41 @@ export function InvoiceInbox({
                       entry.bodegaSupplierName ||
                       entry.bsaleSupplierName ||
                       'Proveedor sin nombre'
+                    const linkedAdjustments = financialOverlay?.linkedAdjustments ?? []
+                    const linkedCreditNoteAmountClp = linkedAdjustments
+                      .filter(adjustment => adjustment.adjustmentCodeSii === '61')
+                      .reduce((total, adjustment) => total + adjustment.effectiveAmountClp, 0)
+                    const linkedDebitNoteAmountClp = linkedAdjustments
+                      .filter(adjustment => adjustment.adjustmentCodeSii === '56')
+                      .reduce((total, adjustment) => total + adjustment.effectiveAmountClp, 0)
+                    const historicalExcelCreditNoteAmountClp =
+                      resolveUndocumentedHistoricalCreditClp(financialOverlay)
+                    const hasUndocumentedHistoricalCredit = historicalExcelCreditNoteAmountClp > 0
+                    const isAdjustmentsExpanded =
+                      expandedAdjustmentKey === entry.reconciliationKey
+                    const creditNoteAmountClp = Math.max(
+                      0,
+                      Math.round(
+                        Number(
+                          financialOverlay?.financialBalance.creditNoteAmountClp ??
+                            linkedCreditNoteAmountClp,
+                        ),
+                      ),
+                    )
+                    const debitNoteAmountClp = Math.max(
+                      0,
+                      Math.round(
+                        Number(
+                          financialOverlay?.financialBalance.debitNoteAmountClp ??
+                            linkedDebitNoteAmountClp,
+                        ),
+                      ),
+                    )
+                    const hasAdjustments =
+                      linkedAdjustments.length > 0 ||
+                      hasUndocumentedHistoricalCredit ||
+                      creditNoteAmountClp > 0 ||
+                      debitNoteAmountClp > 0
                     const isActiveRow =
                       activeDetailKey === entry.reconciliationKey
                     const isEligibleForSchedule = eligibleKeySet.has(
@@ -1555,10 +1784,7 @@ export function InvoiceInbox({
                     const openScheduleTarget = () => {
                       if (!financialOverlay) return
                       const pendingClp =
-                        financialOverlay.financialBalance.currentBalanceClp ??
-                        financialOverlay.financialBalance
-                          .historicalPendingExcelEvidence?.pendingBalanceClp ??
-                        0
+                        resolveEffectiveOperableBalanceClp(financialOverlay)
                       setSingleScheduleTarget({
                         reconciliationKey: entry.reconciliationKey,
                         invoiceId: financialOverlay.cxpInvoiceId,
@@ -1639,10 +1865,93 @@ export function InvoiceInbox({
 
                         {/* 3. Proveedor */}
                         <td
-                          className="truncate px-2 py-0.5 font-medium text-theme-text"
+                          className="px-2 py-0.5 font-medium text-theme-text"
                           title={`${supplierName} · RUT ${formatRut(entry.issuerRutNormalized)}`}
                         >
-                          {supplierName}
+                          <div className="min-w-0 truncate">{supplierName}</div>
+                          {hasAdjustments && (
+                            <div className="mt-0.5">
+                              <button
+                                type="button"
+                                onMouseDown={event => event.stopPropagation()}
+                                onClick={event => {
+                                  event.stopPropagation()
+                                  setExpandedAdjustmentKey(current =>
+                                    current === entry.reconciliationKey
+                                      ? null
+                                      : entry.reconciliationKey,
+                                  )
+                                }}
+                                className="inline-flex max-w-full items-center gap-1 rounded border border-amber-400/40 bg-amber-300/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 transition-colors hover:bg-amber-300/35 dark:text-amber-200"
+                                aria-expanded={isAdjustmentsExpanded}
+                                aria-label={`${isAdjustmentsExpanded ? 'Ocultar' : 'Mostrar'} notas de ${supplierName}`}
+                              >
+                                {hasUndocumentedHistoricalCredit ? (
+                                  <span>NC histórica · {formatClp(historicalExcelCreditNoteAmountClp)}</span>
+                                ) : (
+                                  <span>NC/ND · {linkedAdjustments.length}</span>
+                                )}
+                                {hasUndocumentedHistoricalCredit && linkedAdjustments.length > 0 && <span>· NC/ND {linkedAdjustments.length}</span>}
+                                {!hasUndocumentedHistoricalCredit && creditNoteAmountClp > 0 && <span>NC {formatClp(creditNoteAmountClp)}</span>}
+                                {debitNoteAmountClp > 0 && <span>ND {formatClp(debitNoteAmountClp)}</span>}
+                                <ChevronDown
+                                  className={cn(
+                                    'h-3 w-3 transition-transform',
+                                    isAdjustmentsExpanded && 'rotate-180',
+                                  )}
+                                />
+                              </button>
+                              {isAdjustmentsExpanded && (
+                                <div className="mt-1 max-w-[380px] rounded border border-amber-400/30 bg-amber-50/70 p-1.5 text-[10px] dark:bg-amber-950/20">
+                                  {hasUndocumentedHistoricalCredit && (
+                                    <div className="grid grid-cols-[auto_1fr_auto] items-center gap-x-2 gap-y-0.5 border-b border-amber-400/20 py-1">
+                                      <span className="font-bold text-amber-900 dark:text-amber-100">NC histórica</span>
+                                      <span className="min-w-0 truncate text-theme-text">Folio y documento tributario no disponibles</span>
+                                      <span className="font-bold tabular-nums text-theme-text">{formatClp(historicalExcelCreditNoteAmountClp)}</span>
+                                      <span className="col-span-2 text-theme-text-muted">Origen Excel · sin respaldo documental individualizado</span>
+                                    </div>
+                                  )}
+                                  {linkedAdjustments.length > 0 ? linkedAdjustments.map(adjustment => (
+                                    <div
+                                      key={adjustment.id}
+                                      className="grid grid-cols-[auto_1fr_auto] items-center gap-x-2 gap-y-0.5 border-b border-amber-400/20 py-1 last:border-b-0"
+                                    >
+                                      <span className="font-bold text-amber-900 dark:text-amber-100">
+                                        {adjustment.adjustmentCodeSii === '56' ? 'ND' : 'NC'}
+                                      </span>
+                                      <span className="min-w-0 truncate text-theme-text">
+                                        Folio {adjustment.adjustmentFolio} · {adjustment.adjustmentEmissionDate ? formatCivilDate(adjustment.adjustmentEmissionDate) : 'Fecha no informada'}
+                                      </span>
+                                      <span className="font-bold tabular-nums text-theme-text">
+                                        {formatClp(adjustment.effectiveAmountClp)}
+                                      </span>
+                                      <span className="col-span-2 text-theme-text-muted">
+                                        {adjustmentStatusLabel(adjustment.evidenceStatus, adjustment.isCrosscheckedExcelBsale)}
+                                      </span>
+                                      {adjustment.adjustmentPdfUrl && (
+                                        <a
+                                          href={adjustment.adjustmentPdfUrl}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          onClick={event => event.stopPropagation()}
+                                          className="inline-flex items-center gap-0.5 font-semibold text-sky-700 hover:underline dark:text-sky-300"
+                                        >
+                                          PDF <ExternalLink className="h-2.5 w-2.5" />
+                                        </a>
+                                      )}
+                                    </div>
+                                  )) : !hasUndocumentedHistoricalCredit && (
+                                    <p className="py-1 text-theme-text-muted">
+                                      Ajuste financiero registrado; el detalle documental no está disponible en este resumen.
+                                    </p>
+                                  )}
+                                  <p className="mt-1 text-[9.5px] text-theme-text-muted">
+                                    Solo consulta. Las notas no tienen acciones independientes de pago o programación.
+                                  </p>
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </td>
 
                         {/* 4. Folio */}
@@ -1661,36 +1970,79 @@ export function InvoiceInbox({
 
                         {/* 5. Vencimiento */}
                         <td className="truncate px-2 py-0.5 whitespace-nowrap tabular-nums">
-                          {financialGroup === 'CONFIRMED_DEBT' &&
-                          dueDateInfo?.dueDate ? (
-                            <span className="font-medium text-sky-700 dark:text-sky-400">
-                              {formatCivilDate(dueDateInfo.dueDate)}
+                          <div className="inline-flex items-center gap-1 max-w-full">
+                            <span className="truncate">
+                              {financialGroup === 'PAID' ? (
+                                <span className="text-emerald-700 dark:text-emerald-400">
+                                  Sin obligación
+                                </span>
+                              ) : dueDateInfo?.dueDate &&
+                                (dueDateInfo.source === 'SAVED' ||
+                                  dueDateInfo.source === 'MANUAL') ? (
+                                <span className="font-medium text-sky-700 dark:text-sky-400">
+                                  {formatCivilDate(dueDateInfo.dueDate)}
+                                </span>
+                              ) : financialGroup === 'TO_PAY_EXCEL' ? (
+                                <span
+                                  className="text-theme-text-muted"
+                                  title="El Excel no informa vencimiento para estas facturas."
+                                >
+                                  Por confirmar
+                                </span>
+                              ) : (
+                                <span
+                                  className="text-theme-text-muted"
+                                  title={
+                                    dueDateInfo?.dueDate
+                                      ? `Estimación referencial (${dueDateInfo.sourceLabel}): ${formatCivilDate(dueDateInfo.dueDate)}`
+                                      : 'Sin acreditar'
+                                  }
+                                >
+                                  {dueDateInfo?.dueDate
+                                    ? `Ref. ${formatCivilDate(dueDateInfo.dueDate)}`
+                                    : '—'}
+                                </span>
+                              )}
                             </span>
-                          ) : financialGroup === 'PAID' ? (
-                            <span className="text-emerald-700 dark:text-emerald-400">
-                              Sin obligación
-                            </span>
-                          ) : financialGroup === 'TO_PAY_EXCEL' ? (
-                            <span
-                              className="text-theme-text-muted"
-                              title="El Excel no informa vencimiento para estas facturas."
-                            >
-                              Por confirmar
-                            </span>
-                          ) : (
-                            <span
-                              className="text-theme-text-muted"
-                              title={
-                                dueDateInfo?.dueDate
-                                  ? `Estimación referencial (${dueDateInfo.sourceLabel}): ${formatCivilDate(dueDateInfo.dueDate)}`
-                                  : 'Sin acreditar'
-                              }
-                            >
-                              {dueDateInfo?.dueDate
-                                ? `Ref. ${formatCivilDate(dueDateInfo.dueDate)}`
-                                : '—'}
-                            </span>
-                          )}
+                            {financialGroup !== 'PAID' &&
+                              !entry.siiStatus?.some(s =>
+                                s.trim().toUpperCase().includes('ANU'),
+                              ) &&
+                              (Boolean(dueDateInfo?.canEditDueDate) ||
+                                entry.bsaleDocumentId !== null) && (
+                                <button
+                                  type="button"
+                                  onMouseDown={e => e.stopPropagation()}
+                                  onClick={e => {
+                                    e.stopPropagation()
+                                    const folioPrefix =
+                                      entry.codeSii === '34' ? 'FE' : 'FA'
+                                    setDueDateModalTarget({
+                                      reconciliationKey: entry.reconciliationKey,
+                                      folioTitle: entry.documentFolio
+                                        ? `${folioPrefix} ${entry.documentFolio}`
+                                        : `${folioPrefix} S/F`,
+                                      supplierDisplayName: supplierName,
+                                      issueDate:
+                                        entry.dates.siiEmissionDate ??
+                                        entry.dates.receiptDocumentDates[0] ??
+                                        null,
+                                      candidateId:
+                                        financialOverlay?.cxpCandidateId ?? null,
+                                      invoiceId:
+                                        financialOverlay?.cxpInvoiceId ?? null,
+                                      bsaleDocumentId: entry.bsaleDocumentId,
+                                      dueDateInfo: dueDateInfo ?? null,
+                                    })
+                                  }}
+                                  title="Editar o confirmar vencimiento"
+                                  aria-label={`Editar vencimiento de ${entry.documentFolio ?? 'factura'}`}
+                                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-theme-text-muted opacity-70 transition-colors hover:bg-theme-bg hover:text-sky-600 hover:opacity-100 dark:hover:text-sky-400"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                </button>
+                              )}
+                          </div>
                         </td>
 
                         {/* 6. Monto SII */}
@@ -1706,7 +2058,12 @@ export function InvoiceInbox({
                           {formatClp(entry.monetary.siiTotalAmountClp)}
                         </td>
 
-                        {/* 7. Monto recibido */}
+                        {/* 7. Monto NC */}
+                        <td className="px-2 py-0.5 text-right whitespace-nowrap font-medium tabular-nums text-amber-800 dark:text-amber-200">
+                          {creditNoteAmountClp > 0 ? formatClp(creditNoteAmountClp) : '—'}
+                        </td>
+
+                        {/* 8. Monto recibido */}
                         <td
                           className="px-2 py-0.5 text-right whitespace-nowrap tabular-nums text-theme-text"
                           title={
@@ -1860,9 +2217,23 @@ export function InvoiceInbox({
                               : compactFinancial.title
                           }
                         >
-                          {isHistoricalUnreconciledEntry(entry, financialOverlay)
-                            ? 'Histórico sin conciliar'
-                            : compactFinancial.label}
+                          <div className="inline-flex items-center gap-1.5 max-w-full">
+                            <span className="truncate">
+                              {isHistoricalUnreconciledEntry(entry, financialOverlay)
+                                ? 'Histórico sin conciliar'
+                                : compactFinancial.label}
+                            </span>
+                            {isGlobalSearchActive && (
+                              <span className="shrink-0 rounded border border-theme-border bg-theme-bg px-1 py-0 text-[9.5px] font-medium text-theme-text-muted">
+                                {formatOperationalInboxTabLabel(
+                                  resolveOperationalInboxTab(
+                                    entry,
+                                    financialOverlay,
+                                  ),
+                                )}
+                              </span>
+                            )}
+                          </div>
                         </td>
 
                         {/* 11. Conciliación */}
@@ -1914,7 +2285,7 @@ export function InvoiceInbox({
         {/* Pie de tabla compacto */}
         <footer className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-theme-border bg-slate-50/60 px-3 py-1.5 text-[11.5px] text-theme-text-muted dark:bg-slate-900/30">
           <div className="flex flex-wrap items-center gap-2">
-            {activeTab === 'INCIDENTS' ? (
+            {!isGlobalSearchActive && activeTab === 'INCIDENTS' ? (
               <span>
                 Mostrando{' '}
                 <strong className="font-semibold tabular-nums text-theme-text">
@@ -1958,7 +2329,7 @@ export function InvoiceInbox({
             </span>
           </div>
 
-          {(activeTab !== 'INCIDENTS' || paginated.totalItems > 0) && (
+          {(isGlobalSearchActive || activeTab !== 'INCIDENTS' || paginated.totalItems > 0) && (
             <div className="flex items-center gap-1.5">
               <label className="inline-flex items-center gap-1 text-[11px]">
                 <span>Filas:</span>
@@ -2021,6 +2392,34 @@ export function InvoiceInbox({
             ...prev,
             [reconciliationKey]: next,
           }))
+          router.refresh()
+        }}
+        onDueDateUpdated={(reconciliationKey, next) => {
+          setDueDateOverrides(prev => ({
+            ...prev,
+            [reconciliationKey]: next,
+          }))
+          router.refresh()
+        }}
+      />
+
+      <DueDateEditModal
+        target={dueDateModalTarget}
+        onClose={() => setDueDateModalTarget(null)}
+        onSaved={({ reconciliationKey, dueDateInfo, cxpInvoiceId }) => {
+          setDueDateOverrides(prev => ({
+            ...prev,
+            [reconciliationKey]: { dueDateInfo, cxpInvoiceId },
+          }))
+          router.refresh()
+        }}
+      />
+
+      <RecognizeDebtModal
+        targets={isRecognizeDebtModalOpen ? selectedRecognizableTargets : []}
+        onClose={() => setIsRecognizeDebtModalOpen(false)}
+        onSuccess={() => {
+          setSelectedKeys([])
           router.refresh()
         }}
       />

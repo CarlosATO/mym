@@ -94,6 +94,7 @@ export interface InvoiceInboxSummary {
   tax_amount: number | null
   total_amount: number | null
   credit_note_amount_clp?: number
+  debit_note_amount_clp?: number
   prior_payment_status: PriorPaymentStatus
   historical_initial_balance: number | null
   historical_balance_cutoff_date: string | null
@@ -215,6 +216,7 @@ export interface SaveInvoiceValidationResult {
   tax_amount: number | null
   total_amount: number | null
   credit_note_amount_clp?: number
+  debit_note_amount_clp?: number
   prior_payment_status: PriorPaymentStatus
   historical_initial_balance: number | null
   historical_balance_cutoff_date: string | null
@@ -312,6 +314,7 @@ export interface InvoicePaymentBalanceSummary {
   validation_status: InvoiceValidationStatus
   total_amount: number | null
   credit_note_amount_clp?: number
+  debit_note_amount_clp?: number
   net_payable_amount?: number | null
   prior_payment_status: PriorPaymentStatus
   historical_initial_balance: number | null
@@ -321,6 +324,7 @@ export interface InvoicePaymentBalanceSummary {
   module_paid_amount: number
   total_paid_amount: number | null
   current_balance: number | null
+  credit_balance_clp?: number
   payment_count: number
   reversed_payment_count: number
   reversed_amount: number
