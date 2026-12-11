@@ -35,6 +35,7 @@ export interface PurchaseOrderPending {
   correlative: string
   issue_date: string
   supplier_name: string
+  supplier_rut: string | null
   warehouse_name: string | null
   po_type: string
   grand_total: number
@@ -44,6 +45,7 @@ export interface PurchaseOrderPending {
   qty_received: number
   qty_pending: number
   amount_received: number
+  receipt_numbers: string[]
   latest_receipt_number: string | null
   latest_receipt_date: string | null
   latest_receipt_doc: string | null
@@ -52,9 +54,12 @@ export interface PurchaseOrderPending {
 
 export interface ReceiptDocumentSummary {
   id: string
+  receipt_ids: string[]
+  receipt_numbers: string[]
   document_type: string | null
   document_number: string | null
   file_name: string | null
+  has_file: boolean
 }
 
 export interface ReceiptDocumentAttachment {
@@ -185,12 +190,13 @@ export async function getPendingReceivablePOs(): Promise<PurchaseOrderPending[]>
 
   if (process.env.NODE_ENV === 'development') console.time('getPendingReceivablePOs:lookups')
   const [suppliersRes, warehousesRes] = await Promise.all([
-    db.from('suppliers').select('id, business_name').in('id', supplierIds),
+    db.from('suppliers').select('id, business_name, rut').in('id', supplierIds),
     db.from('warehouses').select('id, name').in('id', warehouseIds)
   ])
   if (process.env.NODE_ENV === 'development') console.timeEnd('getPendingReceivablePOs:lookups')
 
   const supplierMap = new Map(suppliersRes.data?.map(s => [s.id, s.business_name]) ?? [])
+  const supplierRutMap = new Map(suppliersRes.data?.map(s => [s.id, s.rut]) ?? [])
   const warehouseMap = new Map(warehousesRes.data?.map(w => [w.id, w.name]) ?? [])
 
   // Additional Fetch: Quantities
@@ -212,7 +218,7 @@ export async function getPendingReceivablePOs(): Promise<PurchaseOrderPending[]>
   if (process.env.NODE_ENV === 'development') console.time('getPendingReceivablePOs:receipts')
   const receiptsQuery: any = logDbClient
     .from('purchase_receipts')
-    .select(`id, purchase_order_id, receipt_number, received_at, status${canViewEconomics ? ', receipt_total_gross' : ''}, receipt_documents(id, document_type, document_number, file_name)`)
+    .select(`id, purchase_order_id, receipt_number, received_at, status${canViewEconomics ? ', receipt_total_gross' : ''}, receipt_documents(id, document_type, document_number, file_name, storage_path)`)
     .in('purchase_order_id', poIds)
     .order('received_at', { ascending: false })
   const { data: receiptsData } = await receiptsQuery
@@ -227,18 +233,36 @@ export async function getPendingReceivablePOs(): Promise<PurchaseOrderPending[]>
 
     // Receipts
     const poReceipts = receiptsData?.filter((r: any) => r.purchase_order_id === po.id) || []
-    const receiptDocuments = Array.from(new Map(
-      poReceipts
-        .filter((receipt: any) => !['CANCELADA', 'CANCELLED'].includes(receipt.status))
-        .flatMap((receipt: any) => Array.isArray(receipt.receipt_documents) ? receipt.receipt_documents : [])
-        .filter((document: any) => document.document_type === 'FA')
-        .map((document: any) => [document.id, {
+    const receiptDocumentsById = new Map<string, ReceiptDocumentSummary>()
+    for (const receipt of poReceipts) {
+      if (['CANCELADA', 'CANCELLED'].includes(receipt.status)) continue
+      for (const document of Array.isArray(receipt.receipt_documents) ? receipt.receipt_documents : []) {
+        const documentType = String(document.document_type ?? '').trim().toUpperCase()
+        if (!['FA', 'GD'].includes(documentType)) continue
+        const current = receiptDocumentsById.get(document.id)
+        if (current) {
+          if (!current.receipt_ids.includes(receipt.id)) current.receipt_ids.push(receipt.id)
+          if (receipt.receipt_number && !current.receipt_numbers.includes(receipt.receipt_number)) {
+            current.receipt_numbers.push(receipt.receipt_number)
+          }
+          continue
+        }
+        receiptDocumentsById.set(document.id, {
           id: document.id,
+          receipt_ids: [receipt.id],
+          receipt_numbers: receipt.receipt_number ? [receipt.receipt_number] : [],
           document_type: document.document_type,
           document_number: document.document_number,
           file_name: document.file_name,
-        } as ReceiptDocumentSummary])
-    ).values())
+          has_file: Boolean(document.storage_path),
+        })
+      }
+    }
+    const receiptDocuments = Array.from(receiptDocumentsById.values())
+    const receiptNumbers = poReceipts
+      .filter((receipt: any) => !['CANCELADA', 'CANCELLED'].includes(receipt.status))
+      .map((receipt: any) => receipt.receipt_number)
+      .filter((receiptNumber: string | null): receiptNumber is string => Boolean(receiptNumber))
     const amountReceived = canViewEconomics
        ? poReceipts.reduce((acc: number, r: any) => acc + Number(r.receipt_total_gross || 0), 0)
       : undefined
@@ -262,6 +286,7 @@ export async function getPendingReceivablePOs(): Promise<PurchaseOrderPending[]>
       correlative: po.correlative,
       issue_date: po.issue_date,
       supplier_name: supplierMap.get(po.supplier_id) || 'Proveedor Desconocido',
+      supplier_rut: supplierRutMap.get(po.supplier_id) || null,
       warehouse_name: po.warehouse_id ? warehouseMap.get(po.warehouse_id) || null : null,
       po_type: po.po_type,
        ...(canViewEconomics ? { grand_total: po.grand_total } : {}),
@@ -271,6 +296,7 @@ export async function getPendingReceivablePOs(): Promise<PurchaseOrderPending[]>
       qty_received: qtyReceived,
       qty_pending: qtyPending,
        ...(canViewEconomics ? { amount_received: amountReceived } : {}),
+      receipt_numbers: receiptNumbers,
       latest_receipt_number: latestReceiptNumber,
       latest_receipt_date: latestReceiptDate,
       latest_receipt_doc: latestReceiptDoc,

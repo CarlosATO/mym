@@ -2505,6 +2505,7 @@ export type MermaWarehouseHistoryEntry = {
   reason: string | null;
   expiration_date: string | null;
   lot: string | null;
+  internal_sale_number?: string | null;
   evidence: MermaEvidence[];
 };
 
@@ -3270,7 +3271,7 @@ async function getMermasWarehouseTraceData(variantId: number): Promise<{
   const { data: movementRows, error: movementError } = await database
     .from("movements")
     .select(
-      "id, movement_type, variant_id, quantity, expiration_date, lot, consumption_id, detail_id, request_id, request_line_id, source, authorization_status, authorized_by, authorized_at, created_at",
+      "id, movement_type, variant_id, quantity, expiration_date, lot, consumption_id, detail_id, request_id, request_line_id, internal_sale_id, internal_sale_line_id, source, authorization_status, authorized_by, authorized_at, created_at",
     )
     .eq("company_id", authorization.companyId)
     .eq("variant_id", variantId)
@@ -3298,6 +3299,11 @@ async function getMermasWarehouseTraceData(variantId: number): Promise<{
       (movementRows ?? []).map((movement) => movement.request_line_id).filter(Boolean),
     ),
   ];
+  const internalSaleIds = [
+    ...new Set(
+      (movementRows ?? []).map((movement) => movement.internal_sale_id).filter(Boolean),
+    ),
+  ];
   const integrationDb = db("integraciones");
   const [{ data: variants }, { data: costRows }, { data: setting }] = await Promise.all([
     variantIds.length
@@ -3323,7 +3329,7 @@ async function getMermasWarehouseTraceData(variantId: number): Promise<{
         .eq("company_id", authorization.companyId)
         .in("bsale_id", productIds)
     : { data: [] as { bsale_id: number; name: string | null }[] };
-  const [{ data: requests }, { data: lines }] = await Promise.all([
+  const [{ data: requests }, { data: lines }, { data: internalSales }] = await Promise.all([
     requestIds.length
     ? database
         .from("requests")
@@ -3338,6 +3344,13 @@ async function getMermasWarehouseTraceData(variantId: number): Promise<{
           .eq("company_id", authorization.companyId)
           .in("id", lineIds)
       : Promise.resolve({ data: [] as { id: string; request_id: string; reason: string | null }[] }),
+    internalSaleIds.length
+      ? database
+          .from("internal_sales")
+          .select("id, sale_number, employee_name_snapshot")
+          .eq("company_id", authorization.companyId)
+          .in("id", internalSaleIds)
+      : Promise.resolve({ data: [] as { id: string; sale_number: string; employee_name_snapshot: string }[] }),
   ]);
   const userIds = [
     ...new Set(
@@ -3362,6 +3375,7 @@ async function getMermasWarehouseTraceData(variantId: number): Promise<{
     (requests ?? []).map((request) => [request.id, request]),
   );
   const lineMap = new Map((lines ?? []).map((line) => [line.id, line]));
+  const internalSaleMap = new Map((internalSales ?? []).map((sale) => [sale.id, sale]));
   const userMap = new Map(
     (users ?? []).map((user) => [
       user.id,
@@ -3428,6 +3442,7 @@ async function getMermasWarehouseTraceData(variantId: number): Promise<{
     balances.set(variantId, balance);
     const request = movement.request_id ? requestMap.get(movement.request_id) : null;
     const line = movement.request_line_id ? lineMap.get(movement.request_line_id) : null;
+    const internalSale = movement.internal_sale_id ? internalSaleMap.get(movement.internal_sale_id) : null;
     product.history.push({
       id: movement.id,
       occurred_at: movement.authorized_at ?? movement.created_at,
@@ -3436,7 +3451,9 @@ async function getMermasWarehouseTraceData(variantId: number): Promise<{
           ? "INGRESO A BODEGA"
           : movement.movement_type === "STOCK_INICIAL"
             ? "STOCK INICIAL / APERTURA"
-            : movement.movement_type,
+            : movement.movement_type === "VENTA_INTERNA"
+              ? "Venta interna"
+              : movement.movement_type,
       quantity,
       balance,
       origin:
@@ -3444,8 +3461,9 @@ async function getMermasWarehouseTraceData(variantId: number): Promise<{
           ? `Bsale #${movement.consumption_id}`
           : movement.source === "APERTURA"
             ? "Apertura de Bodega"
-            : movement.source,
+            : internalSale?.employee_name_snapshot || movement.source,
       reference: request?.request_code ?? null,
+      internal_sale_number: internalSale?.sale_number ?? null,
       user_name: userMap.get(movement.authorized_by) ?? userMap.get(request?.created_by ?? "") ?? "Usuario",
       consumption_id: movement.consumption_id,
       detail_id: movement.detail_id,

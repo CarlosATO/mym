@@ -24,6 +24,7 @@ import { cn } from '@/lib/utils'
 import { formatCivilDate } from '@/lib/datetime'
 import { receiptItemSku } from '@/lib/logistica/receipt-display'
 import { formatCommercialPrice, formatReceiptMoney } from '@/lib/logistica/receipt-economics'
+import { matchesReceiptSearch } from '@/lib/logistica/receipt-search'
 import { toast } from 'sonner'
 import { OperationalTableResizeHandle, useOperationalTableWidths, type OperationalTableColumn } from '@/components/ui/operational-table'
 import { OperationalPoPdfModal } from './operational-po-pdf-modal'
@@ -71,18 +72,35 @@ function shortCorrelative(correlative: string) {
 
 function ReceiptDocumentsCell({ documents, menuId, menuOpen, onToggleMenu, onOpen, onOpenOrder }: { documents: ReceiptDocumentSummary[]; menuId: string; menuOpen: boolean; onToggleMenu: () => void; onOpen: (document: ReceiptDocumentSummary) => void; onOpenOrder: () => void }) {
   const count = documents.length
+  const visibleDocuments = documents.slice(0, 2)
+  const additionalCount = Math.max(0, count - visibleDocuments.length)
+  const documentLabel = (document: ReceiptDocumentSummary) =>
+    `${document.document_type || 'DOC'} ${document.document_number || 'S/F'}`
   return (
     <div className="flex items-center gap-1 whitespace-nowrap" onClick={event => event.stopPropagation()}>
       <button type="button" onClick={onOpenOrder} className="text-[10px] font-semibold text-theme-accent hover:underline" title="Ver PDF de la orden de compra">OC</button>
       <span className="text-theme-text-muted/50">·</span>
-      {count === 0 ? <span className="text-[10px] text-theme-text-muted/60">—</span> : count === 1 ? (
-        <button type="button" onClick={() => onOpen(documents[0])} className="text-[10px] font-semibold text-theme-accent hover:underline" title="Abrir factura">1 factura</button>
-      ) : (
+      {count === 0 ? <span className="text-[10px] text-theme-text-muted/60">—</span> : (
         <div className="relative" data-receipt-menu={menuId}>
-          <button type="button" aria-expanded={menuOpen} onClick={onToggleMenu} className="cursor-pointer text-[10px] font-semibold text-theme-accent hover:underline">{count} facturas</button>
+          <div className="flex items-center gap-1">
+            {visibleDocuments.map(document => (
+              <button
+                key={document.id}
+                type="button"
+                onClick={() => onOpen(document)}
+                className={cn('text-[10px] font-semibold hover:underline', document.has_file ? 'text-theme-accent' : 'text-theme-text-muted')}
+                title={`${documentLabel(document)}${document.has_file ? ' · Abrir documento' : ' · Sin archivo adjunto'}${document.receipt_numbers.length > 0 ? ` · Recepción ${document.receipt_numbers.join(', ')}` : ''}`}
+              >
+                {documentLabel(document)}
+              </button>
+            ))}
+            {additionalCount > 0 && (
+              <button type="button" aria-expanded={menuOpen} onClick={onToggleMenu} className="cursor-pointer text-[10px] font-semibold text-theme-accent hover:underline">+{additionalCount}</button>
+            )}
+          </div>
           {menuOpen && (
           <div className="absolute right-0 z-30 mt-1 w-52 rounded-md border border-theme-border bg-theme-surface p-1 shadow-lg">
-            {documents.map(document => <button key={document.id} type="button" onClick={() => onOpen(document)} className="block w-full truncate rounded px-2 py-1 text-left text-[10px] text-theme-text hover:bg-theme-text/5" title={document.file_name || undefined}>{document.document_number || document.file_name || 'Factura'}</button>)}
+            {documents.slice(2).map(document => <button key={document.id} type="button" onClick={() => onOpen(document)} className="block w-full truncate rounded px-2 py-1 text-left text-[10px] text-theme-text hover:bg-theme-text/5" title={document.file_name || undefined}>{documentLabel(document)}</button>)}
           </div>
           )}
         </div>
@@ -911,13 +929,7 @@ export function RecepcionesPanel({ canViewEconomics }: { canViewEconomics: boole
 
   const filteredPOs = pos.filter(po => {
     if (filterTab !== 'ALL' && classifyReceptionStatus(po.status) !== filterTab) return false
-    const s = search.toLowerCase()
-    return (
-      po.correlative.toLowerCase().includes(s) ||
-      po.supplier_name.toLowerCase().includes(s) ||
-      (po.warehouse_name?.toLowerCase().includes(s) ?? false) ||
-      (po.latest_receipt_number?.toLowerCase().includes(s) ?? false)
-    )
+    return matchesReceiptSearch(po, search)
   })
 
   // If detail is open and the PO is no longer in filteredPOs → close detail

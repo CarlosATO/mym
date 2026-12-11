@@ -1007,7 +1007,7 @@ function MermaWarehouseTraceabilityDialog({
                       <td className="px-3 py-2 tabular-nums text-theme-text">{entry.quantity > 0 ? "+" : ""}{entry.quantity}</td>
                       <td className="px-3 py-2 tabular-nums font-semibold text-theme-text">{entry.balance}</td>
                       <td className="px-3 py-2 text-theme-text-muted">{entry.origin}</td>
-                      <td className="px-3 py-2 text-theme-text-muted">{entry.reference || "-"}{entry.consumption_id ? <span className="block font-mono">Bsale #{entry.consumption_id} · detalle {entry.detail_id}</span> : null}</td>
+                       <td className="px-3 py-2 text-theme-text-muted">{entry.reference || "-"}{entry.internal_sale_number ? <span className="block font-mono">{entry.internal_sale_number}</span> : null}{entry.consumption_id ? <span className="block font-mono">Bsale #{entry.consumption_id} · detalle {entry.detail_id}</span> : null}</td>
                       <td className="px-3 py-2 text-theme-text-muted">{entry.user_name}</td>
                       <td className="px-3 py-2"><MermaEvidenceViewer evidence={entry.evidence} /></td>
                     </tr>

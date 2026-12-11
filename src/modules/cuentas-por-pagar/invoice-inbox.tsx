@@ -152,9 +152,9 @@ const CXP_BSALE_COLUMNS: OperationalTableColumn[] = [
   },
   {
     id: 'siiAmount',
-    defaultWidth: 104,
-    minWidth: 86,
-    maxWidth: 160,
+    defaultWidth: 128,
+    minWidth: 110,
+    maxWidth: 180,
     sortable: true,
     sortKey: 'siiAmount',
     sortType: 'number',
@@ -170,18 +170,18 @@ const CXP_BSALE_COLUMNS: OperationalTableColumn[] = [
   },
   {
     id: 'receivedAmount',
-    defaultWidth: 108,
-    minWidth: 88,
-    maxWidth: 165,
+    defaultWidth: 126,
+    minWidth: 110,
+    maxWidth: 180,
     sortable: true,
     sortKey: 'receivedAmount',
     sortType: 'number',
   },
   {
     id: 'difference',
-    defaultWidth: 96,
-    minWidth: 80,
-    maxWidth: 150,
+    defaultWidth: 156,
+    minWidth: 132,
+    maxWidth: 210,
     sortable: true,
     sortKey: 'difference',
     sortType: 'number',
@@ -830,7 +830,10 @@ export function InvoiceInbox({
   function renderSortableHeader(
     colId: BsaleInvoiceSortColumn,
     label: string,
-    options?: { align?: 'left' | 'right' | 'center' },
+    options?: {
+      align?: 'left' | 'right' | 'center'
+      title?: string
+    },
   ) {
     const column = COLUMN_BY_ID[colId]
     const align = options?.align ?? 'left'
@@ -852,7 +855,7 @@ export function InvoiceInbox({
             align === 'right' && 'ml-auto justify-end',
             active && 'text-theme-accent',
           )}
-          title={`Ordenar por ${label}`}
+          title={options?.title ?? `Ordenar por ${label}`}
         >
           <span className="truncate">{label}</span>
           <OperationalTableSortIndicator
@@ -1679,18 +1682,20 @@ export function InvoiceInbox({
                   {renderSortableHeader('supplier', 'Proveedor')}
                   {renderSortableHeader('folio', 'Folio')}
                   {renderSortableHeader('dueDate', 'Vencimiento')}
-                   {renderSortableHeader('siiAmount', 'Monto SII', {
-                     align: 'right',
-                   })}
+                    {renderSortableHeader('siiAmount', 'Monto documento', {
+                      align: 'right',
+                    })}
                    {renderSortableHeader('creditNoteAmount', 'Monto NC', {
                      align: 'right',
                    })}
-                   {renderSortableHeader('receivedAmount', 'Monto recibido', {
-                    align: 'right',
-                  })}
-                  {renderSortableHeader('difference', 'Diferencia', {
-                    align: 'right',
-                  })}
+                    {renderSortableHeader('receivedAmount', 'Monto recepción', {
+                     align: 'right',
+                   })}
+                   {renderSortableHeader('difference', 'Dif. Doc. vs Recepción', {
+                     align: 'right',
+                     title:
+                       'Diferencia = monto documento SII menos monto recepción. Positiva: documento superior a recepción. Negativa: recepción superior al documento. Cero: coincidencia de montos.',
+                   })}
                   {renderSortableHeader('pendingBalance', 'Saldo pendiente', {
                     align: 'right',
                   })}
