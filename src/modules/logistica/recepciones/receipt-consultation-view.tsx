@@ -5,6 +5,8 @@ import {
   attachReceiptDocument,
   getPurchaseOrderReceiptDetails,
   getPurchaseOrderReceiptInvoices,
+  linkReceiptDocuments,
+  unlinkReceiptDocument,
   type PurchaseOrderPending,
   type ReceiptInvoiceSummary,
 } from '@/app/actions/logistica/recepciones'
@@ -12,15 +14,24 @@ import { formatCivilDate } from '@/lib/datetime'
 import { erpInputClass } from '@/lib/form-styles'
 import { receiptItemSku } from '@/lib/logistica/receipt-display'
 import { formatCommercialPrice, formatReceiptMoney } from '@/lib/logistica/receipt-economics'
+import type {
+  LinkableGuideCandidate,
+  LinkableInvoiceCandidate,
+  ReceiptLinkedGuideInfo,
+  ReceiptLinkedInvoiceInfo,
+} from '@/lib/logistica/receipt-document-links'
 import { cn } from '@/lib/utils'
 import * as LucideIcons from 'lucide-react'
 import { toast } from 'sonner'
 import { ReceiptDocumentViewerModal } from './receipt-document-viewer-modal'
+import { ReceiptDocumentLinkPicker } from './receipt-document-link-picker'
+import { RegisteredDocumentsPanel } from './registered-documents-panel'
 import { BsaleStatus } from './recepciones-panel'
 import {
   fetchReceiptDetailCached,
   fetchReceiptInvoicesCached,
   getCachedReceiptInvoices,
+  invalidateReceiptDocumentLinkCaches,
   invalidateReceiptPoCache,
 } from './receipt-cache'
 
@@ -35,6 +46,8 @@ interface ReceiptDocumentRecord {
 interface ReceiptRecord {
   id: string
   receipt_number?: string | null
+  document_type?: string | null
+  document_number?: string | null
   received_at?: string | null
   notes?: string | null
   receiving_type?: string | null
@@ -42,6 +55,8 @@ interface ReceiptRecord {
   receipt_total_tax?: number | null
   receipt_total_gross?: number | null
   receipt_documents?: ReceiptDocumentRecord[]
+  linked_invoice?: ReceiptLinkedInvoiceInfo | null
+  linked_guides?: ReceiptLinkedGuideInfo[]
   bsale?: unknown
 }
 
@@ -78,6 +93,8 @@ interface PoLineItem {
 
 interface ReceiptDetailData {
   po: {
+    id?: string
+    supplier_id?: string | null
     correlative?: string
     supplier_name?: string
     supplier_rut?: string | null
@@ -91,6 +108,7 @@ interface ReceiptDetailData {
   items?: PoLineItem[]
   receipts?: ReceiptRecord[]
   receiptItems?: ReceiptItemRecord[]
+  canUnlinkDocumentLinks?: boolean
 }
 
 interface ReceiptConsultationViewProps {
@@ -154,6 +172,15 @@ export function ReceiptConsultationView({
   const [attachNotes, setAttachNotes] = useState('')
   const [uploadingDocument, setUploadingDocument] = useState(false)
 
+  // Post-receipt documental linking state (no physical receipt reopening)
+  const [linkReceiptId, setLinkReceiptId] = useState<string | null>(null)
+  const [selectedPostInvoice, setSelectedPostInvoice] = useState<LinkableInvoiceCandidate | null>(null)
+  const [selectedPostGuides, setSelectedPostGuides] = useState<LinkableGuideCandidate[]>([])
+  const [savingLinks, setSavingLinks] = useState(false)
+  const [unlinkTarget, setUnlinkTarget] = useState<{ linkId: string; label: string; affectedPoIds: string[] } | null>(null)
+  const [unlinkReason, setUnlinkReason] = useState('')
+  const [unlinking, setUnlinking] = useState(false)
+
   useEffect(() => {
     let active = true
     const hasWarmDetail = Boolean(cachedDetail)
@@ -216,9 +243,10 @@ export function ReceiptConsultationView({
     const numbers = new Map<string, string[]>()
     for (const invoice of registeredInvoices) {
       if (!invoice.document_number) continue
+      const label = `${invoice.document_type} ${invoice.document_number}`
       for (const itemId of invoice.purchase_order_item_ids) {
         const current = numbers.get(itemId) ?? []
-        if (!current.includes(invoice.document_number)) numbers.set(itemId, [...current, invoice.document_number])
+        if (!current.includes(label)) numbers.set(itemId, [...current, label])
       }
     }
     return numbers
@@ -326,6 +354,97 @@ export function ReceiptConsultationView({
         onDetailLoaded(summary.id, typed)
       }
     })
+    fetchReceiptInvoicesCached(
+      cacheScope,
+      summary.id,
+      () => getPurchaseOrderReceiptInvoices(summary.id),
+      true,
+    ).then(invoices => {
+      setRegisteredInvoices(invoices)
+    }).catch(() => {})
+  }
+
+  async function handleSavePostLinks(rec: ReceiptRecord) {
+    if (savingLinks) return
+    const isGd = rec.document_type === 'GD'
+    const isFa = rec.document_type === 'FA'
+    if (isGd && !selectedPostInvoice) return
+    if (isFa && selectedPostGuides.length === 0) return
+
+    const links = isGd && selectedPostInvoice
+      ? [{
+          guide_receipt_id: rec.id,
+          invoice_receipt_id: selectedPostInvoice.invoice_receipt_id,
+          cxp_invoice_id: selectedPostInvoice.cxp_invoice_id,
+          bsale_third_party_document_id: selectedPostInvoice.bsale_third_party_document_id,
+          invoice_folio: selectedPostInvoice.invoice_folio,
+          invoice_dte_code: selectedPostInvoice.dte_code,
+          link_source: 'POST_RECEIPT' as const,
+        }]
+      : selectedPostGuides.map(guide => ({
+          guide_receipt_id: guide.guide_receipt_id,
+          invoice_receipt_id: rec.id,
+          invoice_folio: rec.document_number ?? '',
+          link_source: 'POST_RECEIPT' as const,
+        }))
+
+    setSavingLinks(true)
+    try {
+      const result = await linkReceiptDocuments({
+        links,
+        idempotencyKey: crypto.randomUUID(),
+      })
+      if (!result.success) {
+        toast.error(result.error || 'No se pudo registrar la vinculación documental.')
+        return
+      }
+
+      const affectedPoIds = [
+        summary.id,
+        ...(selectedPostInvoice?.purchase_order_ids ?? []),
+        ...selectedPostGuides.map(g => g.purchase_order_id),
+      ]
+      invalidateReceiptDocumentLinkCaches(affectedPoIds)
+      setLinkReceiptId(null)
+      setSelectedPostInvoice(null)
+      setSelectedPostGuides([])
+      refreshDetails()
+      toast.success(
+        result.idempotent
+          ? 'La vinculación documental ya se encontraba registrada.'
+          : 'Vinculación documental registrada correctamente.',
+      )
+    } catch (error) {
+      console.error('Error linking receipt documents:', error)
+      toast.error('No se pudo guardar la vinculación documental.')
+    } finally {
+      setSavingLinks(false)
+    }
+  }
+
+  async function handleUnlinkDocument() {
+    if (!unlinkTarget || unlinking) return
+    setUnlinking(true)
+    try {
+      const result = await unlinkReceiptDocument({
+        linkId: unlinkTarget.linkId,
+        reason: unlinkReason,
+      })
+      if (!result.success) {
+        toast.error(result.error || 'No se pudo desvincular el documento.')
+        return
+      }
+      invalidateReceiptDocumentLinkCaches([summary.id, ...unlinkTarget.affectedPoIds])
+      setUnlinkTarget(null)
+      setUnlinkReason('')
+      refreshDetails()
+      toast.success('Vinculación desactivada conservando el historial.')
+    } catch (error) {
+      console.error('Error unlinking receipt document:', error)
+      toast.error('No se pudo desvincular el documento.')
+    } finally {
+      setUnlinking(false)
+    }
   }
 
   if (loading) {
@@ -594,66 +713,207 @@ export function ReceiptConsultationView({
                         </button>
                       )}
                     </div>
+
+                    {(rec.document_type === 'GD' || rec.document_type === 'FA') && (
+                      <div className="mt-1.5 border-t border-theme-border/40 pt-1.5 space-y-1.5">
+                        {rec.document_type === 'GD' && rec.linked_invoice && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <div className="inline-flex items-center gap-1.5 rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                              <LucideIcons.Link2 className="h-2.5 w-2.5 shrink-0" />
+                              <span>
+                                GD {rec.document_number || '—'} → FA {rec.linked_invoice.invoice_folio}
+                                {rec.linked_invoice.invoice_dte_code ? ` (DTE ${rec.linked_invoice.invoice_dte_code})` : ''}
+                              </span>
+                            </div>
+                            {detail?.canUnlinkDocumentLinks && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setUnlinkTarget({
+                                    linkId: rec.linked_invoice!.id,
+                                    label: `FA ${rec.linked_invoice!.invoice_folio}`,
+                                    affectedPoIds: [],
+                                  })
+                                  setUnlinkReason('')
+                                }}
+                                className="text-[10px] font-semibold text-red-600 hover:underline dark:text-red-400"
+                              >
+                                Desvincular
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {rec.document_type === 'FA' && (rec.linked_guides?.length ?? 0) > 0 && (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {rec.linked_guides!.map(guide => (
+                              <span
+                                key={guide.id}
+                                className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+                              >
+                                <LucideIcons.Link2 className="h-2.5 w-2.5 shrink-0" />
+                                GD {guide.guide_folio ?? 'S/F'} ({guide.receipt_number})
+                                {guide.purchase_order_correlative ? ` · ${guide.purchase_order_correlative}` : ''}
+                                {detail?.canUnlinkDocumentLinks && (
+                                  <button
+                                    type="button"
+                                    title="Desvincular guía"
+                                    onClick={() => {
+                                      setUnlinkTarget({
+                                        linkId: guide.id,
+                                        label: `GD ${guide.guide_folio ?? guide.receipt_number}`,
+                                        affectedPoIds: [guide.purchase_order_id],
+                                      })
+                                      setUnlinkReason('')
+                                    }}
+                                    className="ml-0.5 rounded px-1 text-red-600 hover:bg-red-500/15 dark:text-red-400"
+                                  >
+                                    ×
+                                  </button>
+                                )}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        {unlinkTarget && (
+                          (rec.linked_invoice?.id === unlinkTarget.linkId) ||
+                          (rec.linked_guides?.some(g => g.id === unlinkTarget.linkId))
+                        ) && (
+                          <div className="space-y-1.5 rounded-md border border-red-500/30 bg-red-500/5 p-2">
+                            <div className="text-[10px] font-semibold text-red-700 dark:text-red-300">
+                              Desvincular {unlinkTarget.label} (se conservará historial)
+                            </div>
+                            <input
+                              type="text"
+                              value={unlinkReason}
+                              onChange={e => setUnlinkReason(e.target.value)}
+                              placeholder="Motivo obligatorio de desvinculación..."
+                              maxLength={500}
+                              className={cn(erpInputClass, 'h-7 w-full text-[10px]')}
+                            />
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={handleUnlinkDocument}
+                                disabled={unlinking || unlinkReason.trim().length < 3}
+                                className="rounded bg-red-600 px-2 py-1 text-[10px] font-semibold text-white disabled:opacity-50"
+                              >
+                                {unlinking ? 'Desvinculando...' : 'Confirmar desvinculación'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => { setUnlinkTarget(null); setUnlinkReason('') }}
+                                className="text-[10px] font-semibold text-theme-text-muted hover:text-theme-text"
+                              >
+                                Cancelar
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {detail?.po?.supplier_id && (
+                          rec.document_type === 'FA' || (rec.document_type === 'GD' && !rec.linked_invoice)
+                        ) && (
+                          linkReceiptId === rec.id ? (
+                            <div className="space-y-2 rounded-md border border-theme-accent/30 bg-theme-accent/[0.03] p-2">
+                              {rec.document_type === 'GD' ? (
+                                <ReceiptDocumentLinkPicker
+                                  mode="SELECT_INVOICE"
+                                  cacheScope={cacheScope}
+                                  supplierId={detail.po.supplier_id}
+                                  purchaseOrderId={summary.id}
+                                  canViewAmounts={canViewEconomics}
+                                  isCommercialOrder={isCommercialOrder}
+                                  disabled={savingLinks}
+                                  selectedInvoice={selectedPostInvoice}
+                                  onSelectInvoice={setSelectedPostInvoice}
+                                />
+                              ) : (
+                                <ReceiptDocumentLinkPicker
+                                  mode="SELECT_GUIDES"
+                                  cacheScope={cacheScope}
+                                  supplierId={detail.po.supplier_id}
+                                  purchaseOrderId={summary.id}
+                                  canViewAmounts={canViewEconomics}
+                                  isCommercialOrder={isCommercialOrder}
+                                  disabled={savingLinks}
+                                  selectedGuides={selectedPostGuides}
+                                  onToggleGuide={guide =>
+                                    setSelectedPostGuides(prev =>
+                                      prev.some(g => g.guide_receipt_id === guide.guide_receipt_id)
+                                        ? prev.filter(g => g.guide_receipt_id !== guide.guide_receipt_id)
+                                        : [...prev, guide],
+                                    )
+                                  }
+                                />
+                              )}
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleSavePostLinks(rec)}
+                                  disabled={
+                                    savingLinks ||
+                                    (rec.document_type === 'GD' ? !selectedPostInvoice : selectedPostGuides.length === 0)
+                                  }
+                                  className="rounded bg-theme-accent px-2.5 py-1 text-[10px] font-semibold text-white disabled:opacity-50"
+                                >
+                                  {savingLinks ? 'Vinculando...' : 'Guardar asociación'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setLinkReceiptId(null)
+                                    setSelectedPostInvoice(null)
+                                    setSelectedPostGuides([])
+                                  }}
+                                  className="text-[10px] font-semibold text-theme-text-muted hover:text-theme-text"
+                                >
+                                  Cancelar
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setLinkReceiptId(rec.id)
+                                setSelectedPostInvoice(null)
+                                setSelectedPostGuides([])
+                              }}
+                              className="inline-flex items-center gap-1 text-[10px] font-semibold text-theme-accent hover:underline"
+                            >
+                              <LucideIcons.Link2 className="h-2.5 w-2.5" />
+                              {rec.document_type === 'GD' ? 'Asociar Factura' : 'Asociar Guías'}
+                            </button>
+                          )
+                        )}
+                      </div>
+                    )}
                   </div>
                 )
               })}
             </div>
           </div>
 
-          {registeredInvoices.length > 0 && (
-            <section className="h-fit min-w-0 overflow-hidden rounded-xl border border-theme-border bg-theme-surface/50 px-3 py-1.5 text-xs">
-              <div className="flex items-center justify-between gap-2 border-b border-theme-border/60 pb-1">
-                <h3 className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-theme-text">
-                  <LucideIcons.Receipt className="h-3.5 w-3.5 text-theme-accent" />
-                  <span>Facturas ya registradas</span>
-                </h3>
-                <span className="text-[10px] font-bold text-theme-text-muted">{registeredInvoices.length}</span>
-              </div>
-              <div className="mt-1 flex flex-nowrap items-start gap-2 overflow-x-auto py-0.5">
-                {registeredInvoices.map(invoice => (
-                  <div
-                    key={invoice.id}
-                    className={cn(
-                      'flex w-16 shrink-0 flex-col items-center gap-1 rounded-lg border p-1 text-center transition-colors',
-                      selectedInvoiceId === invoice.id
-                        ? 'border-theme-accent bg-theme-accent/10'
-                        : 'border-theme-border/60 bg-theme-surface/60',
-                    )}
-                  >
-                    <button
-                      type="button"
-                      disabled={!invoice.has_file}
-                      onClick={() => setDocumentToView({
-                        id: invoice.id,
-                        document_type: invoice.document_type,
-                        document_number: invoice.document_number,
-                        file_name: invoice.file_name,
-                      })}
-                      className={cn(
-                        'flex flex-col items-center gap-0.5 w-full rounded',
-                        invoice.has_file ? 'cursor-pointer text-theme-accent hover:opacity-80' : 'cursor-not-allowed text-theme-text-muted/40 opacity-60',
-                      )}
-                      title={invoice.has_file ? `Abrir PDF de factura ${invoice.document_number || ''}` : 'Sin archivo adjunto'}
-                    >
-                      <LucideIcons.FileText className="h-6 w-6" strokeWidth={1.6} />
-                      <span className="w-full truncate text-[10px] font-semibold">{invoice.document_number || '—'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedInvoiceId(prev => (prev === invoice.id ? null : invoice.id))}
-                      className={cn(
-                        'flex items-center justify-center gap-1 w-full rounded px-1 py-0.5 text-[9px] font-bold',
-                        selectedInvoiceId === invoice.id ? 'bg-theme-accent text-white' : 'bg-theme-text/5 text-theme-text-muted hover:text-theme-text',
-                      )}
-                    >
-                      <LucideIcons.Filter className="h-2.5 w-2.5" />
-                      <span>{selectedInvoiceId === invoice.id ? 'Filtrada' : 'Filtrar'}</span>
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </section>
-          )}
+          <RegisteredDocumentsPanel
+            cacheScope={cacheScope}
+            poId={summary.id}
+            supplierId={detail?.po?.supplier_id}
+            documents={registeredInvoices}
+            selectedDocumentId={selectedInvoiceId}
+            onToggleFilter={id => setSelectedInvoiceId(prev => (prev === id ? null : id))}
+            onViewDocument={doc => setDocumentToView({
+              id: doc.id,
+              document_type: doc.document_type,
+              document_number: doc.document_number,
+              file_name: doc.file_name,
+            })}
+            onDocumentsChanged={refreshDetails}
+            canViewAmounts={canViewEconomics}
+            isCommercialOrder={isCommercialOrder}
+            canUnlinkDocumentLinks={Boolean(detail?.canUnlinkDocumentLinks)}
+          />
         </div>
       </div>
 
@@ -872,7 +1132,7 @@ export function ReceiptConsultationView({
                       <div className="flex flex-wrap justify-end gap-1">
                         {invoiceNumbers.map(num => (
                           <span key={num} className="rounded border border-theme-accent/25 bg-theme-accent/10 px-1 py-0.5 font-mono text-[10px] font-semibold text-theme-accent">
-                            FA {num}
+                            {num}
                           </span>
                         ))}
                         {primaryRi && receiptNumberById.get(primaryRi.receipt_id) && (

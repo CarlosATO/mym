@@ -14,6 +14,7 @@ import {
   CreditCard,
   ExternalLink,
   FilterX,
+  FolderOpen,
   Pencil,
   Plus,
   RefreshCw,
@@ -24,6 +25,7 @@ import {
 } from 'lucide-react'
 import {
   getCxpBsaleSyncStatusAction,
+  getCxpWarehouseReceiptDocuments,
   syncCxpBsaleThirdPartyDocumentsAction,
 } from '@/app/actions/cuentas-por-pagar'
 import {
@@ -66,6 +68,17 @@ import {
 } from './grouped-payment-modal'
 import type { CxpBsaleSyncStatusSummary } from './cxp-bsale-sync-service'
 import { BsaleReconciliationDetailPanel } from './bsale-reconciliation-detail-panel'
+import { AssociatedDocumentsModal } from './associated-documents-modal'
+import {
+  buildCxpCacheScope,
+  getCachedCxpUiState,
+  invalidateCxpReceiptDocsCache,
+  MAX_INITIAL_PREFETCH_INVOICES,
+  MAX_PREFETCH_CONCURRENCY,
+  prefetchWarehouseDocsCached,
+  runWithConcurrency,
+  setCachedCxpUiState,
+} from './cxp-cache'
 import { DirectExpenseModal } from './direct-expense-modal'
 import {
   buildBsaleSupplierFilterOptions,
@@ -362,16 +375,26 @@ function adjustmentStatusLabel(status: string, isHistorical: boolean): string {
 }
 
 export function InvoiceInbox({
+  companyId,
+  cacheUserKey,
   report,
   financialByKey,
   financialCounts,
   initialSyncStatus,
 }: {
+  companyId?: string | null
+  cacheUserKey?: string | null
   report: BsaleBodegaReconciliationReport
   financialByKey?: Record<string, InvoiceFinancialStatusOverlay>
   financialCounts?: BsaleFinancialSummaryCounts
   initialSyncStatus?: CxpBsaleSyncStatusSummary
 }) {
+  const cacheScope = useMemo(
+    () => buildCxpCacheScope({ companyId: companyId ?? report.companyId, userKey: cacheUserKey }),
+    [companyId, report.companyId, cacheUserKey],
+  )
+  const initialUiState = useMemo(() => getCachedCxpUiState(cacheScope), [cacheScope])
+
   const router = useRouter()
   const [syncStatus, setSyncStatus] = useState<CxpBsaleSyncStatusSummary>(
     initialSyncStatus ?? {
@@ -386,23 +409,33 @@ export function InvoiceInbox({
   const [syncActionError, setSyncActionError] = useState<string | null>(null)
   const [directExpenseOpen, setDirectExpenseOpen] = useState(false)
 
-  const [activeTab, setActiveTab] = useState<InboxTabValue>('TO_PAY')
+  const [activeTab, setActiveTab] = useState<InboxTabValue>(
+    (initialUiState?.activeTab as InboxTabValue) ?? 'TO_PAY',
+  )
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
-  const [searchQuery, setSearchQuery] = useState('')
-  const [supplierRut, setSupplierRut] = useState('ALL')
-  const [folioQuery, setFolioQuery] = useState('')
-  const [dateFrom, setDateFrom] = useState('')
-  const [dateTo, setDateTo] = useState('')
-  const [receiptDateFrom, setReceiptDateFrom] = useState('')
-  const [receiptDateTo, setReceiptDateTo] = useState('')
+  const [searchQuery, setSearchQuery] = useState(initialUiState?.searchQuery ?? '')
+  const [supplierRut, setSupplierRut] = useState(initialUiState?.supplierRut ?? 'ALL')
+  const [folioQuery, setFolioQuery] = useState(initialUiState?.folioQuery ?? '')
+  const [dateFrom, setDateFrom] = useState(initialUiState?.dateFrom ?? '')
+  const [dateTo, setDateTo] = useState(initialUiState?.dateTo ?? '')
+  const [receiptDateFrom, setReceiptDateFrom] = useState(initialUiState?.receiptDateFrom ?? '')
+  const [receiptDateTo, setReceiptDateTo] = useState(initialUiState?.receiptDateTo ?? '')
   const [reconciliationFilter, setReconciliationFilter] =
-    useState<BsaleReconciliationFilterValue>('ALL')
+    useState<BsaleReconciliationFilterValue>(
+      (initialUiState?.reconciliationFilter as BsaleReconciliationFilterValue) ?? 'ALL',
+    )
   const [sortColumn, setSortColumn] =
-    useState<BsaleInvoiceSortColumn>('emissionDate')
-  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('desc')
-  const [page, setPage] = useState(1)
+    useState<BsaleInvoiceSortColumn>(
+      (initialUiState?.sortColumn as BsaleInvoiceSortColumn) ?? 'emissionDate',
+    )
+  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>(
+    initialUiState?.sortDirection ?? 'desc',
+  )
+  const [page, setPage] = useState(initialUiState?.page ?? 1)
   const [pageSize, setPageSize] = useState(50)
   const [activeDetailKey, setActiveDetailKey] = useState<string | null>(null)
+  const [associatedDocsEntry, setAssociatedDocsEntry] =
+    useState<ReconciledInvoiceEntry | null>(null)
   const [expandedAdjustmentKey, setExpandedAdjustmentKey] = useState<string | null>(null)
   const [rawSelectedKeys, setSelectedKeys] = useState<string[]>([])
   const [scheduleOverrides, setScheduleOverrides] = useState<
@@ -426,6 +459,54 @@ export function InvoiceInbox({
     useState<DueDateModalTarget | null>(null)
   const [isRecognizeDebtModalOpen, setIsRecognizeDebtModalOpen] =
     useState(false)
+
+  // Restore scroll position & persist UI state in memory cache
+  useEffect(() => {
+    const saved = getCachedCxpUiState(cacheScope)
+    if (saved && saved.scrollY > 0) {
+      requestAnimationFrame(() => window.scrollTo({ top: saved.scrollY, behavior: 'auto' }))
+    }
+    const handleScroll = () => {
+      const current = getCachedCxpUiState(cacheScope)
+      if (current) {
+        setCachedCxpUiState(cacheScope, { ...current, scrollY: window.scrollY })
+      }
+    }
+    window.addEventListener('scroll', handleScroll, { passive: true })
+    return () => window.removeEventListener('scroll', handleScroll)
+  }, [cacheScope])
+
+  useEffect(() => {
+    setCachedCxpUiState(cacheScope, {
+      activeTab,
+      searchQuery,
+      supplierRut,
+      folioQuery,
+      dateFrom,
+      dateTo,
+      receiptDateFrom,
+      receiptDateTo,
+      reconciliationFilter,
+      page,
+      sortColumn,
+      sortDirection,
+      scrollY: typeof window !== 'undefined' ? window.scrollY : 0,
+    })
+  }, [
+    cacheScope,
+    activeTab,
+    searchQuery,
+    supplierRut,
+    folioQuery,
+    dateFrom,
+    dateTo,
+    receiptDateFrom,
+    receiptDateTo,
+    reconciliationFilter,
+    page,
+    sortColumn,
+    sortDirection,
+  ])
 
   const {
     widths,
@@ -522,6 +603,32 @@ export function InvoiceInbox({
       effectiveFinancialByKey,
     ],
   )
+
+  // Bounded background prefetch for first 4 visible rows (max concurrency 2, metadata only)
+  useEffect(() => {
+    const targets = paginated.items
+      .slice(0, MAX_INITIAL_PREFETCH_INVOICES)
+      .filter(entry => entry.hasBodegaAttachment && entry.receipts.length > 0)
+      .map(entry => entry.receipts.map(r => r.receiptId))
+
+    if (targets.length === 0) return
+
+    let cancelled = false
+    const timer = setTimeout(() => {
+      if (cancelled) return
+      void runWithConcurrency(targets, MAX_PREFETCH_CONCURRENCY, async receiptIds => {
+        if (cancelled) return
+        await prefetchWarehouseDocsCached(cacheScope, receiptIds, () =>
+          getCxpWarehouseReceiptDocuments(receiptIds),
+        )
+      })
+    }, 150)
+
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [cacheScope, paginated.items])
 
   const eligibleKeySet = useMemo(() => {
     const keys = new Set<string>()
@@ -1968,9 +2075,46 @@ export function InvoiceInbox({
                               : `Factura Electrónica Afecta (SII 33) · Folio ${entry.documentFolio}`
                           }
                         >
-                          {entry.codeSii === '34'
-                            ? `FE ${entry.documentFolio}`
-                            : `FA ${entry.documentFolio}`}
+                          <div className="inline-flex items-center gap-1.5">
+                            <span>
+                              {entry.codeSii === '34'
+                                ? `FE ${entry.documentFolio}`
+                                : `FA ${entry.documentFolio}`}
+                            </span>
+                            {(entry.bsaleDocumentId !== null || entry.receipts.length > 0) && (
+                              <button
+                                type="button"
+                                onMouseEnter={() => {
+                                  const rids = entry.receipts.map(r => r.receiptId)
+                                  if (rids.length > 0 && entry.hasBodegaAttachment) {
+                                    void prefetchWarehouseDocsCached(cacheScope, rids, () =>
+                                      getCxpWarehouseReceiptDocuments(rids),
+                                    )
+                                  }
+                                }}
+                                onFocus={() => {
+                                  const rids = entry.receipts.map(r => r.receiptId)
+                                  if (rids.length > 0 && entry.hasBodegaAttachment) {
+                                    void prefetchWarehouseDocsCached(cacheScope, rids, () =>
+                                      getCxpWarehouseReceiptDocuments(rids),
+                                    )
+                                  }
+                                }}
+                                onClick={e => {
+                                  e.stopPropagation()
+                                  setAssociatedDocsEntry(entry)
+                                }}
+                                title="Ver documentos asociados"
+                                aria-label="Ver documentos asociados"
+                                className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-semibold text-theme-accent transition-colors hover:bg-theme-accent/15"
+                              >
+                                <FolderOpen className="h-3 w-3 shrink-0" />
+                                <span className="tabular-nums">
+                                  {(entry.bsaleDocumentId !== null ? 1 : 0) + entry.receipts.length}
+                                </span>
+                              </button>
+                            )}
+                          </div>
                         </td>
 
                         {/* 5. Vencimiento */}
@@ -2385,13 +2529,19 @@ export function InvoiceInbox({
 
       <BsaleReconciliationDetailPanel
         entry={activeEntry}
+        cacheScope={cacheScope}
         financial={
           activeEntry
             ? (effectiveFinancialByKey?.[activeEntry.reconciliationKey] ?? null)
             : null
         }
         onClose={() => setActiveDetailKey(null)}
-        onFinancialUpdated={() => router.refresh()}
+        onFinancialUpdated={() => {
+          if (activeEntry) {
+            invalidateCxpReceiptDocsCache(activeEntry.receipts.map(r => r.receiptId))
+          }
+          router.refresh()
+        }}
         onScheduleUpdated={(reconciliationKey, next) => {
           setScheduleOverrides(prev => ({
             ...prev,
@@ -2470,6 +2620,13 @@ export function InvoiceInbox({
             }))
             router.refresh()
           }}
+        />
+      )}
+      {associatedDocsEntry && (
+        <AssociatedDocumentsModal
+          entry={associatedDocsEntry}
+          cacheScope={cacheScope}
+          onClose={() => setAssociatedDocsEntry(null)}
         />
       )}
     </div>

@@ -24,10 +24,18 @@ import {
 } from '@/lib/logistica/receipt-economics'
 import { OperationalPoPdfModal } from './operational-po-pdf-modal'
 import { ReceiptDocumentViewerModal } from './receipt-document-viewer-modal'
+import { ReceiptDocumentLinkPicker } from './receipt-document-link-picker'
+import { RegisteredDocumentsPanel } from './registered-documents-panel'
 import { parseReceiptQuantityDraft } from './receipt-quantity-input'
+import type {
+  LinkableGuideCandidate,
+  LinkableInvoiceCandidate,
+  ReceiptDocumentLinkInput,
+} from '@/lib/logistica/receipt-document-links'
 import {
   buildReceiptCacheScope,
   fetchLocationsCached,
+  invalidateReceiptDocumentLinkCaches,
   fetchReceiptInvoicesCached,
   fetchWarehousesCached,
   fetchWorksheetPoCached,
@@ -117,7 +125,7 @@ export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, c
   )
   const [mainWarehouseId, setMainWarehouseId] = useState(() => warmPoDetail?.po?.warehouse_id || '')
   const [generalNotes, setGeneralNotes] = useState('')
-  
+
   // Document metadata state
   const [documentType, setDocumentType] = useState<string>('GD')
   const [documentNumber, setDocumentNumber] = useState<string>('')
@@ -143,6 +151,9 @@ export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, c
   const [registeredInvoicesLoading, setRegisteredInvoicesLoading] = useState(() => warmInvoices == null)
   const [registeredInvoicesError, setRegisteredInvoicesError] = useState<string | null>(null)
   const [invoiceToView, setInvoiceToView] = useState<ReceiptInvoiceSummary | null>(null)
+  const [showLinkPicker, setShowLinkPicker] = useState(false)
+  const [selectedInvoiceToLink, setSelectedInvoiceToLink] = useState<LinkableInvoiceCandidate | null>(null)
+  const [selectedGuidesToLink, setSelectedGuidesToLink] = useState<LinkableGuideCandidate[]>([])
   const [selectedInvoiceId, setSelectedInvoiceId] = useState<string | null>(null)
 
   // itemInputs state maps itemId -> Array of ItemSplit
@@ -188,9 +199,10 @@ export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, c
     const numbers = new Map<string, string[]>()
     for (const invoice of registeredInvoices) {
       if (!invoice.document_number) continue
+      const label = `${invoice.document_type} ${invoice.document_number}`
       for (const itemId of invoice.purchase_order_item_ids) {
         const current = numbers.get(itemId) ?? []
-        if (!current.includes(invoice.document_number)) numbers.set(itemId, [...current, invoice.document_number])
+        if (!current.includes(label)) numbers.set(itemId, [...current, label])
       }
     }
     return numbers
@@ -198,10 +210,10 @@ export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, c
 
   const auditAmountsAvailable = Boolean(
     selectedInvoice
-      && canViewReceiptAmounts
-      && Number.isFinite(selectedInvoice.receipt_total_net)
-      && Number.isFinite(selectedInvoice.receipt_total_tax)
-      && Number.isFinite(selectedInvoice.receipt_total_gross),
+    && canViewReceiptAmounts
+    && Number.isFinite(selectedInvoice.receipt_total_net)
+    && Number.isFinite(selectedInvoice.receipt_total_tax)
+    && Number.isFinite(selectedInvoice.receipt_total_gross),
   )
 
   function formatHistoricalAmount(value: number | null | undefined, alwaysShowCents = false) {
@@ -429,7 +441,7 @@ export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, c
     try {
       setUploadingFile(true)
       const supabase = createClient()
-      
+
       const safeName = file.name
         .normalize("NFD")
         .replace(/[\u0300-\u036f]/g, "")
@@ -663,23 +675,42 @@ export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, c
 
     try {
       setSaving(true)
+      const documentLinks: ReceiptDocumentLinkInput[] =
+        documentType === 'GD' && selectedInvoiceToLink
+          ? [{
+            invoice_receipt_id: selectedInvoiceToLink.invoice_receipt_id,
+            cxp_invoice_id: selectedInvoiceToLink.cxp_invoice_id,
+            bsale_third_party_document_id: selectedInvoiceToLink.bsale_third_party_document_id,
+            invoice_folio: selectedInvoiceToLink.invoice_folio,
+            invoice_dte_code: selectedInvoiceToLink.dte_code,
+            link_source: 'DURING_GD_RECEIPT',
+          }]
+          : documentType === 'FA' && selectedGuidesToLink.length > 0
+            ? selectedGuidesToLink.map(guide => ({
+              guide_receipt_id: guide.guide_receipt_id,
+              invoice_folio: documentNumber,
+              link_source: 'DURING_FA_RECEIPT',
+            }))
+            : []
+
       const payload = {
         purchase_order_id: poDetail.po.id,
         receiving_type: receivingType,
         warehouse_id: receivingType === 'WAREHOUSE' ? mainWarehouseId : null,
-         notes: generalNotes,
+        notes: generalNotes,
         document_type: documentType,
         document_number: documentNumber || null,
         document_date: documentDate || null,
-         items: payloadItems,
-         idempotency_key: idempotencyKey,
+        items: payloadItems,
+        idempotency_key: idempotencyKey,
         attachment: attachment ? {
           ...attachment,
           notes: documentNotes || attachment.notes || ''
-        } : null
+        } : null,
+        ...(documentLinks.length > 0 ? { document_links: documentLinks } : {}),
       }
       const res = await createPurchaseReceipt(payload)
-      
+
       if (res.error) {
         toast.error(`Error al registrar recepción: ${res.error}`)
         return
@@ -694,8 +725,15 @@ export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, c
       } else {
         toast.success(`Recepción ${res.receipt_number} registrada en PetGroup. Sincronización BSale pendiente.`)
       }
-      
+
       invalidateReceiptPoCache(poDetail.po.id)
+      const affectedLinkedPoIds = [
+        ...(selectedInvoiceToLink?.purchase_order_ids ?? []),
+        ...selectedGuidesToLink.map(guide => guide.purchase_order_id),
+      ].filter(id => id && id !== poDetail.po.id)
+      if (affectedLinkedPoIds.length > 0) {
+        invalidateReceiptDocumentLinkCaches(affectedLinkedPoIds)
+      }
 
       sessionStorage.setItem('mym_receipt_success', JSON.stringify({
         poId: poDetail.po.id,
@@ -734,7 +772,7 @@ export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, c
       : isCommercialOrder
         ? 'OC Comercial: ingrese las cantidades físicas siempre en unidades internas (incluso si no son múltiplos del factor comercial). Conforme y Dañado ingresan a stock; Rechazado y Faltante no se consideran recibidos.'
         : 'Conforme: se recibe e ingresa a stock. Dañado: se recibe e ingresa a stock y posteriormente puede procesarse mediante Mermas. Rechazado o faltante: no se considera recibido.'
-   const totalsHelp = !canViewReceiptAmounts
+  const totalsHelp = !canViewReceiptAmounts
     ? 'Resumen operativo de cantidades recibidas, faltantes y rechazadas.'
     : isCommercialOrder
       ? 'Vista previa económica calculada por diferencias acumuladas sobre el snapshot confirmado (CONFIRMED) de la OC.'
@@ -756,7 +794,7 @@ export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, c
           >
             <LucideIcons.FileText className="h-3.5 w-3.5 text-theme-accent" /> Ver PDF OC
           </button>
-          <button 
+          <button
             onClick={() => router.push('/dashboard/logistica?tab=movimientos&action=recepciones')}
             className="p-1.5 rounded-lg border border-theme-border bg-theme-surface hover:bg-theme-text/5 text-theme-text transition-colors"
             title="Volver a recepciones"
@@ -778,14 +816,14 @@ export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, c
         </div>
 
         <div className="flex items-center gap-2">
-          <button 
+          <button
             onClick={() => router.push('/dashboard/logistica?tab=movimientos&action=recepciones')}
             className="px-3 py-1.5 rounded-lg border border-theme-border bg-theme-surface hover:bg-theme-text/5 text-[11px] font-semibold text-theme-text transition-all"
           >
             Cancelar
           </button>
-          <button 
-            onClick={handleSaveReceipt} 
+          <button
+            onClick={handleSaveReceipt}
             disabled={saving || confirmedSnapshotMissing || hasPendingOverflow}
             title={hasPendingOverflow ? 'Corrija las cantidades aceptadas que superan el saldo pendiente antes de registrar' : undefined}
             className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-theme-accent hover:bg-theme-accent-hover text-white text-[11px] font-bold transition-all shadow-md shadow-theme-accent/20 disabled:opacity-50"
@@ -815,21 +853,21 @@ export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, c
 
       {/* Metadata layout grid: Supplier and documents */}
       <div className="grid grid-cols-1 items-start gap-2 lg:items-stretch lg:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)]">
-        
+
         {/* Left side: Supplier / PO info */}
         <div className="rounded-xl border border-theme-border bg-theme-surface/50 p-2.5 text-xs">
-            <h3 className="font-bold text-theme-text uppercase tracking-wider text-[10px] border-b border-theme-border/60 pb-1 flex items-center gap-1.5">
+          <h3 className="font-bold text-theme-text uppercase tracking-wider text-[10px] border-b border-theme-border/60 pb-1 flex items-center gap-1.5">
             <LucideIcons.FileText className="w-3.5 h-3.5 text-theme-accent" />
             Información del Proveedor
           </h3>
-          
+
           <div className="grid grid-cols-2 items-start gap-x-3 gap-y-1 pt-1.5 xl:grid-cols-3">
             <div>
               <span className="text-theme-text-muted uppercase tracking-wider text-[9px] font-semibold">Proveedor</span>
               <p className="mt-0.5 break-words text-sm font-bold text-theme-text" title={poDetail.po.supplier_name}>{poDetail.po.supplier_name}</p>
               {poDetail.po.supplier_rut && <p className="mt-0.5 text-[10px] text-theme-text-muted" title={poDetail.po.supplier_rut}>RUT {poDetail.po.supplier_rut}</p>}
             </div>
-            
+
             {poDetail.po.supplier_address && !isServiceOnly && (
               <div>
                 <span className="text-theme-text-muted uppercase tracking-wider text-[9px] font-semibold">Dirección</span>
@@ -863,215 +901,234 @@ export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, c
                   {receivingType === 'WAREHOUSE' ? 'Física (Bodega)' : 'Administrativa (Oficina)'}
                 </div>
               </div>
-              
-               {!isServiceOnly && <div className="flex flex-col justify-end">
+
+              {!isServiceOnly && <div className="flex flex-col justify-end">
                 <div className="flex items-end justify-between mb-1 gap-1">
                   <span className="text-theme-text-muted uppercase tracking-wider text-[9px] font-semibold leading-tight">Bodega Ingreso</span>
                   <span className="text-[8px] text-theme-text-muted/60 uppercase whitespace-nowrap hidden sm:inline-block">Dato de origen</span>
                 </div>
-                 {poDetail.po.warehouse_id ? (
-                    <div className="flex h-7 items-center truncate rounded-lg border border-theme-border/50 bg-theme-text/[0.02] px-2.5 text-[11px] font-semibold text-theme-text shadow-sm cursor-default" title={poDetail.po.warehouse_name || undefined}>
-                     {receivingType === 'OFFICE' ? '—' : poDetail.po.warehouse_name}
-                   </div>
-                 ) : (
-                   <select
-                     value={receivingType === 'OFFICE' ? '' : mainWarehouseId}
-                     onChange={e => handleMainWarehouseChange(e.target.value)}
-                     disabled={receivingType === 'OFFICE'}
-                      className={cn(erpSelectClass, 'h-7 w-full px-2 text-xs')}
-                   >
-                     <option value="">Seleccionar bodega...</option>
-                     {warehouses.map(warehouse => (
-                       <option key={warehouse.id} value={warehouse.id}>{warehouse.name}</option>
-                     ))}
-                   </select>
-                 )}
+                {poDetail.po.warehouse_id ? (
+                  <div className="flex h-7 items-center truncate rounded-lg border border-theme-border/50 bg-theme-text/[0.02] px-2.5 text-[11px] font-semibold text-theme-text shadow-sm cursor-default" title={poDetail.po.warehouse_name || undefined}>
+                    {receivingType === 'OFFICE' ? '—' : poDetail.po.warehouse_name}
+                  </div>
+                ) : (
+                  <select
+                    value={receivingType === 'OFFICE' ? '' : mainWarehouseId}
+                    onChange={e => handleMainWarehouseChange(e.target.value)}
+                    disabled={receivingType === 'OFFICE'}
+                    className={cn(erpSelectClass, 'h-7 w-full px-2 text-xs')}
+                  >
+                    <option value="">Seleccionar bodega...</option>
+                    {warehouses.map(warehouse => (
+                      <option key={warehouse.id} value={warehouse.id}>{warehouse.name}</option>
+                    ))}
+                  </select>
+                )}
               </div>}
             </div>
           </div>
         </div>
 
         <div className="min-w-0 space-y-2">
-        {/* Center/Right side: Documents and evidence */}
-        <div className="h-fit rounded-xl border border-theme-border bg-theme-surface/50 p-2.5 text-xs">
-          <h3 className="font-bold text-theme-text uppercase tracking-wider text-[10px] border-b border-theme-border/60 pb-1 flex items-center gap-1.5">
-            <LucideIcons.UploadCloud className="w-3.5 h-3.5 text-theme-accent" />
-            Documento de Respaldo y Evidencia
-          </h3>
+          {/* Center/Right side: Documents and evidence */}
+          <div className="h-fit rounded-xl border border-theme-border bg-theme-surface/50 p-2.5 text-xs">
+            <h3 className="font-bold text-theme-text uppercase tracking-wider text-[10px] border-b border-theme-border/60 pb-1 flex items-center gap-1.5">
+              <LucideIcons.UploadCloud className="w-3.5 h-3.5 text-theme-accent" />
+              Documento de Respaldo y Evidencia
+            </h3>
 
-          <div className="grid grid-cols-1 gap-2 pt-1.5 sm:grid-cols-2 xl:grid-cols-5">
-            <div>
-              <label className="block text-[10px] font-bold text-theme-text-muted uppercase mb-1">Tipo Documento</label>
-              <select
-                value={documentType}
-                onChange={e => setDocumentType(e.target.value)}
-                className={cn(erpSelectClass, 'w-full h-8 px-3 text-xs')}
-              >
-                <option value="GD">GD - Guía de Despacho</option>
-                <option value="FA">FA - Factura</option>
-              </select>
-            </div>
+            <div className="grid grid-cols-1 gap-2 pt-1.5 sm:grid-cols-2 xl:grid-cols-5">
+              <div>
+                <label className="block text-[10px] font-bold text-theme-text-muted uppercase mb-1">Tipo Documento</label>
+                <select
+                  value={documentType}
+                  onChange={e => {
+                    const nextType = e.target.value
+                    setDocumentType(nextType)
+                    setSelectedInvoiceToLink(null)
+                    setSelectedGuidesToLink([])
+                  }}
+                  className={cn(erpSelectClass, 'w-full h-8 px-3 text-xs')}
+                >
+                  <option value="GD">GD - Guía de Despacho</option>
+                  <option value="FA">FA - Factura</option>
+                </select>
+              </div>
 
-            <div>
-              <label className="block text-[10px] font-bold text-theme-text-muted uppercase mb-1">Número Documento</label>
-              <input
-                type="text"
-                value={documentNumber}
-                onChange={e => setDocumentNumber(e.target.value)}
-                placeholder="Ej: 12948"
-                className={cn(erpInputClass, 'w-full h-8 px-3 text-xs')}
-              />
-            </div>
+              <div>
+                <label className="block text-[10px] font-bold text-theme-text-muted uppercase mb-1">Número Documento</label>
+                <input
+                  type="text"
+                  value={documentNumber}
+                  onChange={e => setDocumentNumber(e.target.value)}
+                  placeholder="Ej: 12948"
+                  className={cn(erpInputClass, 'w-full h-8 px-3 text-xs')}
+                />
+              </div>
 
-            <div>
-              <label className="block text-[10px] font-bold text-theme-text-muted uppercase mb-1">Fecha Emisión Doc.</label>
-              <input
-                type="date"
-                value={documentDate}
-                onChange={e => setDocumentDate(e.target.value)}
-                className={cn(erpInputClass, 'w-full h-8 px-3 text-xs')}
-              />
-            </div>
-            <div>
-              <label className="block text-[10px] font-bold text-theme-text-muted uppercase mb-1">Archivo Adjunto (PDF / Imagen)</label>
-              
-              {attachment ? (
-                <div className="flex items-center justify-between p-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 text-theme-text">
-                  <div className="flex items-center gap-2 truncate">
-                    <LucideIcons.FileCheck className="w-4 h-4 text-emerald-500 shrink-0" />
-                    <span className="truncate text-xs font-semibold" title={attachment.file_name}>{attachment.file_name}</span>
-                    <span className="text-[10px] text-theme-text-muted/70 shrink-0">({(attachment.file_size / 1024).toFixed(1)} KB)</span>
+              <div>
+                <label className="block text-[10px] font-bold text-theme-text-muted uppercase mb-1">Fecha Emisión Doc.</label>
+                <input
+                  type="date"
+                  value={documentDate}
+                  onChange={e => setDocumentDate(e.target.value)}
+                  className={cn(erpInputClass, 'w-full h-8 px-3 text-xs')}
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-theme-text-muted uppercase mb-1">Archivo Adjunto (PDF / Imagen)</label>
+
+                {attachment ? (
+                  <div className="flex items-center justify-between p-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 text-theme-text">
+                    <div className="flex items-center gap-2 truncate">
+                      <LucideIcons.FileCheck className="w-4 h-4 text-emerald-500 shrink-0" />
+                      <span className="truncate text-xs font-semibold" title={attachment.file_name}>{attachment.file_name}</span>
+                      <span className="text-[10px] text-theme-text-muted/70 shrink-0">({(attachment.file_size / 1024).toFixed(1)} KB)</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAttachment(null)}
+                      className="p-1 rounded-md text-red-500 hover:bg-red-500/10 transition-colors"
+                      aria-label="Quitar archivo adjunto"
+                      title="Quitar archivo adjunto"
+                    >
+                      <LucideIcons.X className="w-3.5 h-3.5" />
+                    </button>
                   </div>
-                   <button
-                     type="button"
-                     onClick={() => setAttachment(null)}
-                     className="p-1 rounded-md text-red-500 hover:bg-red-500/10 transition-colors"
-                     aria-label="Quitar archivo adjunto"
-                     title="Quitar archivo adjunto"
-                  >
-                    <LucideIcons.X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ) : (
-                <label className={cn(
-                   "flex min-h-8 items-center justify-center gap-2 rounded-lg border border-dashed border-theme-border bg-theme-surface px-2 hover:bg-theme-text/5 cursor-pointer transition-all",
-                  uploadingFile && "opacity-60 pointer-events-none"
-                )}>
-                  {uploadingFile ? (
-                    <>
-                      <LucideIcons.Loader2 className="w-4 h-4 animate-spin text-theme-accent mb-1" />
-                      <span className="text-[10px] text-theme-text-muted">Subiendo al bucket recepciones...</span>
-                    </>
-                  ) : (
-                    <>
-                      <LucideIcons.Upload className="w-4 h-4 text-theme-accent mb-1" />
-                      <span className="text-[10px] text-theme-text-muted">Subir comprobante o foto</span>
-                      <input
-                        type="file"
-                        accept=".pdf,.png,.jpg,.jpeg,.webp"
-                        onChange={handleFileUpload}
-                        className="hidden"
-                      />
-                    </>
-                  )}
-                </label>
-              )}
-            </div>
-
-            <div>
-              <label className="block text-[10px] font-bold text-theme-text-muted uppercase mb-1">Comentario del Adjunto</label>
-              <textarea
-                value={documentNotes}
-                onChange={e => {
-                  setDocumentNotes(e.target.value)
-                  if (attachment) {
-                    setAttachment(prev => prev ? { ...prev, notes: e.target.value } : null)
-                  }
-                }}
-                placeholder="Observación del archivo cargado..."
-                rows={1}
-                className={cn(erpInputClass, 'w-full h-8 px-3 py-1.5 text-xs resize-none')}
-              />
-            </div>
-          </div>
-
-        </div>
-
-        {registeredInvoices.length > 0 && (
-          <section className="h-fit min-w-0 overflow-hidden rounded-xl border border-theme-border bg-theme-surface/50 px-3 py-2 text-xs">
-            <div className="flex items-center justify-between gap-2 border-b border-theme-border/60 pb-1">
-              <h3 className="flex min-w-0 items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-theme-text">
-                <LucideIcons.Receipt className="h-3.5 w-3.5 shrink-0 text-theme-accent" />
-                <span>Facturas ya registradas</span>
-              </h3>
-              <span className="shrink-0 text-[10px] font-bold text-theme-text-muted">
-                {registeredInvoices.length}
-              </span>
-            </div>
-            <div className="mt-1 overflow-x-auto overscroll-x-contain">
-              <div className="flex min-w-max flex-nowrap items-start gap-3 py-0.5">
-                {registeredInvoices.map(invoice => (
-                  <div
-                    key={invoice.id}
-                    className={cn(
-                      'group flex w-16 shrink-0 flex-col items-center gap-1 rounded-lg border p-1 text-center transition-colors',
-                      selectedInvoiceId === invoice.id
-                        ? 'border-theme-accent bg-theme-accent/10 shadow-xs'
-                        : 'border-theme-border/60 bg-theme-surface/60 hover:border-theme-border'
+                ) : (
+                  <label className={cn(
+                    "flex min-h-8 items-center justify-center gap-2 rounded-lg border border-dashed border-theme-border bg-theme-surface px-2 hover:bg-theme-text/5 cursor-pointer transition-all",
+                    uploadingFile && "opacity-60 pointer-events-none"
+                  )}>
+                    {uploadingFile ? (
+                      <>
+                        <LucideIcons.Loader2 className="w-4 h-4 animate-spin text-theme-accent mb-1" />
+                        <span className="text-[10px] text-theme-text-muted">Subiendo al bucket recepciones...</span>
+                      </>
+                    ) : (
+                      <>
+                        <LucideIcons.Upload className="w-4 h-4 text-theme-accent mb-1" />
+                        <span className="text-[10px] text-theme-text-muted">Subir comprobante o foto</span>
+                        <input
+                          type="file"
+                          accept=".pdf,.png,.jpg,.jpeg,.webp"
+                          onChange={handleFileUpload}
+                          className="hidden"
+                        />
+                      </>
                     )}
-                  >
-                    <button
-                      type="button"
-                      disabled={!invoice.has_file}
-                      onClick={() => setInvoiceToView(invoice)}
-                      aria-label={invoice.has_file
-                        ? `Abrir factura ${invoice.document_number || 'sin número'}`
-                        : `Factura ${invoice.document_number || 'sin número'} sin archivo adjunto`}
-                      title={invoice.has_file
-                        ? `Abrir PDF de factura ${invoice.document_number || 'sin número'}`
-                        : 'Factura sin archivo adjunto'}
-                      className={cn(
-                        'flex flex-col items-center gap-0.5 w-full text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent/70 rounded',
-                        invoice.has_file
-                          ? 'cursor-pointer text-theme-accent hover:opacity-80'
-                          : 'cursor-not-allowed text-theme-text-muted/40 opacity-60',
-                      )}
-                    >
-                      <span className="relative flex h-8 w-7 items-center justify-center">
-                        <LucideIcons.FileText className="h-8 w-7" strokeWidth={1.6} />
-                        <span className="absolute bottom-0.5 rounded-[2px] bg-current px-0.5 text-[6px] font-black leading-[8px] text-theme-surface">
-                          PDF
-                        </span>
-                      </span>
-                      <span className="w-full truncate text-[10px] font-semibold leading-3" title={invoice.document_number || undefined}>
-                        {invoice.document_number || '—'}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => toggleInvoiceFilter(invoice.id)}
-                      aria-label={selectedInvoiceId === invoice.id
-                        ? `Quitar filtro de factura ${invoice.document_number || 'sin número'}`
-                        : `Filtrar líneas por factura ${invoice.document_number || 'sin número'}`}
-                      title={selectedInvoiceId === invoice.id
-                        ? 'Quitar filtro de factura'
-                        : 'Filtrar líneas por esta factura'}
-                      className={cn(
-                        'flex items-center justify-center gap-1 w-full rounded px-1 py-0.5 text-[9px] font-bold transition-all',
-                        selectedInvoiceId === invoice.id
-                          ? 'bg-theme-accent text-white shadow-xs'
-                          : 'bg-theme-text/5 text-theme-text-muted hover:bg-theme-text/10 hover:text-theme-text'
-                      )}
-                    >
-                      <LucideIcons.Filter className="h-2.5 w-2.5 shrink-0" />
-                      <span>{selectedInvoiceId === invoice.id ? 'Filtrada' : 'Filtrar'}</span>
-                    </button>
-                  </div>
-                ))}
+                  </label>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-theme-text-muted uppercase mb-1">Comentario del Adjunto</label>
+                <textarea
+                  value={documentNotes}
+                  onChange={e => {
+                    setDocumentNotes(e.target.value)
+                    if (attachment) {
+                      setAttachment(prev => prev ? { ...prev, notes: e.target.value } : null)
+                    }
+                  }}
+                  placeholder="Observación del archivo cargado..."
+                  rows={1}
+                  className={cn(erpInputClass, 'w-full h-8 px-3 py-1.5 text-xs resize-none')}
+                />
               </div>
             </div>
-          </section>
-        )}
+
+            {poDetail?.po?.supplier_id && ['GD', 'FA'].includes(documentType) && (
+              <div className="mt-2.5 border-t border-theme-border/60 pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-theme-text-muted">
+                    <LucideIcons.Link2 className="h-3.5 w-3.5 text-theme-accent" />
+                    {documentType === 'GD' ? (
+                      selectedInvoiceToLink ? (
+                        <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                          Se asociará a FA {selectedInvoiceToLink.invoice_folio}
+                        </span>
+                      ) : (
+                        <span>Vinculación opcional a Factura (puedes registrarla sin factura si aún no está disponible).</span>
+                      )
+                    ) : selectedGuidesToLink.length > 0 ? (
+                      <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                        {selectedGuidesToLink.length} guía(s) seleccionada(s) para asociar: {selectedGuidesToLink.map(g => `GD ${g.guide_folio}`).join(', ')}
+                      </span>
+                    ) : (
+                      <span>Puedes asociar una o más Guías de Despacho previamente recibidas del mismo proveedor.</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowLinkPicker(prev => !prev)}
+                    className="inline-flex items-center gap-1 rounded-md border border-theme-border bg-theme-bg px-2 py-1 text-[11px] font-semibold text-theme-accent hover:bg-theme-accent/10"
+                  >
+                    <LucideIcons.Search className="h-3 w-3" />
+                    {showLinkPicker
+                      ? 'Ocultar buscador'
+                      : documentType === 'GD'
+                        ? 'Buscar Factura'
+                        : 'Buscar Guías'}
+                  </button>
+                </div>
+
+              {showLinkPicker && (
+                <div className="mt-2">
+                  {documentType === 'GD' ? (
+                    <ReceiptDocumentLinkPicker
+                      mode="SELECT_INVOICE"
+                      cacheScope={cacheScope}
+                      supplierId={poDetail.po.supplier_id}
+                      purchaseOrderId={poDetail.po.id}
+                      canViewAmounts={canViewReceiptAmounts}
+                      isCommercialOrder={isCommercialOrder}
+                      disabled={saving}
+                      selectedInvoice={selectedInvoiceToLink}
+                      onSelectInvoice={setSelectedInvoiceToLink}
+                    />
+                  ) : (
+                    <ReceiptDocumentLinkPicker
+                      mode="SELECT_GUIDES"
+                      cacheScope={cacheScope}
+                      supplierId={poDetail.po.supplier_id}
+                      purchaseOrderId={poDetail.po.id}
+                      canViewAmounts={canViewReceiptAmounts}
+                      isCommercialOrder={isCommercialOrder}
+                      disabled={saving}
+                      selectedGuides={selectedGuidesToLink}
+                      onToggleGuide={guide =>
+                        setSelectedGuidesToLink(prev =>
+                          prev.some(g => g.guide_receipt_id === guide.guide_receipt_id)
+                            ? prev.filter(g => g.guide_receipt_id !== guide.guide_receipt_id)
+                            : [...prev, guide],
+                        )
+                      }
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <RegisteredDocumentsPanel
+          cacheScope={cacheScope}
+          poId={poId}
+          supplierId={poDetail?.po?.supplier_id}
+          documents={registeredInvoices}
+          selectedDocumentId={selectedInvoiceId}
+          onToggleFilter={toggleInvoiceFilter}
+          onViewDocument={doc => setInvoiceToView(doc)}
+          onDocumentsChanged={() => {
+            fetchReceiptInvoicesCached(cacheScope, poId, () => getPurchaseOrderReceiptInvoices(poId), true)
+              .then(invoices => setRegisteredInvoices(invoices))
+              .catch(() => {})
+          }}
+          canViewAmounts={canViewReceiptAmounts}
+          isCommercialOrder={isCommercialOrder}
+          canUnlinkDocumentLinks={Boolean(poDetail?.canUnlinkDocumentLinks)}
+        />
 
         {registeredInvoicesError && !registeredInvoicesLoading && (
           <p className="rounded-lg border border-amber-500/20 bg-amber-500/5 px-3 py-2 text-[10px] text-amber-700 dark:text-amber-300">
@@ -1083,7 +1140,7 @@ export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, c
 
       {/* Continuous ERP Tabular Grid for receipt lines */}
       <div className="space-y-2">
-          <div className="flex items-center justify-between border-b border-theme-border/60 pb-1.5">
+        <div className="flex items-center justify-between border-b border-theme-border/60 pb-1.5">
           <h3 className="text-xs font-bold text-theme-text uppercase tracking-wider flex items-center gap-1.5">
             <LucideIcons.ListChecks className="w-4 h-4 text-theme-accent" />
             Líneas a Recepcionar
@@ -1380,7 +1437,7 @@ export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, c
                               <div className="flex flex-wrap justify-end gap-1" title="Facturas registradas asociadas a esta línea">
                                 {invoiceNumbers.map(num => (
                                   <span key={num} className="rounded border border-theme-accent/25 bg-theme-accent/10 px-1 py-0.5 font-mono text-[10px] font-semibold text-theme-accent">
-                                    FA {num}
+                                    {num}
                                   </span>
                                 ))}
                               </div>
@@ -1617,7 +1674,7 @@ export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, c
                             <div className="flex flex-wrap justify-end gap-1" title="Facturas registradas asociadas a esta línea">
                               {invoiceNumbers.map(num => (
                                 <span key={num} className="rounded border border-theme-accent/25 bg-theme-accent/10 px-1 py-0.5 font-mono text-[10px] font-semibold text-theme-accent">
-                                  FA {num}
+                                  {num}
                                 </span>
                               ))}
                             </div>

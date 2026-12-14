@@ -29,6 +29,8 @@ export default async function CuentasPorPagarPage() {
 
   return (
     <InvoiceInbox
+      companyId="d1000000-0000-0000-0000-000000000001"
+      cacheUserKey={user.email ?? user.id}
       report={reconciliationResult.data}
       financialByKey={reconciliationResult.financialByKey}
       financialCounts={reconciliationResult.financialCounts}

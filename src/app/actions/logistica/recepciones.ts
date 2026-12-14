@@ -3,12 +3,27 @@
 /* Supabase's generated query types cannot represent the permission-dependent projections below. */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
+import { revalidatePath } from 'next/cache'
 import { createClient } from '@/lib/supabase/server'
 import { createClient as createSupabaseClient } from '@supabase/supabase-js'
 import { hasWmsPermission, requireWmsPermission, type WmsAuthorization } from './authorization'
 import { getPurchaseReceiptOperation, getPurchaseReceiptSyncSettings, reconcilePurchaseReceiptOperation, syncPurchaseReceipt } from '@/lib/integraciones/bsale-purchase-receipt-orchestrator'
 import { enrichReceiptItemsWithProducts } from '@/lib/logistica/receipt-display'
 import { isCommercialPurchaseOrder, projectPurchaseOrderReceiptData } from '@/lib/logistica/receipt-economics'
+import {
+  isValidUuid,
+  normalizeDteCode,
+  normalizeReceiptDocumentFolio,
+  redactGuideCandidateAmounts,
+  redactInvoiceCandidateAmounts,
+  validatePostReceiptLinkInputs,
+  validateUnlinkReason,
+  type LinkableGuideCandidate,
+  type LinkableInvoiceCandidate,
+  type ReceiptDocumentLinkInput,
+  type ReceiptLinkedGuideInfo,
+  type ReceiptLinkedInvoiceInfo,
+} from '@/lib/logistica/receipt-document-links'
 
 const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!
 
@@ -73,7 +88,9 @@ export interface ReceiptDocumentAttachment {
 
 export interface ReceiptInvoiceSummary {
   id: string
-  document_type: 'FA'
+  receipt_id?: string
+  receipt_number?: string | null
+  document_type: 'FA' | 'GD'
   document_number: string | null
   file_name: string | null
   has_file: boolean
@@ -85,6 +102,8 @@ export interface ReceiptInvoiceSummary {
   receipt_total_net?: number | null
   receipt_total_tax?: number | null
   receipt_total_gross?: number | null
+  linked_invoice?: ReceiptLinkedInvoiceInfo | null
+  linked_guides?: ReceiptLinkedGuideInfo[]
 }
 
 export interface ReceiptWarehouseOption {
@@ -138,6 +157,35 @@ export async function getActiveReceiptWarehouses(): Promise<ReceiptWarehouseOpti
 
 function redactBsaleStatus<T extends { payload?: unknown }>(status: T, canViewEconomics: boolean) {
   return canViewEconomics ? status : { ...status, payload: null }
+}
+
+function isMissingLinkMigrationError(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false
+  const code = String(error.code || '')
+  const msg = String(error.message || '')
+  return (
+    code === '42P01' ||
+    code === '42883' ||
+    code === 'PGRST202' ||
+    code === 'PGRST205' ||
+    msg.includes('receipt_document_links') ||
+    msg.includes('search_linkable_') ||
+    msg.includes('link_receipt_documents') ||
+    msg.includes('create_purchase_receipt_with_links_db')
+  )
+}
+
+async function userLogisticaClient() {
+  const supabase = await createClient()
+  const { data: { session } } = await supabase.auth.getSession()
+  return createSupabaseClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!, {
+    db: { schema: 'logistica' },
+    global: {
+      headers: {
+        Authorization: `Bearer ${session?.access_token}`,
+      },
+    },
+  })
 }
 
 async function receiptBelongsToCompany(receiptId: string, companyId: string) {
@@ -309,17 +357,121 @@ export async function getPendingReceivablePOs(): Promise<PurchaseOrderPending[]>
 
 export async function getPurchaseOrderForReceipt(poId: string) {
   const { authorization, canViewEconomics, canViewReceiptAmounts } = await authorizeReceiptForm()
-  return getPurchaseOrderForReceiptAuthorized(poId, authorization, canViewEconomics, canViewReceiptAmounts)
+  const [result, canUnlinkDocumentLinks] = await Promise.all([
+    getPurchaseOrderForReceiptAuthorized(poId, authorization, canViewEconomics, canViewReceiptAmounts),
+    hasWmsPermission(authorization.user.id, 'system.admin'),
+  ])
+  return result ? { ...result, canUnlinkDocumentLinks } : null
 }
 
-/** Returns only safe invoice metadata for the current receipt form. */
+async function loadReceiptDocumentLinkMaps(params: {
+  companyId: string
+  supplierId: string | null | undefined
+  receiptIds: string[]
+  faFolios: string[]
+  canViewReceiptAmounts: boolean
+}): Promise<{
+  byGuideId: Map<string, ReceiptLinkedInvoiceInfo>
+  byFolio: Map<string, ReceiptLinkedGuideInfo[]>
+}> {
+  const byGuideId = new Map<string, ReceiptLinkedInvoiceInfo>()
+  const byFolio = new Map<string, ReceiptLinkedGuideInfo[]>()
+  if (params.receiptIds.length === 0) return { byGuideId, byFolio }
+
+  const logDbClient = await userLogisticaClient()
+  const [{ data: guideLinksData, error: guideLinksError }, faLinksResult] = await Promise.all([
+    logDbClient
+      .from('receipt_document_links')
+      .select('id, guide_receipt_id, invoice_receipt_id, cxp_invoice_id, bsale_third_party_document_id, invoice_folio, invoice_dte_code, invoice_date, link_source, created_at')
+      .eq('company_id', params.companyId)
+      .eq('is_active', true)
+      .in('guide_receipt_id', params.receiptIds),
+    params.supplierId && params.faFolios.length > 0
+      ? logDbClient
+          .from('receipt_document_links')
+          .select('id, guide_receipt_id, invoice_receipt_id, cxp_invoice_id, bsale_third_party_document_id, invoice_folio, invoice_dte_code, invoice_date, link_source, created_at')
+          .eq('company_id', params.companyId)
+          .eq('supplier_id', params.supplierId)
+          .eq('is_active', true)
+          .in('invoice_folio', params.faFolios)
+      : Promise.resolve({ data: [], error: null }),
+  ])
+
+  if (!guideLinksError && Array.isArray(guideLinksData)) {
+    for (const link of guideLinksData as any[]) {
+      byGuideId.set(link.guide_receipt_id, {
+        id: link.id,
+        invoice_folio: link.invoice_folio,
+        invoice_dte_code: normalizeDteCode(link.invoice_dte_code),
+        invoice_date: link.invoice_date ?? null,
+        invoice_receipt_id: link.invoice_receipt_id ?? null,
+        cxp_invoice_id: link.cxp_invoice_id ?? null,
+        bsale_third_party_document_id: link.bsale_third_party_document_id ?? null,
+        link_source: link.link_source,
+        created_at: link.created_at,
+      })
+    }
+  } else if (guideLinksError && !isMissingLinkMigrationError(guideLinksError)) {
+    console.error('Error loading GD document links:', guideLinksError)
+  }
+
+  if (!faLinksResult.error && Array.isArray(faLinksResult.data) && faLinksResult.data.length > 0) {
+    const linkedGuideIds = Array.from(new Set((faLinksResult.data as any[]).map(l => l.guide_receipt_id).filter(Boolean)))
+    const { data: guideReceiptsData } = linkedGuideIds.length > 0
+      ? await logDbClient
+          .from('purchase_receipts')
+          .select(`id, receipt_number, document_number, document_date, purchase_order_id${params.canViewReceiptAmounts ? ', receipt_total_gross' : ''}`)
+          .eq('company_id', params.companyId)
+          .in('id', linkedGuideIds)
+      : { data: [] }
+
+    const guideReceiptMap = new Map<string, any>((guideReceiptsData ?? []).map((g: any) => [g.id, g]))
+    const poIds = Array.from(new Set((guideReceiptsData ?? []).map((g: any) => g.purchase_order_id).filter(Boolean)))
+    const { data: poData } = poIds.length > 0
+      ? await adqDb()
+          .from('purchase_orders')
+          .select('id, correlative')
+          .eq('company_id', params.companyId)
+          .in('id', poIds)
+      : { data: [] }
+    const poCorrelativeMap = new Map<string, string>((poData ?? []).map((p: any) => [p.id, p.correlative]))
+
+    for (const link of faLinksResult.data as any[]) {
+      const g = guideReceiptMap.get(link.guide_receipt_id)
+      if (!g) continue
+      const info: ReceiptLinkedGuideInfo = {
+        id: link.id,
+        guide_receipt_id: link.guide_receipt_id,
+        receipt_number: g.receipt_number,
+        guide_folio: normalizeReceiptDocumentFolio(g.document_number) ?? g.document_number ?? null,
+        document_date: g.document_date ?? null,
+        purchase_order_id: g.purchase_order_id,
+        purchase_order_correlative: poCorrelativeMap.get(g.purchase_order_id) ?? null,
+        ...(params.canViewReceiptAmounts ? { receipt_total_gross: g.receipt_total_gross != null ? Number(g.receipt_total_gross) : null } : {}),
+        link_source: link.link_source,
+        created_at: link.created_at,
+      }
+      const list = byFolio.get(link.invoice_folio) ?? []
+      if (!list.some(item => item.guide_receipt_id === info.guide_receipt_id)) {
+        list.push(info)
+        byFolio.set(link.invoice_folio, list)
+      }
+    }
+  } else if (faLinksResult.error && !isMissingLinkMigrationError(faLinksResult.error)) {
+    console.error('Error loading FA linked guides:', faLinksResult.error)
+  }
+
+  return { byGuideId, byFolio }
+}
+
+/** Returns safe FA and GD document metadata for the current purchase order. */
 export async function getPurchaseOrderReceiptInvoices(poId: string): Promise<ReceiptInvoiceSummary[]> {
   const { authorization, canViewEconomics, canViewReceiptAmounts } = await authorizeReceiptForm()
   const companyId = authorization.companyId
 
   const { data: purchaseOrder, error: purchaseOrderError } = await adqDb()
     .from('purchase_orders')
-    .select('id, company_id')
+    .select('id, company_id, supplier_id')
     .eq('id', poId)
     .eq('company_id', companyId)
     .maybeSingle()
@@ -333,7 +485,7 @@ export async function getPurchaseOrderReceiptInvoices(poId: string): Promise<Rec
   const receiptItemFields = canViewEconomics
     ? 'id, receipt_id, purchase_order_item_id, quantity_received, net_amount, tax_amount, gross_amount'
     : 'id, receipt_id, purchase_order_item_id, quantity_received'
-  const receiptFields = `id, company_id, purchase_order_id, received_at, status${canViewReceiptAmounts ? ', receipt_total_net, receipt_total_tax, receipt_total_gross' : ''}, receipt_documents(id, document_type, document_number, file_name, storage_path), purchase_receipt_items(${receiptItemFields})`
+  const receiptFields = `id, company_id, purchase_order_id, receipt_number, document_type, document_number, received_at, status${canViewReceiptAmounts ? ', receipt_total_net, receipt_total_tax, receipt_total_gross' : ''}, receipt_documents(id, document_type, document_number, file_name, storage_path), purchase_receipt_items(${receiptItemFields})`
   const [poItemsResult, receiptsResult] = await Promise.all([
     adqDb()
       .from('purchase_order_items')
@@ -349,16 +501,34 @@ export async function getPurchaseOrderReceiptInvoices(poId: string): Promise<Rec
 
   if (poItemsResult.error || receiptsResult.error) {
     console.error('getPurchaseOrderReceiptInvoices relations error:', poItemsResult.error || receiptsResult.error)
-    throw new Error('No se pudieron cargar las facturas anteriores.')
+    throw new Error('No se pudieron cargar los documentos anteriores.')
   }
+
+  const completedReceipts = (receiptsResult.data ?? []).filter((r: any) => r.status === 'COMPLETED')
+  const receiptIds = completedReceipts.map((r: any) => r.id).filter(Boolean)
+  const faFolios: string[] = Array.from(
+    new Set<string>(
+      completedReceipts
+        .filter((r: any) => r.document_type === 'FA')
+        .map((r: any) => normalizeReceiptDocumentFolio(r.document_number))
+        .filter((f: string | null): f is string => Boolean(f)),
+    ),
+  )
+
+  const { byGuideId, byFolio } = await loadReceiptDocumentLinkMaps({
+    companyId,
+    supplierId: purchaseOrder.supplier_id,
+    receiptIds,
+    faFolios,
+    canViewReceiptAmounts,
+  })
 
   const purchaseOrderItemIds = new Set((poItemsResult.data ?? []).map(item => item.id))
   const documents = new Map<string, ReceiptInvoiceSummary>()
   const processedReceiptIds = new Set<string>()
-  for (const receipt of receiptsResult.data ?? []) {
+  for (const receipt of completedReceipts) {
     if (processedReceiptIds.has(receipt.id)) continue
     processedReceiptIds.add(receipt.id)
-    if (receipt.status !== 'COMPLETED') continue
     const receiptDocuments = Array.isArray(receipt.receipt_documents) ? receipt.receipt_documents : []
     const receivedQuantities = new Map<string, number>()
     const receivedAmounts = canViewEconomics ? new Map<string, number>() : null
@@ -384,21 +554,59 @@ export async function getPurchaseOrderReceiptInvoices(poId: string): Promise<Rec
     if (receivedQuantities.size === 0) continue
     const receivedItemIds = [...receivedQuantities.keys()]
     const receiptQuantities = Object.fromEntries(receivedQuantities)
-    const receiptDocumentCount = receiptDocuments.filter((document: any) => document.document_type === 'FA').length
+    const matchingDocs = receiptDocuments.filter((document: any) => ['FA', 'GD'].includes(document.document_type))
+    const receiptDocumentCount = matchingDocs.length
 
-    for (const document of receiptDocuments) {
-      if (document.document_type !== 'FA' || documents.has(document.id)) continue
-      documents.set(document.id, {
-        id: document.id,
-        document_type: 'FA',
-        document_number: document.document_number,
-        file_name: document.file_name,
-        has_file: Boolean(document.storage_path),
+    const buildLinkFields = (docType: 'FA' | 'GD', docNumber: string | null) => {
+      if (docType === 'GD') {
+        return { linked_invoice: byGuideId.get(receipt.id) ?? null }
+      }
+      const folio = normalizeReceiptDocumentFolio(docNumber ?? receipt.document_number)
+      return { linked_guides: folio ? (byFolio.get(folio) ?? []) : [] }
+    }
+
+    if (matchingDocs.length > 0) {
+      for (const document of matchingDocs) {
+        if (documents.has(document.id)) continue
+        const docType = document.document_type as 'FA' | 'GD'
+        const docNumber = document.document_number ?? receipt.document_number ?? null
+        documents.set(document.id, {
+          id: document.id,
+          receipt_id: receipt.id,
+          receipt_number: receipt.receipt_number ?? null,
+          document_type: docType,
+          document_number: docNumber,
+          file_name: document.file_name,
+          has_file: Boolean(document.storage_path),
+          received_at: receipt.received_at,
+          purchase_order_item_ids: receivedItemIds,
+          received_quantities: receiptQuantities,
+          ...(receivedAmounts ? { received_amounts: Object.fromEntries(receivedAmounts) } : {}),
+          receipt_document_count: receiptDocumentCount,
+          ...buildLinkFields(docType, docNumber),
+          ...(canViewReceiptAmounts ? {
+            receipt_total_net: receipt.receipt_total_net,
+            receipt_total_tax: receipt.receipt_total_tax,
+            receipt_total_gross: receipt.receipt_total_gross,
+          } : {}),
+        })
+      }
+    } else if (['FA', 'GD'].includes(receipt.document_type)) {
+      const docType = receipt.document_type as 'FA' | 'GD'
+      documents.set(receipt.id, {
+        id: receipt.id,
+        receipt_id: receipt.id,
+        receipt_number: receipt.receipt_number ?? null,
+        document_type: docType,
+        document_number: receipt.document_number ?? null,
+        file_name: null,
+        has_file: false,
         received_at: receipt.received_at,
         purchase_order_item_ids: receivedItemIds,
         received_quantities: receiptQuantities,
         ...(receivedAmounts ? { received_amounts: Object.fromEntries(receivedAmounts) } : {}),
-        receipt_document_count: receiptDocumentCount,
+        receipt_document_count: 0,
+        ...buildLinkFields(docType, receipt.document_number ?? null),
         ...(canViewReceiptAmounts ? {
           receipt_total_net: receipt.receipt_total_net,
           receipt_total_tax: receipt.receipt_total_tax,
@@ -657,7 +865,122 @@ export async function getPurchaseOrderReceiptDetails(poId: string) {
     };
   });
   const receiptStatuses = await Promise.all(receipts.map((receipt: any) => getPurchaseReceiptOperation(authorization.companyId, receipt.id, authorization.user.id)))
-  receipts.forEach((receipt: any, index: number) => { receipt.bsale = redactBsaleStatus(receiptStatuses[index], canViewEconomics) })
+  receipts.forEach((receipt: any, index: number) => {
+    receipt.bsale = redactBsaleStatus(receiptStatuses[index], canViewEconomics)
+    receipt.linked_invoice = null as ReceiptLinkedInvoiceInfo | null
+    receipt.linked_guides = [] as ReceiptLinkedGuideInfo[]
+  })
+
+  const canViewReceiptAmounts = canViewEconomics || await hasWmsPermission(authorization.user.id, 'logistica.receptions.amounts.view')
+  const canUnlinkDocumentLinks = await hasWmsPermission(authorization.user.id, 'system.admin')
+  if (receipts.length > 0) {
+    const receiptIds = receipts.map((r: any) => r.id).filter(Boolean)
+    const faFolios = Array.from(
+      new Set(
+        receipts
+          .filter((r: any) => r.document_type === 'FA')
+          .map((r: any) => normalizeReceiptDocumentFolio(r.document_number))
+          .filter((f: string | null): f is string => Boolean(f)),
+      ),
+    )
+
+    const [{ data: guideLinksData, error: guideLinksError }, faLinksResult] = await Promise.all([
+      logDbClient
+        .from('receipt_document_links')
+        .select('id, guide_receipt_id, invoice_receipt_id, cxp_invoice_id, bsale_third_party_document_id, invoice_folio, invoice_dte_code, invoice_date, link_source, created_at')
+        .eq('company_id', authorization.companyId)
+        .eq('is_active', true)
+        .in('guide_receipt_id', receiptIds),
+      baseData.po.supplier_id && faFolios.length > 0
+        ? logDbClient
+            .from('receipt_document_links')
+            .select('id, guide_receipt_id, invoice_receipt_id, cxp_invoice_id, bsale_third_party_document_id, invoice_folio, invoice_dte_code, invoice_date, link_source, created_at')
+            .eq('company_id', authorization.companyId)
+            .eq('supplier_id', baseData.po.supplier_id)
+            .eq('is_active', true)
+            .in('invoice_folio', faFolios)
+        : Promise.resolve({ data: [], error: null }),
+    ])
+
+    if (!guideLinksError && Array.isArray(guideLinksData)) {
+      const byGuideId = new Map<string, ReceiptLinkedInvoiceInfo>()
+      for (const link of guideLinksData as any[]) {
+        byGuideId.set(link.guide_receipt_id, {
+          id: link.id,
+          invoice_folio: link.invoice_folio,
+          invoice_dte_code: normalizeDteCode(link.invoice_dte_code),
+          invoice_date: link.invoice_date ?? null,
+          invoice_receipt_id: link.invoice_receipt_id ?? null,
+          cxp_invoice_id: link.cxp_invoice_id ?? null,
+          bsale_third_party_document_id: link.bsale_third_party_document_id ?? null,
+          link_source: link.link_source,
+          created_at: link.created_at,
+        })
+      }
+      receipts.forEach((r: any) => {
+        if (r.document_type === 'GD') {
+          r.linked_invoice = byGuideId.get(r.id) ?? null
+        }
+      })
+    } else if (guideLinksError && !isMissingLinkMigrationError(guideLinksError)) {
+      console.error('Error loading GD document links:', guideLinksError)
+    }
+
+    if (!faLinksResult.error && Array.isArray(faLinksResult.data) && faLinksResult.data.length > 0) {
+      const linkedGuideIds = Array.from(new Set((faLinksResult.data as any[]).map(l => l.guide_receipt_id).filter(Boolean)))
+      const { data: guideReceiptsData } = linkedGuideIds.length > 0
+        ? await logDbClient
+            .from('purchase_receipts')
+            .select(`id, receipt_number, document_number, document_date, purchase_order_id${canViewReceiptAmounts ? ', receipt_total_gross' : ''}`)
+            .eq('company_id', authorization.companyId)
+            .in('id', linkedGuideIds)
+        : { data: [] }
+
+      const guideReceiptMap = new Map<string, any>((guideReceiptsData ?? []).map((g: any) => [g.id, g]))
+      const poIds = Array.from(new Set((guideReceiptsData ?? []).map((g: any) => g.purchase_order_id).filter(Boolean)))
+      const { data: poData } = poIds.length > 0
+        ? await adqDb()
+            .from('purchase_orders')
+            .select('id, correlative')
+            .eq('company_id', authorization.companyId)
+            .in('id', poIds)
+        : { data: [] }
+      const poCorrelativeMap = new Map<string, string>((poData ?? []).map((p: any) => [p.id, p.correlative]))
+
+      const byFolio = new Map<string, ReceiptLinkedGuideInfo[]>()
+      for (const link of faLinksResult.data as any[]) {
+        const g = guideReceiptMap.get(link.guide_receipt_id)
+        if (!g) continue
+        const info: ReceiptLinkedGuideInfo = {
+          id: link.id,
+          guide_receipt_id: link.guide_receipt_id,
+          receipt_number: g.receipt_number,
+          guide_folio: normalizeReceiptDocumentFolio(g.document_number) ?? g.document_number ?? null,
+          document_date: g.document_date ?? null,
+          purchase_order_id: g.purchase_order_id,
+          purchase_order_correlative: poCorrelativeMap.get(g.purchase_order_id) ?? null,
+          ...(canViewReceiptAmounts ? { receipt_total_gross: g.receipt_total_gross != null ? Number(g.receipt_total_gross) : null } : {}),
+          link_source: link.link_source,
+          created_at: link.created_at,
+        }
+        const list = byFolio.get(link.invoice_folio) ?? []
+        if (!list.some(item => item.guide_receipt_id === info.guide_receipt_id)) {
+          list.push(info)
+          byFolio.set(link.invoice_folio, list)
+        }
+      }
+      receipts.forEach((r: any) => {
+        if (r.document_type === 'FA') {
+          const folio = normalizeReceiptDocumentFolio(r.document_number)
+          if (folio) {
+            r.linked_guides = byFolio.get(folio) ?? []
+          }
+        }
+      })
+    } else if (faLinksResult.error && !isMissingLinkMigrationError(faLinksResult.error)) {
+      console.error('Error loading FA linked guides:', faLinksResult.error)
+    }
+  }
 
   // Calculate totals
   const totalOrdered = baseData.items.reduce((acc, i) => acc + Number(i.quantity || 0), 0)
@@ -674,6 +997,7 @@ export async function getPurchaseOrderReceiptDetails(poId: string) {
     items: baseData.items,
     receipts: receipts,
     receiptItems: receiptItems,
+    canUnlinkDocumentLinks,
     totals: {
       qtyOrdered: totalOrdered,
       qtyReceived: totalReceived,
@@ -716,6 +1040,7 @@ export async function createPurchaseReceipt(data: {
     mime_type: string
     notes?: string
   } | null
+  document_links?: ReceiptDocumentLinkInput[] | null
   idempotency_key: string
 }) {
   const authorization = await requireWmsPermission('logistica.receptions.create')
@@ -770,7 +1095,41 @@ export async function createPurchaseReceipt(data: {
     headerDocType = 'OTRO'
   }
 
-  const { data: result, error } = await db.rpc('create_purchase_receipt_db', {
+  const requestedLinks = Array.isArray(data.document_links) ? data.document_links : []
+  if (requestedLinks.length > 0) {
+    if (headerDocType === 'GD') {
+      if (requestedLinks.length !== 1) {
+        return { error: 'Una guía de despacho solo puede asociarse a una factura.' }
+      }
+      const target = requestedLinks[0]
+      const targetFolio = normalizeReceiptDocumentFolio(target?.invoice_folio)
+      if (
+        !targetFolio ||
+        (!isValidUuid(target?.invoice_receipt_id) &&
+          !isValidUuid(target?.cxp_invoice_id) &&
+          !isValidUuid(target?.bsale_third_party_document_id))
+      ) {
+        return { error: 'La factura seleccionada para vincular es inválida.' }
+      }
+    } else if (headerDocType === 'FA') {
+      const seenGuides = new Set<string>()
+      for (const link of requestedLinks) {
+        if (!isValidUuid(link?.guide_receipt_id)) {
+          return { error: 'Una o más guías de despacho seleccionadas son inválidas.' }
+        }
+        const gid = link.guide_receipt_id.trim()
+        if (seenGuides.has(gid)) {
+          return { error: 'La selección contiene guías de despacho duplicadas.' }
+        }
+        seenGuides.add(gid)
+      }
+    } else {
+      return { error: 'Solo se permiten vinculaciones documentales en recepciones GD o FA.' }
+    }
+  }
+
+  const rpcName = requestedLinks.length > 0 ? 'create_purchase_receipt_with_links_db' : 'create_purchase_receipt_db'
+  const rpcArgs: Record<string, unknown> = {
     p_company_id: companyId,
     p_purchase_order_id: data.purchase_order_id,
     p_receiving_type: data.receiving_type,
@@ -802,8 +1161,21 @@ export async function createPurchaseReceipt(data: {
        file_size: data.attachment.file_size,
        mime_type: data.attachment.mime_type,
        notes: data.attachment.notes || null,
-     } : null
-   })
+     } : null,
+  }
+  if (requestedLinks.length > 0) {
+    rpcArgs.p_document_links = requestedLinks.map(link => ({
+      guide_receipt_id: link.guide_receipt_id ?? null,
+      invoice_receipt_id: link.invoice_receipt_id ?? null,
+      cxp_invoice_id: link.cxp_invoice_id ?? null,
+      bsale_third_party_document_id: link.bsale_third_party_document_id ?? null,
+      invoice_folio: link.invoice_folio ?? null,
+      invoice_dte_code: normalizeDteCode(link.invoice_dte_code),
+      notes: link.notes ?? null,
+    }))
+  }
+
+  const { data: result, error } = await db.rpc(rpcName, rpcArgs)
 
   if (error) {
     console.error('createPurchaseReceipt error:', error)
@@ -812,6 +1184,9 @@ export async function createPurchaseReceipt(data: {
 
   const r = result as { success: boolean; error?: string; receipt_id?: string; receipt_number?: string }
   if (!r.success) return { error: r.error || 'Error al guardar recepción' }
+  if (requestedLinks.length > 0) {
+    revalidatePath('/dashboard/cuentas-por-pagar')
+  }
 
   const settings = await getPurchaseReceiptSyncSettings(companyId)
   if (settings.enabled && settings.autoSyncEnabled) {
@@ -1185,5 +1560,179 @@ export async function attachReceiptDocument(formData: FormData): Promise<{ succe
       mime_type: document.mime_type,
       has_file: Boolean(document.storage_path),
     },
+  }
+}
+
+export async function searchLinkableInvoiceCandidates(params: {
+  supplierId: string
+  purchaseOrderId?: string | null
+  search?: string | null
+}): Promise<{ candidates: LinkableInvoiceCandidate[]; migrationPending?: boolean; error?: string }> {
+  const { authorization, canViewEconomics, canViewReceiptAmounts } = await authorizeReceiptForm()
+  if (!isValidUuid(params.supplierId)) {
+    return { candidates: [], error: 'Proveedor inválido.' }
+  }
+  const purchaseOrderId = params.purchaseOrderId && isValidUuid(params.purchaseOrderId)
+    ? params.purchaseOrderId.trim()
+    : null
+
+  const db = await userLogisticaClient()
+  const { data, error } = await db.rpc('search_linkable_invoice_candidates', {
+    p_company_id: authorization.companyId,
+    p_supplier_id: params.supplierId.trim(),
+    p_purchase_order_id: purchaseOrderId,
+    p_search: params.search?.trim() || null,
+  })
+
+  if (error) {
+    if (isMissingLinkMigrationError(error)) {
+      return { candidates: [], migrationPending: true }
+    }
+    console.error('searchLinkableInvoiceCandidates error:', error)
+    return { candidates: [], error: 'No se pudieron buscar facturas candidatas.' }
+  }
+
+  const canViewAmounts = canViewEconomics || canViewReceiptAmounts
+  const candidates = ((data ?? []) as LinkableInvoiceCandidate[]).map(item => ({
+    ...item,
+    total_amount: item.total_amount != null ? Number(item.total_amount) : null,
+  }))
+  return { candidates: redactInvoiceCandidateAmounts(candidates, canViewAmounts) }
+}
+
+export async function searchLinkableGuideCandidates(params: {
+  supplierId: string
+  purchaseOrderId?: string | null
+  search?: string | null
+}): Promise<{ candidates: LinkableGuideCandidate[]; migrationPending?: boolean; error?: string }> {
+  const { authorization, canViewEconomics, canViewReceiptAmounts } = await authorizeReceiptForm()
+  if (!isValidUuid(params.supplierId)) {
+    return { candidates: [], error: 'Proveedor inválido.' }
+  }
+  const purchaseOrderId = params.purchaseOrderId && isValidUuid(params.purchaseOrderId)
+    ? params.purchaseOrderId.trim()
+    : null
+
+  const db = await userLogisticaClient()
+  const { data, error } = await db.rpc('search_linkable_guide_candidates', {
+    p_company_id: authorization.companyId,
+    p_supplier_id: params.supplierId.trim(),
+    p_purchase_order_id: purchaseOrderId,
+    p_search: params.search?.trim() || null,
+  })
+
+  if (error) {
+    if (isMissingLinkMigrationError(error)) {
+      return { candidates: [], migrationPending: true }
+    }
+    console.error('searchLinkableGuideCandidates error:', error)
+    return { candidates: [], error: 'No se pudieron buscar guías de despacho candidatas.' }
+  }
+
+  const canViewAmounts = canViewEconomics || canViewReceiptAmounts
+  const candidates = ((data ?? []) as LinkableGuideCandidate[]).map(item => ({
+    ...item,
+    receipt_total_gross: item.receipt_total_gross != null ? Number(item.receipt_total_gross) : null,
+  }))
+  return { candidates: redactGuideCandidateAmounts(candidates, canViewAmounts) }
+}
+
+export async function linkReceiptDocuments(params: {
+  links: ReceiptDocumentLinkInput[]
+  idempotencyKey?: string | null
+}): Promise<{
+  success: boolean
+  idempotent?: boolean
+  created_count?: number
+  existing_count?: number
+  error?: string
+}> {
+  const authorization = await requireWmsPermission('logistica.receptions.create')
+  const validation = validatePostReceiptLinkInputs(params.links)
+  if (!validation.ok) {
+    return { success: false, error: validation.error }
+  }
+
+  const idempotencyKey = params.idempotencyKey && isValidUuid(params.idempotencyKey)
+    ? params.idempotencyKey.trim()
+    : null
+
+  const db = await userLogisticaClient()
+  const { data, error } = await db.rpc('link_receipt_documents', {
+    p_company_id: authorization.companyId,
+    p_links: validation.normalized,
+    p_idempotency_key: idempotencyKey,
+  })
+
+  if (error) {
+    if (isMissingLinkMigrationError(error)) {
+      return {
+        success: false,
+        error: 'La vinculación documental requiere aplicar la migración pendiente de base de datos.',
+      }
+    }
+    console.error('linkReceiptDocuments error:', error)
+    return { success: false, error: error.message || 'No se pudo registrar la vinculación documental.' }
+  }
+
+  const result = (data ?? {}) as {
+    success?: boolean
+    idempotent?: boolean
+    created_count?: number
+    existing_count?: number
+  }
+  if (result.success ?? true) {
+    revalidatePath('/dashboard/cuentas-por-pagar')
+  }
+  return {
+    success: Boolean(result.success ?? true),
+    idempotent: Boolean(result.idempotent),
+    created_count: Number(result.created_count ?? 0),
+    existing_count: Number(result.existing_count ?? 0),
+  }
+}
+
+export async function unlinkReceiptDocument(params: {
+  linkId: string
+  reason: string
+}): Promise<{
+  success: boolean
+  idempotent?: boolean
+  error?: string
+}> {
+  const authorization = await requireWmsPermission('system.admin')
+  if (!isValidUuid(params.linkId)) {
+    return { success: false, error: 'Identificador de vinculación inválido.' }
+  }
+  const reasonCheck = validateUnlinkReason(params.reason)
+  if (!reasonCheck.ok) {
+    return { success: false, error: reasonCheck.error }
+  }
+
+  const db = await userLogisticaClient()
+  const { data, error } = await db.rpc('unlink_receipt_document', {
+    p_company_id: authorization.companyId,
+    p_link_id: params.linkId.trim(),
+    p_reason: reasonCheck.reason,
+  })
+
+  if (error) {
+    if (isMissingLinkMigrationError(error)) {
+      return {
+        success: false,
+        error: 'La desvinculación documental requiere aplicar la migración pendiente de base de datos.',
+      }
+    }
+    console.error('unlinkReceiptDocument error:', error)
+    return { success: false, error: error.message || 'No se pudo desvincular el documento.' }
+  }
+
+  const result = (data ?? {}) as { success?: boolean; idempotent?: boolean }
+  if (result.success ?? true) {
+    revalidatePath('/dashboard/cuentas-por-pagar')
+  }
+  return {
+    success: Boolean(result.success ?? true),
+    idempotent: Boolean(result.idempotent),
   }
 }

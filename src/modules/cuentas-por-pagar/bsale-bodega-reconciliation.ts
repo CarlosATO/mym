@@ -131,6 +131,21 @@ export interface BodegaReceiptDocumentInput {
   file_url?: string | null
 }
 
+export interface BodegaReceiptDocumentLinkInput {
+  id: string
+  company_id: string
+  supplier_id: string
+  issuer_rut?: string | null
+  guide_receipt_id: string
+  invoice_receipt_id?: string | null
+  cxp_invoice_id?: string | null
+  bsale_third_party_document_id?: string | null
+  invoice_folio: string
+  invoice_document_type?: string | null
+  invoice_dte_code?: string | null
+  is_active: boolean
+}
+
 export interface AttributableReceiptBreakdown {
   receiptId: string
   receiptNumber: string | null
@@ -381,6 +396,7 @@ export function reconcileBsaleAndBodegaForCaylo(params: {
   suppliers: BodegaSupplierInput[]
   receiptItems?: BodegaReceiptItemInput[]
   receiptDocuments?: BodegaReceiptDocumentInput[]
+  receiptDocumentLinks?: BodegaReceiptDocumentLinkInput[]
 }): BsaleBodegaReconciliationReport {
   const companyId = params.companyId ?? CAYLO_COMPANY_ID
   if (companyId !== CAYLO_COMPANY_ID) {
@@ -752,6 +768,7 @@ export function reconcileBsaleAndBodegaForCaylo(params: {
   )
 
   // 4. Consolidar recepciones FA de Bodega por (issuer_rut_normalized, document_folio)
+  //    e incorporar recepciones GD con vinculación activa en logistica.receipt_document_links.
   //    Si una recepción carece de RUT válido o folio numérico, se mantiene aislada por receipt.id (como en cxp_receipt_candidates).
   interface ConsolidatedFaReceiptGroup {
     groupKey: string
@@ -761,35 +778,107 @@ export function reconcileBsaleAndBodegaForCaylo(params: {
     supplierName: string | null
     receipts: EnrichedWarehouseReceipt[]
     purchaseOrders: Map<string, BodegaPurchaseOrderInput>
+    preferredDteCodes: Set<string>
+    preferredBsaleDocIds: Set<string>
+  }
+
+  const activeLinkByGuideId = new Map<string, BodegaReceiptDocumentLinkInput>()
+  for (const link of params.receiptDocumentLinks ?? []) {
+    if (link.is_active !== true || link.company_id !== companyId) continue
+    if (!activeLinkByGuideId.has(link.guide_receipt_id)) {
+      activeLinkByGuideId.set(link.guide_receipt_id, link)
+    }
   }
 
   const faGroupsMap = new Map<string, ConsolidatedFaReceiptGroup>()
+  const addedReceiptIdsToGroups = new Set<string>()
+  const linkedGuideReceiptIds = new Set<string>()
+
+  const getOrCreateFaGroup = (
+    groupKey: string,
+    normalizedRut: string | null,
+    normalizedFolio: string | null,
+    supplierName: string | null,
+  ): ConsolidatedFaReceiptGroup => {
+    let group = faGroupsMap.get(groupKey)
+    if (!group) {
+      group = {
+        groupKey,
+        normalizedRut,
+        normalizedFolio,
+        supplierIds: new Set<string>(),
+        supplierName,
+        receipts: [],
+        purchaseOrders: new Map<string, BodegaPurchaseOrderInput>(),
+        preferredDteCodes: new Set<string>(),
+        preferredBsaleDocIds: new Set<string>(),
+      }
+      faGroupsMap.set(groupKey, group)
+    }
+    return group
+  }
+
   for (const r of warehouseFaReceipts) {
+    if (addedReceiptIdsToGroups.has(r.receipt.id)) continue
     const hasValidIdentity =
       r.normalizedRut !== null && r.normalizedFolio !== null
     const groupKey = hasValidIdentity
       ? `FA:${r.normalizedRut}:${r.normalizedFolio}`
       : `FA_INVALID:${r.receipt.id}`
 
-    let group = faGroupsMap.get(groupKey)
-    if (!group) {
-      group = {
-        groupKey,
-        normalizedRut: r.normalizedRut,
-        normalizedFolio: r.normalizedFolio,
-        supplierIds: new Set<string>(),
-        supplierName: r.supplier?.business_name ?? null,
-        receipts: [],
-        purchaseOrders: new Map<string, BodegaPurchaseOrderInput>(),
-      }
-      faGroupsMap.set(groupKey, group)
-    }
+    const group = getOrCreateFaGroup(
+      groupKey,
+      r.normalizedRut,
+      r.normalizedFolio,
+      r.supplier?.business_name ?? null,
+    )
     group.supplierIds.add(r.supplierId)
     if (!group.supplierName && r.supplier?.business_name) {
       group.supplierName = r.supplier.business_name
     }
     group.receipts.push(r)
     group.purchaseOrders.set(r.po.id, r.po)
+    addedReceiptIdsToGroups.add(r.receipt.id)
+  }
+
+  for (const r of warehouseOtherReceipts) {
+    if (r.docType !== 'GD') continue
+    if (addedReceiptIdsToGroups.has(r.receipt.id)) continue
+    const link = activeLinkByGuideId.get(r.receipt.id)
+    if (!link) continue
+
+    const linkFolio = normalizeNumericFolioForReconciliation(link.invoice_folio)
+    const linkIssuerRut = normalizeRutForReconciliation(link.issuer_rut)
+    if (
+      !r.normalizedRut ||
+      !linkFolio ||
+      link.supplier_id !== r.supplierId ||
+      (linkIssuerRut !== null && linkIssuerRut !== r.normalizedRut)
+    ) {
+      continue
+    }
+
+    const groupKey = `FA:${r.normalizedRut}:${linkFolio}`
+    const group = getOrCreateFaGroup(
+      groupKey,
+      r.normalizedRut,
+      linkFolio,
+      r.supplier?.business_name ?? null,
+    )
+    group.supplierIds.add(r.supplierId)
+    if (!group.supplierName && r.supplier?.business_name) {
+      group.supplierName = r.supplier.business_name
+    }
+    if (link.invoice_dte_code === '33' || link.invoice_dte_code === '34') {
+      group.preferredDteCodes.add(link.invoice_dte_code)
+    }
+    if (link.bsale_third_party_document_id) {
+      group.preferredBsaleDocIds.add(link.bsale_third_party_document_id)
+    }
+    group.receipts.push(r)
+    group.purchaseOrders.set(r.po.id, r.po)
+    addedReceiptIdsToGroups.add(r.receipt.id)
+    linkedGuideReceiptIds.add(r.receipt.id)
   }
 
   // Indexar facturas Bsale (33 y 34) por (normalizedRut, normalizedFolio)
@@ -867,9 +956,23 @@ export function reconcileBsaleAndBodegaForCaylo(params: {
       group.normalizedRut && group.normalizedFolio
         ? `${group.normalizedRut}:${group.normalizedFolio}`
         : null
-    const matchingBsaleDocs = identityKey
+    let matchingBsaleDocs = identityKey
       ? bsaleInvoicesByIdentity.get(identityKey) ?? []
       : []
+
+    if (matchingBsaleDocs.length > 1 && group.preferredBsaleDocIds.size === 1) {
+      const targetBsaleId = Array.from(group.preferredBsaleDocIds)[0]
+      const exactMatches = matchingBsaleDocs.filter(b => b.id === targetBsaleId)
+      if (exactMatches.length === 1) {
+        matchingBsaleDocs = exactMatches
+      }
+    } else if (matchingBsaleDocs.length > 1 && group.preferredDteCodes.size === 1) {
+      const targetDte = Array.from(group.preferredDteCodes)[0]
+      const dteMatches = matchingBsaleDocs.filter(b => b.codeSiiTyped === targetDte)
+      if (dteMatches.length > 0) {
+        matchingBsaleDocs = dteMatches
+      }
+    }
 
     if (!ambiguityReason && matchingBsaleDocs.length > 1) {
       ambiguityReason = `Existen ${matchingBsaleDocs.length} facturas SII en Bsale con el mismo RUT (${group.normalizedRut}) y folio (${group.normalizedFolio})`
@@ -1108,6 +1211,7 @@ export function reconcileBsaleAndBodegaForCaylo(params: {
   // 6. Registrar recepciones de Bodega con Guía de Despacho (GD) u otro tipo sin factura vinculada
   //    Nunca se vinculan automáticamente por monto ni por OC/proveedor.
   for (const r of warehouseOtherReceipts) {
+    if (linkedGuideReceiptIds.has(r.receipt.id)) continue
     const b = r.breakdown
     const isGd = r.docType === 'GD'
     entries.push({
@@ -1424,6 +1528,7 @@ export async function fetchAndReconcileBsaleBodegaForCaylo(
     suppliersRes,
     receiptItemsRes,
     receiptDocsRes,
+    receiptDocLinksRes,
   ] = await Promise.all([
     supabaseReadClient
       .schema('integraciones')
@@ -1464,6 +1569,14 @@ export async function fetchAndReconcileBsaleBodegaForCaylo(
         'id, company_id, receipt_id, document_type, document_number, storage_path, file_url'
       )
       .eq('company_id', CAYLO_COMPANY_ID),
+    supabaseReadClient
+      .schema('logistica')
+      .from('receipt_document_links')
+      .select(
+        'id, company_id, supplier_id, issuer_rut, guide_receipt_id, invoice_receipt_id, cxp_invoice_id, bsale_third_party_document_id, invoice_folio, invoice_document_type, invoice_dte_code, is_active'
+      )
+      .eq('company_id', CAYLO_COMPANY_ID)
+      .eq('is_active', true),
   ])
 
   for (const [label, res] of [
@@ -1489,5 +1602,8 @@ export async function fetchAndReconcileBsaleBodegaForCaylo(
     receiptItems: (receiptItemsRes.data ?? []) as BodegaReceiptItemInput[],
     receiptDocuments: (receiptDocsRes.data ??
       []) as BodegaReceiptDocumentInput[],
+    receiptDocumentLinks: (!receiptDocLinksRes.error
+      ? (receiptDocLinksRes.data ?? [])
+      : []) as BodegaReceiptDocumentLinkInput[],
   })
 }

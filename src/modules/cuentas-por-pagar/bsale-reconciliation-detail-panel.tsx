@@ -10,6 +10,7 @@ import {
   CalendarDays,
   CheckCircle2,
   FileText,
+  FolderOpen,
   Loader2,
   Lock,
   Pencil,
@@ -33,6 +34,9 @@ import { erpInputClass } from '@/lib/form-styles'
 import { cn } from '@/lib/utils'
 import { PurchaseOrderInvoiceViewerModal } from '@/modules/adquisiciones/ordenes-compra/purchase-order-invoice-viewer-modal'
 import type { ReconciledInvoiceEntry } from './bsale-bodega-reconciliation'
+import { buildAssociatedDocumentsForEntry } from './associated-documents-model'
+import { AssociatedDocumentsModal } from './associated-documents-modal'
+import { buildCxpCacheScope, fetchWarehouseDocsCached } from './cxp-cache'
 import {
   resolveEffectiveOperableBalanceClp,
   resolvePaymentScheduleInfo,
@@ -205,6 +209,7 @@ function CompactMeta({
 function BsaleReconciliationDetailPanelContent({
   entry,
   financial,
+  cacheScope,
   onClose,
   onFinancialUpdated,
   onScheduleUpdated,
@@ -212,6 +217,7 @@ function BsaleReconciliationDetailPanelContent({
 }: {
   entry: ReconciledInvoiceEntry
   financial?: InvoiceFinancialStatusOverlay | null
+  cacheScope?: string
   onClose: () => void
   onFinancialUpdated?: () => void
   onScheduleUpdated?: (
@@ -226,8 +232,13 @@ function BsaleReconciliationDetailPanelContent({
     },
   ) => void
 }) {
+  const effectiveCacheScope = useMemo(
+    () => cacheScope || buildCxpCacheScope({ companyId: entry.companyId }),
+    [cacheScope, entry.companyId],
+  )
   const router = useRouter()
   const [viewer, setViewer] = useState<ViewerMode | null>(null)
+  const [showAssociatedDocs, setShowAssociatedDocs] = useState(false)
   const [loadingBodegaDocs, setLoadingBodegaDocs] = useState(false)
   const [docError, setDocError] = useState<string | null>(null)
   const [isDueDateModalOpen, setIsDueDateModalOpen] = useState(false)
@@ -1001,6 +1012,11 @@ function BsaleReconciliationDetailPanelContent({
     [entry.receipts],
   )
 
+  const associatedDocuments = useMemo(
+    () => buildAssociatedDocumentsForEntry(entry),
+    [entry],
+  )
+
   const handleOpenBsalePdf = useCallback(() => {
     if (!entry.bsaleDocumentId || !entry.hasBsalePdf) return
     setDocError(null)
@@ -1033,7 +1049,11 @@ function BsaleReconciliationDetailPanelContent({
       setLoadingBodegaDocs(true)
       setDocError(null)
       try {
-        const res = await getCxpWarehouseReceiptDocuments(idsToLoad)
+        const res = await fetchWarehouseDocsCached(
+          effectiveCacheScope,
+          idsToLoad,
+          () => getCxpWarehouseReceiptDocuments(idsToLoad),
+        )
         if ('error' in res) {
           setDocError(res.error)
           return
@@ -1059,7 +1079,7 @@ function BsaleReconciliationDetailPanelContent({
         setLoadingBodegaDocs(false)
       }
     },
-    [receiptIds, folioTitle, supplierDisplayName],
+    [effectiveCacheScope, receiptIds, folioTitle, supplierDisplayName],
   )
 
   const loadViewerSignedUrl = useCallback(
@@ -1161,6 +1181,18 @@ function BsaleReconciliationDetailPanelContent({
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
+              {associatedDocuments.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAssociatedDocs(true)}
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-theme-accent/40 bg-theme-accent/10 px-2 text-[11px] font-semibold text-theme-accent transition-colors hover:bg-theme-accent/20"
+                  title="Ver todos los documentos asociados a la factura"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span>Ver documentos ({associatedDocuments.length})</span>
+                </button>
+              )}
+
               {entry.hasBsalePdf && (
                 <button
                   type="button"
@@ -2292,6 +2324,14 @@ function BsaleReconciliationDetailPanelContent({
           />
         )}
 
+        {showAssociatedDocs && (
+          <AssociatedDocumentsModal
+            entry={entry}
+            cacheScope={effectiveCacheScope}
+            onClose={() => setShowAssociatedDocs(false)}
+          />
+        )}
+
         {viewer && (
           <PurchaseOrderInvoiceViewerModal
             key={`${viewer.kind}:${viewer.initialDocumentId ?? viewer.documents[0]?.id ?? 'doc'}`}
@@ -2406,17 +2446,19 @@ function BsaleReconciliationDetailPanelContent({
 export function BsaleReconciliationDetailPanel({
   entry,
   financial,
+  cacheScope,
   onClose,
   onFinancialUpdated,
   onScheduleUpdated,
   onDueDateUpdated,
-}: BsaleReconciliationDetailPanelProps) {
+}: BsaleReconciliationDetailPanelProps & { cacheScope?: string }) {
   if (!entry) return null
   return (
     <BsaleReconciliationDetailPanelContent
       key={`${entry.reconciliationKey}:${financial?.dueDateInfo.dueDate ?? ''}:${financial?.paymentSchedule.scheduledPaymentDate ?? ''}:${financial?.paymentSchedule.totalScheduledClp ?? 0}:${financial?.paymentSchedule.activeCount ?? 0}`}
       entry={entry}
       financial={financial}
+      cacheScope={cacheScope}
       onClose={onClose}
       onFinancialUpdated={onFinancialUpdated}
       onScheduleUpdated={onScheduleUpdated}

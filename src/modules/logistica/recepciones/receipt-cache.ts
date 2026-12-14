@@ -3,6 +3,10 @@ import type {
   ReceiptInvoiceSummary,
   ReceiptWarehouseOption,
 } from '@/app/actions/logistica/recepciones'
+import type {
+  LinkableGuideCandidate,
+  LinkableInvoiceCandidate,
+} from '@/lib/logistica/receipt-document-links'
 import type { Location } from '@/app/actions/logistica/locations'
 
 export const RECEIPT_DATA_TTL_MS = 60_000
@@ -39,6 +43,18 @@ const detailInFlight = new Map<string, Promise<unknown>>()
 
 const invoicesCache = new Map<string, CacheEntry<ReceiptInvoiceSummary[]>>()
 const invoicesInFlight = new Map<string, Promise<ReceiptInvoiceSummary[]>>()
+
+export interface LinkCandidateQueryResult<T> {
+  candidates: T[]
+  migrationPending?: boolean
+  error?: string
+}
+
+const linkableInvoicesCache = new Map<string, CacheEntry<LinkCandidateQueryResult<LinkableInvoiceCandidate>>>()
+const linkableInvoicesInFlight = new Map<string, Promise<LinkCandidateQueryResult<LinkableInvoiceCandidate>>>()
+
+const linkableGuidesCache = new Map<string, CacheEntry<LinkCandidateQueryResult<LinkableGuideCandidate>>>()
+const linkableGuidesInFlight = new Map<string, Promise<LinkCandidateQueryResult<LinkableGuideCandidate>>>()
 
 const keyGenerations = new Map<string, number>()
 
@@ -228,6 +244,86 @@ export function fetchReceiptInvoicesCached(
   )
 }
 
+// ─── Linkable Document Candidates (Supplier-scoped, 60s TTL) ─────────────────
+
+function linkCandidateKey(scope: string, supplierId: string, poId?: string | null): string {
+  return `${scope}::sup:${supplierId}::po:${poId || 'none'}`
+}
+
+export function getCachedLinkableInvoiceCandidates(
+  scope: string,
+  supplierId: string,
+  poId?: string | null,
+): LinkCandidateQueryResult<LinkableInvoiceCandidate> | null {
+  const entry = linkableInvoicesCache.get(linkCandidateKey(scope, supplierId, poId))
+  return entry && isFresh(entry.loadedAt, RECEIPT_DATA_TTL_MS) ? entry.data : null
+}
+
+export function fetchLinkableInvoiceCandidatesCached(
+  scope: string,
+  supplierId: string,
+  poId: string | null | undefined,
+  fetcher: () => Promise<LinkCandidateQueryResult<LinkableInvoiceCandidate>>,
+  forceRefresh = false,
+): Promise<LinkCandidateQueryResult<LinkableInvoiceCandidate>> {
+  return dedupFetch(
+    linkableInvoicesCache,
+    linkableInvoicesInFlight,
+    linkCandidateKey(scope, supplierId, poId),
+    RECEIPT_DATA_TTL_MS,
+    fetcher,
+    forceRefresh,
+  )
+}
+
+export function prefetchLinkableInvoiceCandidatesCached(
+  scope: string,
+  supplierId: string,
+  poId: string | null | undefined,
+  fetcher: () => Promise<LinkCandidateQueryResult<LinkableInvoiceCandidate>>,
+): void {
+  if (!supplierId) return
+  if (getCachedLinkableInvoiceCandidates(scope, supplierId, poId)) return
+  void fetchLinkableInvoiceCandidatesCached(scope, supplierId, poId, fetcher).catch(() => {})
+}
+
+export function getCachedLinkableGuideCandidates(
+  scope: string,
+  supplierId: string,
+  poId?: string | null,
+): LinkCandidateQueryResult<LinkableGuideCandidate> | null {
+  const entry = linkableGuidesCache.get(linkCandidateKey(scope, supplierId, poId))
+  return entry && isFresh(entry.loadedAt, RECEIPT_DATA_TTL_MS) ? entry.data : null
+}
+
+export function fetchLinkableGuideCandidatesCached(
+  scope: string,
+  supplierId: string,
+  poId: string | null | undefined,
+  fetcher: () => Promise<LinkCandidateQueryResult<LinkableGuideCandidate>>,
+  forceRefresh = false,
+): Promise<LinkCandidateQueryResult<LinkableGuideCandidate>> {
+  return dedupFetch(
+    linkableGuidesCache,
+    linkableGuidesInFlight,
+    linkCandidateKey(scope, supplierId, poId),
+    RECEIPT_DATA_TTL_MS,
+    fetcher,
+    forceRefresh,
+  )
+}
+
+export function prefetchLinkableGuideCandidatesCached(
+  scope: string,
+  supplierId: string,
+  poId: string | null | undefined,
+  fetcher: () => Promise<LinkCandidateQueryResult<LinkableGuideCandidate>>,
+): void {
+  if (!supplierId) return
+  if (getCachedLinkableGuideCandidates(scope, supplierId, poId)) return
+  void fetchLinkableGuideCandidatesCached(scope, supplierId, poId, fetcher).catch(() => {})
+}
+
 // ─── Bounded Background Prefetch Queue ────────────────────────────────────────
 
 export async function runWithConcurrency<T>(
@@ -281,6 +377,47 @@ export function invalidateReceiptPoCache(poId: string): void {
   trayDataCache.clear()
 }
 
+export function invalidateReceiptDocumentLinkCaches(poIds: string[], supplierId?: string | null): void {
+  const uniquePoIds = Array.from(new Set(poIds.filter(Boolean)))
+  for (const poId of uniquePoIds) {
+    const suffix = `::${poId}`
+    for (const map of [worksheetCache, detailCache, invoicesCache]) {
+      for (const key of map.keys()) {
+        if (key.endsWith(suffix)) {
+          bumpGeneration(key)
+          map.delete(key)
+        }
+      }
+    }
+    for (const inFlightMap of [worksheetInFlight, detailInFlight, invoicesInFlight]) {
+      for (const key of inFlightMap.keys()) {
+        if (key.endsWith(suffix)) {
+          bumpGeneration(key)
+          inFlightMap.delete(key)
+        }
+      }
+    }
+  }
+
+  const supplierFragment = supplierId ? `::sup:${supplierId}::` : null
+  for (const map of [linkableInvoicesCache, linkableGuidesCache]) {
+    for (const key of map.keys()) {
+      if (!supplierFragment || key.includes(supplierFragment)) {
+        bumpGeneration(key)
+        map.delete(key)
+      }
+    }
+  }
+  for (const inFlightMap of [linkableInvoicesInFlight, linkableGuidesInFlight]) {
+    for (const key of inFlightMap.keys()) {
+      if (!supplierFragment || key.includes(supplierFragment)) {
+        bumpGeneration(key)
+        inFlightMap.delete(key)
+      }
+    }
+  }
+}
+
 export function clearAllReceiptCaches(): void {
   for (const key of [
     ...trayDataCache.keys(),
@@ -295,6 +432,10 @@ export function clearAllReceiptCaches(): void {
     ...detailInFlight.keys(),
     ...invoicesCache.keys(),
     ...invoicesInFlight.keys(),
+    ...linkableInvoicesCache.keys(),
+    ...linkableInvoicesInFlight.keys(),
+    ...linkableGuidesCache.keys(),
+    ...linkableGuidesInFlight.keys(),
   ]) {
     bumpGeneration(key)
   }
@@ -305,10 +446,14 @@ export function clearAllReceiptCaches(): void {
   worksheetCache.clear()
   detailCache.clear()
   invoicesCache.clear()
+  linkableInvoicesCache.clear()
+  linkableGuidesCache.clear()
   trayInFlight.clear()
   locationsInFlight.clear()
   warehousesInFlight.clear()
   worksheetInFlight.clear()
   detailInFlight.clear()
   invoicesInFlight.clear()
+  linkableInvoicesInFlight.clear()
+  linkableGuidesInFlight.clear()
 }
