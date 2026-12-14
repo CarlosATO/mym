@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { ArrowLeft, Search, Plus, Filter, X, Eye, Edit, Download, FileSpreadsheet, FileDown, Ban, PackageOpen, XCircle, CheckCircle2, BarChart3, RefreshCw, Loader2, ClipboardCheck, Send, Lock } from 'lucide-react'
+import { ArrowLeft, Search, Plus, Filter, X, Eye, Edit, Download, FileSpreadsheet, FileDown, Ban, PackageOpen, XCircle, CheckCircle2, BarChart3, RefreshCw, Loader2, ClipboardCheck, Send, Lock, Settings2 } from 'lucide-react'
 import { AuthorizedPersonnelCombobox } from '@/components/ui/authorized-personnel-combobox'
 import {
   getPurchaseOrders, getPurchaseOrderIndicators, getPurchaseOrderDetail, createPurchaseOrder, updateDraftPurchaseOrder,
@@ -28,6 +28,8 @@ import { ReplenishmentExcelImportDialog } from './replenishment-excel-import-dia
 import { PurchaseOrderSupplierReview } from './purchase-order-supplier-review'
 import { PurchaseOrderCommercialProductForm, type CommercialProductAddition } from './purchase-order-commercial-product-form'
 import { PurchaseCommercialPresentation, PurchaseCommercialQuantity, PurchaseCommercialPrice } from './purchase-order-commercial-fields'
+import { PurchaseOrderUnitDialog } from './purchase-order-unit-dialog'
+import { applyPurchaseUnitToNewLine } from './purchase-order-unit-apply'
 import { PurchaseOrderInvoiceViewerModal } from './purchase-order-invoice-viewer-modal'
 import { createClient as createBrowserClient } from '@/lib/supabase/client'
 import { formatCivilDate, todayInSantiago } from '@/lib/datetime'
@@ -372,6 +374,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
   }
 
   const [items, setItems] = useState<LineItem[]>([])
+  const [unitDialogItemId, setUnitDialogItemId] = useState<string | null>(null)
   const [isCommercialDraft, setIsCommercialDraft] = useState(false)
   const [manualOrderMode, setManualOrderMode] = useState<'commercial' | 'traditional'>('commercial')
   const [commercialRevision, setCommercialRevision] = useState<number | null>(null)
@@ -2692,8 +2695,17 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
   }
 
   if (view === 'form') {
+    const unitDialogItem = items.find(item => item.tempId === unitDialogItemId)
     return (
       <div className="flex h-full flex-col overflow-hidden bg-[#EFE9E1] animate-in fade-in zoom-in-95 duration-200">
+        {unitDialogItem && <PurchaseOrderUnitDialog key={unitDialogItem.tempId} productId={unitDialogItem.product_id} supplierId={form.supplier_id} sku={unitDialogItem.sku} description={unitDialogItem.description} persisted={Boolean(unitDialogItem.persistedId)} lineUnit={unitDialogItem.commercial_unit} lineFactor={unitDialogItem.commercial_factor} canApply={/^\d+(?:[.,]\d{0,4})?$/.test(unitDialogItem.commercial_price_raw ?? '')} onClose={() => setUnitDialogItemId(null)} onSaved={value => {
+          if (!unitDialogItem.persistedId) setItems(current => current.map(item => {
+            if (item.tempId !== unitDialogItem.tempId) return item
+            return applyPurchaseUnitToNewLine(item, value, convertedDisplay)
+          }))
+          setUnitDialogItemId(null)
+          msg(unitDialogItem.persistedId ? 'Configuración guardada. La línea conserva su equivalencia original.' : 'Configuración guardada y aplicada a esta línea.')
+        }} />}
         {message && <div className="shrink-0 bg-theme-accent-hover/10 border-b border-theme-accent/20 px-4 py-2.5 text-sm text-theme-text-accent">{message}</div>}
         {commercialSaveError && <div role="alert" className="shrink-0 border-b border-red-300 bg-red-50 px-4 py-2.5 text-sm font-semibold text-red-800">{commercialSaveError}</div>}
         <form
@@ -3041,7 +3053,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
                 )}
               </div>
 
-              {pendingProduct && showCommercialColumns && <PurchaseOrderCommercialProductForm key={pendingProduct.id} product={pendingProduct} configuration={pendingCommercial} loading={pendingCommercialLoading} configurationError={pendingCommercialError} supplierWarning={pendingSupplierWarning} currency={form.currency} showDiscounts={showDiscountColumns} onAdd={addCommercialProduct} />}
+              {pendingProduct && showCommercialColumns && <PurchaseOrderCommercialProductForm key={pendingProduct.id} product={pendingProduct} configuration={pendingCommercial} loading={pendingCommercialLoading} configurationError={pendingCommercialError} supplierWarning={pendingSupplierWarning} currency={form.currency} showDiscounts={showDiscountColumns} supplierId={form.supplier_id} onConfigurationSaved={value => { setPendingCommercial(value); setPendingCommercialError('') }} onAdd={addCommercialProduct} />}
               {pendingProduct && !showCommercialColumns && (() => {
                 const pendingPriceVal = validatePriceDecimal(pendingUnitPrice, pendingCommercial ? 4 : 2)
                 const pendingDiscountUnitVal = pendingDiscountUnitRaw !== null ? validatePriceDecimal(pendingDiscountUnitRaw, 2) : { isValid: true, value: null, raw: '', decimals: 0, isEmpty: true }
@@ -3260,7 +3272,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
                           </td>
                           {showCommercialColumns && <>
                             <td className="px-2 py-1.5 text-center text-xs">
-                              <PurchaseCommercialPresentation unit={it.commercial_unit} factor={it.commercial_factor} />
+                              <div className="flex items-start justify-center gap-1"><PurchaseCommercialPresentation unit={it.commercial_unit} factor={it.commercial_factor} />{it.item_type === 'PRODUCT' && it.product_id && form.supplier_id && <button type="button" aria-label={`Configurar unidad de compra ${it.description}`} title="Configurar unidad de compra" onClick={() => setUnitDialogItemId(it.tempId)} className="mt-1 rounded p-1 text-[#6D625B] hover:bg-[#EFE9E1] hover:text-[#72383D]"><Settings2 className="h-4 w-4" /></button>}</div>
                               {it.commercial_resolution_error && <span className="mt-0.5 block text-[10px] font-semibold text-red-600">{it.commercial_resolution_error}</span>}
                             </td>
                             <td className="px-2 py-1.5 text-center">{it.commercial_factor ? <PurchaseCommercialQuantity description={it.description} unit={it.commercial_unit} value={it.commercial_quantity_raw ?? ''} onChange={value => updateItem(it.tempId, 'commercial_quantity_raw', value)} /> : <div className="flex h-8 items-center justify-center">—</div>}</td>

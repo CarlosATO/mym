@@ -57,7 +57,7 @@ export const TOPBAR_MODULES: TopbarNavModule[] = [
   {
     id: 'adquisiciones',
     label: 'Adquisiciones',
-    href: '/dashboard/adquisiciones',
+    href: '/dashboard/adquisiciones/ordenes-compra',
     permission: 'module.adquisiciones.view',
     matchPrefixes: ['/dashboard/adquisiciones'],
   },
