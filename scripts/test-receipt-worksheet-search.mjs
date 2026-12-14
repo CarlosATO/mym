@@ -92,7 +92,7 @@ test('M. pending-only filter uses quantity_pending without changing canonical it
 test('N. complete lines do not render split controls or enter the payload', () => {
   assert.match(worksheet, /const isComplete = Number\(item\.quantity_pending \|\| 0\) <= 0/)
   assert.match(worksheet, /!isComplete && splits\.map/)
-  assert.match(worksheet, /!isComplete && <tr className=/)
+  assert.match(worksheet, /!isComplete && primarySplit && \([\s\S]*?onClick=\{\(\) => addSplit\(item\.id\)\}[\s\S]*?title="Agregar otra partida"/)
   assert.match(worksheet, /if \(qtyPending <= 0\) continue/)
   assert.match(worksheet, /Completa/)
 })

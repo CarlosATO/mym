@@ -14,8 +14,10 @@ export default async function Page({ params }: PageProps) {
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) redirect('/login')
 
+  let companyId: string | null = null
   try {
-    await requireWmsPermission('logistica.receptions.create')
+    const auth = await requireWmsPermission('logistica.receptions.create')
+    companyId = auth.companyId
   } catch {
     return <AccessDenied />
   }
@@ -42,5 +44,5 @@ export default async function Page({ params }: PageProps) {
     ? { ...profile, roles: { name: roleName } }
     : { nombre: '', apellido: '', email: '', roles: { name: '' } }
 
-  return <ReceiptWorksheet poId={poId} profile={profileWithRole} canViewEconomics={canViewEconomics} canViewReceiptAmounts={canViewReceiptAmounts} />
+  return <ReceiptWorksheet poId={poId} companyId={companyId} profile={profileWithRole} canViewEconomics={canViewEconomics} canViewReceiptAmounts={canViewReceiptAmounts} />
 }

@@ -24,9 +24,23 @@ import {
 } from '@/lib/logistica/receipt-economics'
 import { OperationalPoPdfModal } from './operational-po-pdf-modal'
 import { ReceiptDocumentViewerModal } from './receipt-document-viewer-modal'
+import { parseReceiptQuantityDraft } from './receipt-quantity-input'
+import {
+  buildReceiptCacheScope,
+  fetchLocationsCached,
+  fetchReceiptInvoicesCached,
+  fetchWarehousesCached,
+  fetchWorksheetPoCached,
+  getCachedLocations,
+  getCachedReceiptInvoices,
+  getCachedWarehouses,
+  getCachedWorksheetPo,
+  invalidateReceiptPoCache,
+} from './receipt-cache'
 
 interface ReceiptWorksheetProps {
   poId: string
+  companyId?: string | null
   profile: { nombre: string; apellido: string; email: string; roles: { name: string } }
   canViewEconomics: boolean
   canViewReceiptAmounts: boolean
@@ -57,14 +71,51 @@ function fmtQuantity(value: number | null | undefined) {
   return Number(value).toLocaleString('es-CL', { minimumFractionDigits: 0, maximumFractionDigits: 4 })
 }
 
-export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewReceiptAmounts }: ReceiptWorksheetProps) {
+function ReceiptQuantityInput({ value, onChange, label }: { value: number; onChange: (value: number) => void; label: string }) {
+  const [draft, setDraft] = useState<string | null>(null)
+  return <input
+    type="text"
+    inputMode="decimal"
+    aria-label={label}
+    value={draft ?? String(value)}
+    onFocus={event => { setDraft(String(value)); if (value === 0) event.currentTarget.select() }}
+    onClick={event => { if (value === 0 && (draft === null || draft === '0')) event.currentTarget.select() }}
+    onBlur={() => setDraft(null)}
+    onWheel={event => event.currentTarget.blur()}
+    onKeyDown={event => { if (event.key === 'ArrowUp' || event.key === 'ArrowDown') event.preventDefault() }}
+    onChange={event => {
+      const parsed = parseReceiptQuantityDraft(event.target.value)
+      if (!parsed) return
+      setDraft(parsed.draft)
+      onChange(parsed.quantity)
+    }}
+    className={cn(
+      erpInputClass,
+      'h-7 w-20 rounded-md border-theme-accent/55 bg-theme-surface px-2 text-right text-xs font-bold tabular-nums ring-1 ring-theme-accent/20 focus:border-theme-accent focus:ring-2 focus:ring-theme-accent/30',
+    )}
+  />
+}
+
+export function ReceiptWorksheet({ poId, companyId, profile, canViewEconomics, canViewReceiptAmounts }: ReceiptWorksheetProps) {
   const router = useRouter()
-  const [poDetail, setPoDetail] = useState<any | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [locations, setLocations] = useState<Location[]>([])
-  const [warehouses, setWarehouses] = useState<ReceiptWarehouseOption[]>([])
-  const [receivingType, setReceivingType] = useState<'WAREHOUSE' | 'OFFICE'>('WAREHOUSE')
-  const [mainWarehouseId, setMainWarehouseId] = useState('')
+  const cacheScope = useMemo(
+    () => buildReceiptCacheScope({ companyId, userKey: profile.email, canViewEconomics, canViewReceiptAmounts }),
+    [companyId, profile.email, canViewEconomics, canViewReceiptAmounts],
+  )
+  const warmPoDetail = useMemo(() => getCachedWorksheetPo<any>(cacheScope, poId), [cacheScope, poId])
+  const warmLocations = useMemo(() => getCachedLocations(cacheScope), [cacheScope])
+  const warmWarehouses = useMemo(() => getCachedWarehouses(cacheScope), [cacheScope])
+  const warmInvoices = useMemo(() => getCachedReceiptInvoices(cacheScope, poId), [cacheScope, poId])
+  const hasAllWarm = Boolean(warmPoDetail && warmLocations && warmWarehouses)
+
+  const [poDetail, setPoDetail] = useState<any | null>(() => warmPoDetail)
+  const [loading, setLoading] = useState(() => !hasAllWarm)
+  const [locations, setLocations] = useState<Location[]>(() => warmLocations ?? [])
+  const [warehouses, setWarehouses] = useState<ReceiptWarehouseOption[]>(() => warmWarehouses ?? [])
+  const [receivingType, setReceivingType] = useState<'WAREHOUSE' | 'OFFICE'>(() =>
+    warmPoDetail?.po?.po_type === 'SERVICIOS' ? 'OFFICE' : 'WAREHOUSE',
+  )
+  const [mainWarehouseId, setMainWarehouseId] = useState(() => warmPoDetail?.po?.warehouse_id || '')
   const [generalNotes, setGeneralNotes] = useState('')
   
   // Document metadata state
@@ -88,14 +139,16 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
 
   const [saving, setSaving] = useState(false)
   const [showOperationalPdf, setShowOperationalPdf] = useState(false)
-  const [registeredInvoices, setRegisteredInvoices] = useState<ReceiptInvoiceSummary[]>([])
-  const [registeredInvoicesLoading, setRegisteredInvoicesLoading] = useState(true)
+  const [registeredInvoices, setRegisteredInvoices] = useState<ReceiptInvoiceSummary[]>(() => warmInvoices ?? [])
+  const [registeredInvoicesLoading, setRegisteredInvoicesLoading] = useState(() => warmInvoices == null)
   const [registeredInvoicesError, setRegisteredInvoicesError] = useState<string | null>(null)
   const [invoiceToView, setInvoiceToView] = useState<ReceiptInvoiceSummary | null>(null)
   const [selectedInvoiceId, setSelectedInvoiceId] = useState<string | null>(null)
 
   // itemInputs state maps itemId -> Array of ItemSplit
   const [itemInputs, setItemInputs] = useState<Record<string, ItemSplit[]>>({})
+  const initializedPoRef = useRef<string | null>(null)
+  const [openNotesSplitId, setOpenNotesSplitId] = useState<string | null>(null)
   const [receiptSearchQuery, setReceiptSearchQuery] = useState('')
   const [receiptLineFilter, setReceiptLineFilter] = useState<'ALL' | 'PENDING'>('ALL')
 
@@ -160,78 +213,115 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
   }
 
   useEffect(() => {
+    let active = true
+    if (hasAllWarm && warmPoDetail && initializedPoRef.current !== poId) {
+      initializedPoRef.current = poId
+      const poWarehouse = warmPoDetail.po.warehouse_id || ''
+      const initialInputs: Record<string, ItemSplit[]> = {}
+      warmPoDetail.items.forEach((item: any) => {
+        const itemWh = item.warehouse_id || poWarehouse
+        const whLocs = (warmLocations ?? []).filter(l => l.warehouse_id === itemWh)
+        const defaultLocId = whLocs.length > 0 ? whLocs[0].id : ''
+        initialInputs[item.id] = [
+          {
+            id: `split-${Date.now()}-${Math.random()}`,
+            quantity: 0,
+            condition: 'CONFORME',
+            location_id: defaultLocId,
+            lot_number: '',
+            expiration_date: '',
+            notes: '',
+          },
+        ]
+      })
+      setItemInputs(initialInputs)
+    }
     async function loadData() {
+      const start = performance.now()
       try {
-        setLoading(true)
-        const [detail, locsRes, warehouseOptions] = await Promise.all([
-          getPurchaseOrderForReceipt(poId),
-          getLocations({ pageSize: 10000 }),
-          getActiveReceiptWarehouses(),
+        if (!hasAllWarm) setLoading(true)
+        const [detail, activeLocations, warehouseOptions] = await Promise.all([
+          fetchWorksheetPoCached(cacheScope, poId, () => getPurchaseOrderForReceipt(poId), hasAllWarm),
+          fetchLocationsCached(cacheScope, async () => {
+            const locsRes = await getLocations({ pageSize: 10000 })
+            return locsRes.data.filter(l => l.is_active)
+          }),
+          fetchWarehousesCached(cacheScope, getActiveReceiptWarehouses),
         ])
 
+        if (!active) return
         if (!detail) {
           toast.error('No se pudo cargar la información de la Orden de Compra.')
-          router.push('/dashboard/logistica')
+          router.push('/dashboard/logistica?tab=movimientos&action=recepciones')
           return
         }
 
+        // Background refresh updates canonical PO balances without overwriting user-entered inputs
         setPoDetail(detail)
-        const activeLocations = locsRes.data.filter(l => l.is_active)
         setLocations(activeLocations)
         setWarehouses(warehouseOptions)
-        
-        // Set default receiving warehouse
-        const poWarehouse = detail.po.warehouse_id || ''
-        setMainWarehouseId(poWarehouse)
 
-        // Initialize inputs with one split per line item
-        const initialInputs: Record<string, ItemSplit[]> = {}
-        detail.items.forEach((item: any) => {
-          const itemWh = item.warehouse_id || poWarehouse
-          const whLocs = activeLocations.filter(l => l.warehouse_id === itemWh)
-          const defaultLocId = whLocs.length > 0 ? whLocs[0].id : ''
+        if (initializedPoRef.current !== poId) {
+          initializedPoRef.current = poId
+          const poWarehouse = detail.po.warehouse_id || ''
+          setMainWarehouseId(poWarehouse)
+          const initialInputs: Record<string, ItemSplit[]> = {}
+          detail.items.forEach((item: any) => {
+            const itemWh = item.warehouse_id || poWarehouse
+            const whLocs = activeLocations.filter(l => l.warehouse_id === itemWh)
+            const defaultLocId = whLocs.length > 0 ? whLocs[0].id : ''
 
-          initialInputs[item.id] = [
-            {
-              id: `split-${Date.now()}-${Math.random()}`,
-              quantity: 0,
-              condition: 'CONFORME',
-              location_id: defaultLocId,
-              lot_number: '',
-              expiration_date: '',
-              notes: ''
-            }
-          ]
-        })
-        setItemInputs(initialInputs)
-        setReceivingType(detail.po.po_type === 'SERVICIOS' ? 'OFFICE' : 'WAREHOUSE')
+            initialInputs[item.id] = [
+              {
+                id: `split-${Date.now()}-${Math.random()}`,
+                quantity: 0,
+                condition: 'CONFORME',
+                location_id: defaultLocId,
+                lot_number: '',
+                expiration_date: '',
+                notes: ''
+              }
+            ]
+          })
+          setItemInputs(initialInputs)
+          setReceivingType(detail.po.po_type === 'SERVICIOS' ? 'OFFICE' : 'WAREHOUSE')
+        }
+        if (process.env.NODE_ENV === 'development') {
+          console.log(`openReceiptWorksheet:${poId}`, Math.round(performance.now() - start), 'ms', { warm: hasAllWarm })
+        }
       } catch (err) {
         console.error('Error loading PO for receipt:', err)
-        toast.error('Ocurrió un error al cargar los datos.')
+        if (!hasAllWarm) toast.error('Ocurrió un error al cargar los datos.')
       } finally {
-        setLoading(false)
+        if (active) setLoading(false)
       }
     }
     loadData()
-  }, [poId, router])
+    return () => { active = false }
+  }, [poId, router, cacheScope, hasAllWarm, warmPoDetail, warmLocations])
 
   useEffect(() => {
     let active = true
-    setRegisteredInvoices([])
-    setRegisteredInvoicesError(null)
-    setRegisteredInvoicesLoading(true)
-    setSelectedInvoiceId(null)
-    void getPurchaseOrderReceiptInvoices(poId).then(invoices => {
+    const hasWarm = warmInvoices != null
+    if (!hasWarm) {
+      setRegisteredInvoices([])
+      setRegisteredInvoicesError(null)
+      setRegisteredInvoicesLoading(true)
+      setSelectedInvoiceId(null)
+    }
+    void fetchReceiptInvoicesCached(cacheScope, poId, () => getPurchaseOrderReceiptInvoices(poId), hasWarm).then(invoices => {
       if (!active) return
       setRegisteredInvoices(invoices)
       setRegisteredInvoicesLoading(false)
     }).catch(error => {
       if (!active) return
-      setRegisteredInvoicesError(error instanceof Error ? error.message : 'No se pudieron cargar las facturas anteriores.')
+      if (!hasWarm) {
+        setRegisteredInvoicesError(error instanceof Error ? error.message : 'No se pudieron cargar las facturas anteriores.')
+      }
       setRegisteredInvoicesLoading(false)
     })
     return () => { active = false }
-  }, [poId])
+  }, [poId, cacheScope, warmInvoices])
 
   function toggleInvoiceFilter(invoiceId: string) {
     setSelectedInvoiceId(current => current === invoiceId ? null : invoiceId)
@@ -605,6 +695,8 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
         toast.success(`Recepción ${res.receipt_number} registrada en PetGroup. Sincronización BSale pendiente.`)
       }
       
+      invalidateReceiptPoCache(poDetail.po.id)
+
       sessionStorage.setItem('mym_receipt_success', JSON.stringify({
         poId: poDetail.po.id,
         receiptNumber: res.receipt_number,
@@ -653,42 +745,42 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
           : 'Totales calculados según las cantidades recibidas.'
 
   return (
-    <div className="w-full max-w-7xl mx-auto space-y-3 px-3 py-2 animate-in fade-in duration-200">
+    <div className="-mx-4 -my-4 w-[calc(100%+2rem)] space-y-1.5 px-3 pb-2 animate-in fade-in duration-200 md:-mx-6 md:-my-5 md:w-[calc(100%+3rem)] md:px-4">
       {/* Top action header bar */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 pb-2 border-b border-theme-border/60">
-        <div className="flex items-center gap-3">
+      <div className="sticky top-12 z-30 flex flex-col justify-between gap-2 border-b border-theme-border bg-theme-bg py-1.5 md:h-12 md:flex-row md:items-center">
+        <div className="flex items-center gap-2.5">
           <button
             type="button"
             onClick={() => setShowOperationalPdf(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-theme-border bg-theme-surface px-3 py-2 text-[11px] font-semibold text-theme-text transition-all hover:bg-theme-text/5"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-theme-border bg-theme-surface px-2.5 py-1.5 text-[11px] font-semibold text-theme-text transition-all hover:bg-theme-text/5"
           >
             <LucideIcons.FileText className="h-3.5 w-3.5 text-theme-accent" /> Ver PDF OC
           </button>
           <button 
-            onClick={() => router.push('/dashboard/logistica')}
-            className="p-2 rounded-lg border border-theme-border bg-theme-surface hover:bg-theme-text/5 text-theme-text transition-colors"
+            onClick={() => router.push('/dashboard/logistica?tab=movimientos&action=recepciones')}
+            className="p-1.5 rounded-lg border border-theme-border bg-theme-surface hover:bg-theme-text/5 text-theme-text transition-colors"
             title="Volver a recepciones"
           >
             <LucideIcons.ArrowLeft className="w-4 h-4 text-theme-accent" />
           </button>
           <div>
-            <h1 className="text-lg font-bold text-theme-text flex flex-wrap items-center gap-2">
+            <h1 className="text-base font-bold text-theme-text flex flex-wrap items-center gap-2 leading-tight">
               <span>Registrar Recepción</span>
               <span className="text-theme-accent">{poDetail.po.correlative}</span>
               {isCommercialOrder && (
-                <span className="rounded border border-theme-accent/30 bg-theme-accent/10 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-theme-accent">
+                <span className="rounded border border-theme-accent/30 bg-theme-accent/10 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-theme-accent">
                   OC Comercial
                 </span>
               )}
             </h1>
-            <p className="text-[11px] text-theme-text-muted">Responsable: {profile.nombre} {profile.apellido}</p>
+            <p className="text-[11px] text-theme-text-muted leading-tight">Responsable: {profile.nombre} {profile.apellido}</p>
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2">
           <button 
-            onClick={() => router.push('/dashboard/logistica')}
-            className="px-3 py-2 rounded-lg border border-theme-border bg-theme-surface hover:bg-theme-text/5 text-[11px] font-semibold text-theme-text transition-all"
+            onClick={() => router.push('/dashboard/logistica?tab=movimientos&action=recepciones')}
+            className="px-3 py-1.5 rounded-lg border border-theme-border bg-theme-surface hover:bg-theme-text/5 text-[11px] font-semibold text-theme-text transition-all"
           >
             Cancelar
           </button>
@@ -696,7 +788,7 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
             onClick={handleSaveReceipt} 
             disabled={saving || confirmedSnapshotMissing || hasPendingOverflow}
             title={hasPendingOverflow ? 'Corrija las cantidades aceptadas que superan el saldo pendiente antes de registrar' : undefined}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-theme-accent hover:bg-theme-accent-hover text-white text-[11px] font-bold transition-all shadow-md shadow-theme-accent/20 disabled:opacity-50"
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-theme-accent hover:bg-theme-accent-hover text-white text-[11px] font-bold transition-all shadow-md shadow-theme-accent/20 disabled:opacity-50"
           >
             {saving ? (
               <LucideIcons.Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -709,29 +801,29 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
       </div>
 
       {/* Rules and banner instruction alert */}
-      <div className="px-3 py-2 rounded-lg border border-emerald-500/20 bg-emerald-500/5 text-[11px] text-theme-text flex items-center gap-2">
-        <LucideIcons.Info className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
-        <p className="text-theme-text-muted">{operationalHelp}</p>
+      <div className="px-2.5 py-1.5 rounded-lg border border-emerald-500/20 bg-emerald-500/5 text-[11px] text-theme-text flex items-center gap-2">
+        <LucideIcons.Info className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+        <p className="text-theme-text-muted leading-tight">{operationalHelp}</p>
       </div>
 
       {confirmedSnapshotMissing && (
-        <div role="alert" className="px-3 py-2 rounded-lg border border-red-500/30 bg-red-500/10 text-[11px] text-red-700 dark:text-red-300 flex items-center gap-2">
+        <div role="alert" className="px-3 py-1.5 rounded-lg border border-red-500/30 bg-red-500/10 text-[11px] text-red-700 dark:text-red-300 flex items-center gap-2">
           <LucideIcons.AlertTriangle className="w-4 h-4 shrink-0" />
           <p className="font-semibold">Falta el snapshot comercial confirmado (CONFIRMED) de esta orden; no se puede registrar recepción.</p>
         </div>
       )}
 
       {/* Metadata layout grid: Supplier and documents */}
-      <div className="grid grid-cols-1 items-start gap-3 lg:items-stretch lg:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)]">
+      <div className="grid grid-cols-1 items-start gap-2 lg:items-stretch lg:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)]">
         
         {/* Left side: Supplier / PO info */}
-        <div className="rounded-xl border border-theme-border bg-theme-surface/50 p-3 text-xs">
-            <h3 className="font-bold text-theme-text uppercase tracking-wider text-[10px] border-b border-theme-border/60 pb-1.5 flex items-center gap-1.5">
+        <div className="rounded-xl border border-theme-border bg-theme-surface/50 p-2.5 text-xs">
+            <h3 className="font-bold text-theme-text uppercase tracking-wider text-[10px] border-b border-theme-border/60 pb-1 flex items-center gap-1.5">
             <LucideIcons.FileText className="w-3.5 h-3.5 text-theme-accent" />
             Información del Proveedor
           </h3>
           
-          <div className="space-y-1.5 pt-2">
+          <div className="grid grid-cols-2 items-start gap-x-3 gap-y-1 pt-1.5 xl:grid-cols-3">
             <div>
               <span className="text-theme-text-muted uppercase tracking-wider text-[9px] font-semibold">Proveedor</span>
               <p className="mt-0.5 break-words text-sm font-bold text-theme-text" title={poDetail.po.supplier_name}>{poDetail.po.supplier_name}</p>
@@ -739,13 +831,13 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
             </div>
             
             {poDetail.po.supplier_address && !isServiceOnly && (
-              <div className="border-t border-theme-border/40 pt-1.5">
+              <div>
                 <span className="text-theme-text-muted uppercase tracking-wider text-[9px] font-semibold">Dirección</span>
                 <p className="mt-0.5 break-words font-medium text-theme-text" title={poDetail.po.supplier_address}>{poDetail.po.supplier_address}</p>
               </div>
             )}
 
-            <div className="grid grid-cols-1 gap-x-3 gap-y-1.5 border-t border-theme-border/40 pt-1.5 sm:grid-cols-2">
+            <div className="grid grid-cols-2 gap-x-3 gap-y-1.5">
               <div>
                 <span className="text-theme-text-muted uppercase tracking-wider text-[9px] font-semibold">Contacto</span>
                 <p className="mt-0.5 break-words font-medium text-theme-text" title={poDetail.po.supplier_contact || undefined}>{poDetail.po.supplier_contact || 'No registra'}</p>
@@ -756,12 +848,12 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
               </div>
             </div>
 
-            {!isServiceOnly && <div className="border-t border-theme-border/40 pt-1.5">
+            {!isServiceOnly && <div>
               <span className="text-theme-text-muted uppercase tracking-wider text-[9px] font-semibold">Bodega Destino Original</span>
               <p className="mt-0.5 break-words font-semibold text-theme-text" title={poDetail.po.warehouse_name || undefined}>{poDetail.po.warehouse_name || 'Sin bodega predeterminada'}</p>
             </div>}
 
-            <div className={cn('grid gap-2 border-t border-theme-border/40 pt-1.5', isServiceOnly ? 'grid-cols-1' : 'grid-cols-2')}>
+            <div className={cn('grid gap-2', isServiceOnly ? 'grid-cols-1' : 'col-span-2 grid-cols-2')}>
               <div className="flex flex-col justify-end">
                 <div className="flex items-end justify-between mb-1 gap-1">
                   <span className="text-theme-text-muted uppercase tracking-wider text-[9px] font-semibold leading-tight">Tipo Recepción</span>
@@ -799,15 +891,15 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
           </div>
         </div>
 
-        <div className="min-w-0 space-y-3">
+        <div className="min-w-0 space-y-2">
         {/* Center/Right side: Documents and evidence */}
-        <div className="h-fit rounded-xl border border-theme-border bg-theme-surface/50 p-3 text-xs">
-          <h3 className="font-bold text-theme-text uppercase tracking-wider text-[10px] border-b border-theme-border/60 pb-1.5 flex items-center gap-1.5">
+        <div className="h-fit rounded-xl border border-theme-border bg-theme-surface/50 p-2.5 text-xs">
+          <h3 className="font-bold text-theme-text uppercase tracking-wider text-[10px] border-b border-theme-border/60 pb-1 flex items-center gap-1.5">
             <LucideIcons.UploadCloud className="w-3.5 h-3.5 text-theme-accent" />
             Documento de Respaldo y Evidencia
           </h3>
 
-          <div className="grid grid-cols-1 gap-2 pt-2 md:grid-cols-3">
+          <div className="grid grid-cols-1 gap-2 pt-1.5 sm:grid-cols-2 xl:grid-cols-5">
             <div>
               <label className="block text-[10px] font-bold text-theme-text-muted uppercase mb-1">Tipo Documento</label>
               <select
@@ -840,9 +932,6 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
                 className={cn(erpInputClass, 'w-full h-8 px-3 text-xs')}
               />
             </div>
-          </div>
-
-          <div className="grid grid-cols-1 gap-2 pt-1.5 md:grid-cols-2">
             <div>
               <label className="block text-[10px] font-bold text-theme-text-muted uppercase mb-1">Archivo Adjunto (PDF / Imagen)</label>
               
@@ -865,7 +954,7 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
                 </div>
               ) : (
                 <label className={cn(
-                   "flex min-h-12 flex-col items-center justify-center rounded-lg border border-dashed border-theme-border bg-theme-surface p-2 hover:bg-theme-text/5 cursor-pointer transition-all",
+                   "flex min-h-8 items-center justify-center gap-2 rounded-lg border border-dashed border-theme-border bg-theme-surface px-2 hover:bg-theme-text/5 cursor-pointer transition-all",
                   uploadingFile && "opacity-60 pointer-events-none"
                 )}>
                   {uploadingFile ? (
@@ -992,21 +1081,6 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
         </div>
       </div>
 
-      {/* General observation comments */}
-      <div className="space-y-1">
-        <label className="text-xs font-bold text-theme-text uppercase tracking-wider flex items-center gap-1.5">
-          <LucideIcons.AlignLeft className="w-3.5 h-3.5 text-theme-accent" />
-          Observaciones Generales de la Recepción
-        </label>
-        <textarea 
-          value={generalNotes}
-          onChange={e => setGeneralNotes(e.target.value)}
-          rows={1}
-          placeholder={isServiceOnly ? 'Observación administrativa (opcional)...' : 'Observaciones generales (opcional)...'}
-          className={cn(erpInputClass, 'w-full h-8 rounded-lg px-3 py-1.5 text-xs resize-none')}
-        />
-      </div>
-
       {/* Continuous ERP Tabular Grid for receipt lines */}
       <div className="space-y-2">
           <div className="flex items-center justify-between border-b border-theme-border/60 pb-1.5">
@@ -1048,7 +1122,7 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
         )}
 
         {/* Client-side search and visual line filter */}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="z-20 flex flex-wrap items-center gap-2 border-b border-theme-border/60 bg-theme-bg py-1.5 md:sticky md:top-24 md:h-11">
           <div className="relative w-full max-w-xs">
             <LucideIcons.Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-theme-text-muted pointer-events-none" />
             <input
@@ -1106,38 +1180,58 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
           </span>
         </div>
 
-        {/* Unified Table Container */}
-        <div className="rounded-2xl border border-theme-border bg-theme-surface shadow-sm overflow-hidden">
-          <div className="overflow-x-auto">
+        {/* Unified Table Container (no overflow-hidden/overflow-x-auto wrapper so thead sticks to viewport) */}
+        <div className="rounded-xl border border-theme-border bg-theme-surface shadow-sm">
+          <div>
             <table className="w-full text-xs text-left border-collapse">
               <thead>
-                <tr className="border-b border-theme-border bg-theme-text/[0.03] text-theme-text-muted font-bold text-[10px] uppercase tracking-wider">
-                  <th className="py-3 px-4 w-12 text-center">#</th>
-                  <th className="py-3 px-4 w-28">SKU</th>
-                  <th className="py-3 px-4 min-w-[200px]">Descripción</th>
-                   <th className="py-3 px-4 text-right w-20">Solicitado Total OC</th>
-                   <th
-                     className="py-3 px-4 text-right w-24"
-                     title={selectedInvoice ? `Cantidad recibida en la recepción asociada a la factura ${selectedInvoice.document_number || 'seleccionada'}` : 'Cantidad acumulada recibida en la OC'}
-                   >
-                      {(selectedInvoice?.receipt_document_count ?? 0) > 1
-                        ? 'Recibido en recepción asociada'
-                        : selectedInvoice
-                        ? `Recibido FA ${selectedInvoice.document_number || 'seleccionada'}`
-                        : 'Ya recibido (acumulado)'}
+                <tr className="border-b border-theme-border bg-theme-surface text-theme-text-muted font-bold text-[10px] uppercase tracking-wider whitespace-nowrap">
+                  <th className="py-2 px-2.5 w-24 bg-theme-surface border-b border-theme-border md:sticky md:top-[140px] md:z-10">SKU</th>
+                  <th className="py-2 px-2.5 min-w-[210px] bg-theme-surface border-b border-theme-border md:sticky md:top-[140px] md:z-10">Descripción</th>
+                  <th className="py-2 px-2 text-right w-20 bg-theme-surface border-b border-theme-border md:sticky md:top-[140px] md:z-10">Solicitado</th>
+                  <th
+                    className="py-2 px-2 text-right w-20 bg-theme-surface border-b border-theme-border md:sticky md:top-[140px] md:z-10"
+                    title={selectedInvoice ? `Cantidad recibida en la recepción asociada a la factura ${selectedInvoice.document_number || 'seleccionada'}` : 'Cantidad acumulada recibida en la OC'}
+                  >
+                    {(selectedInvoice?.receipt_document_count ?? 0) > 1
+                      ? 'Rec. asoc.'
+                      : selectedInvoice
+                        ? `Rec. FA ${selectedInvoice.document_number || ''}`
+                        : 'Rec. acum.'}
+                  </th>
+                  <th className="py-2 px-2 text-right w-24 text-theme-accent bg-theme-surface border-b-2 border-b-theme-accent md:sticky md:top-[140px] md:z-10">Rec. actual</th>
+                  <th className="py-2 px-2 w-28 bg-theme-surface border-b border-theme-border md:sticky md:top-[140px] md:z-10">Condición</th>
+                  <th className="py-2 px-2 w-32 bg-theme-surface border-b border-theme-border md:sticky md:top-[140px] md:z-10">Ubicación</th>
+                  <th className="py-2 px-2 w-24 bg-theme-surface border-b border-theme-border md:sticky md:top-[140px] md:z-10">Lote</th>
+                  <th className="py-2 px-2 w-32 bg-theme-surface border-b border-theme-border md:sticky md:top-[140px] md:z-10">Vencimiento</th>
+                  {canViewEconomics && (
+                    <th className="py-2 px-2 text-right w-24 bg-theme-surface border-b border-theme-border md:sticky md:top-[140px] md:z-10" title="Precio unitario neto">
+                      {isCommercialOrder ? 'P. Comercial' : 'P. Unitario'}
                     </th>
-                   <th className="py-3 px-4 text-right w-20">Pendiente OC</th>
-                   <th className="py-3 px-4 text-right w-28 text-theme-accent">Rec. Actual</th>
-                   {canViewEconomics && <th className="py-3 px-4 text-right w-28">{isCommercialOrder ? 'P. Comercial' : 'P. Unitario'}</th>}
-                    {canViewEconomics && <th className="py-3 px-4 text-right w-32 font-bold text-theme-text">{selectedInvoice ? 'Monto FA c/IVA' : 'Monto Rec.'}</th>}
-                   <th className="py-3 px-4 text-right w-32">Facturas</th>
+                  )}
+                  {canViewEconomics && (
+                    <th className="py-2 px-2 text-right w-24 bg-theme-surface border-b border-theme-border md:sticky md:top-[140px] md:z-10">Monto Rec. Neto</th>
+                  )}
+                  {canViewEconomics && (
+                    <th className="py-2 px-2 text-right w-28 font-bold text-theme-text bg-theme-surface border-b border-theme-border md:sticky md:top-[140px] md:z-10">
+                      {selectedInvoice ? 'Monto FA c/IVA' : 'Total Rec. c/IVA'}
+                    </th>
+                  )}
+                  <th
+                    className="py-2 px-2 text-right w-28 bg-theme-surface border-b border-theme-border md:sticky md:top-[140px] md:z-10"
+                    title="Documentos asociados a la línea"
+                  >
+                    Documentos asociados
+                  </th>
+                  <th className="py-2 px-2 text-center w-16 bg-theme-surface border-b border-theme-border md:sticky md:top-[140px] md:z-10" aria-label="Acciones">+</th>
                 </tr>
               </thead>
               <tbody>
                 {visibleReceiptItems.map(({ item, originalIndex }) => {
                   const splits = itemInputs[item.id] || []
-                  
-                  // Calculate quantity accumulations
+                  const primarySplit = splits[0]
+                  const colCount = canViewEconomics ? 14 : 11
+
                   let sumQty = 0
                   let sumActualRec = 0
                   splits.forEach(s => {
@@ -1147,63 +1241,71 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
                     }
                   })
 
-                    const price = canViewEconomics ? Number(item.unit_price || 0) : 0
-                    const commercialUnitPrice = canViewEconomics && item.commercial_unit_price_snapshot != null
-                      ? Number(item.commercial_unit_price_snapshot)
-                      : null
-                    const linePreview = canViewEconomics
-                      ? calculateWorksheetLinePreview(item, splits, isCommercialOrder)
-                      : null
-                    const actualMonto = linePreview?.grossAmount ?? 0
-                    const netUnitCost = linePreview?.netUnitCost ?? 0
-                    const isCommercialProduct = isCommercialOrder && item.item_type === 'PRODUCT' && item.purchase_unit_factor_snapshot != null
-                    const commercialUnitLabel = item.purchase_unit_snapshot || 'UNIDAD'
-                    const commercialFactor = item.purchase_unit_factor_snapshot != null ? Number(item.purchase_unit_factor_snapshot) : null
-                    const confirmedCommercialQty = item.commercial_quantity != null
-                      ? Number(item.commercial_quantity)
-                      : (commercialFactor && commercialFactor > 0 ? Number(item.quantity || 0) / commercialFactor : null)
-                    const accountedBefore = Number(item.accounted_quantity_before ?? item.quantity_received ?? 0)
-                    const confirmedLineNet = canViewEconomics && item.confirmed_commercial_economics
-                      ? roundCurrencyCents(Number(item.confirmed_commercial_economics.commercialGrossAmount || 0) - Number(item.confirmed_commercial_economics.discountAmount || 0))
-                      : null
-                    const exceedsPending = sumQty > Number(item.quantity_pending)
-                    const isComplete = Number(item.quantity_pending || 0) <= 0
-                    const invoiceNumbers = invoiceNumbersByItemId.get(item.id) ?? []
-                    const historicalReceivedQuantity = selectedInvoice
-                      ? selectedInvoice.received_quantities[item.id] ?? 0
-                      : accountedBefore
-                    const historicalReceivedAmount = selectedInvoice
-                      ? selectedInvoice.received_amounts?.[item.id]
-                      : null
+                  const price = canViewEconomics ? Number(item.unit_price || 0) : 0
+                  const commercialUnitPrice = canViewEconomics && item.commercial_unit_price_snapshot != null
+                    ? Number(item.commercial_unit_price_snapshot)
+                    : null
+                  const linePreview = canViewEconomics
+                    ? calculateWorksheetLinePreview(item, splits, isCommercialOrder)
+                    : null
+                  const actualNeto = linePreview?.netAmount ?? 0
+                  const actualMonto = linePreview?.grossAmount ?? 0
+                  const netUnitCost = linePreview?.netUnitCost ?? 0
+                  const isCommercialProduct = isCommercialOrder && item.item_type === 'PRODUCT' && item.purchase_unit_factor_snapshot != null
+                  const commercialUnitLabel = item.purchase_unit_snapshot || 'UNIDAD'
+                  const commercialFactor = item.purchase_unit_factor_snapshot != null ? Number(item.purchase_unit_factor_snapshot) : null
+                  const confirmedCommercialQty = item.commercial_quantity != null
+                    ? Number(item.commercial_quantity)
+                    : (commercialFactor && commercialFactor > 0 ? Number(item.quantity || 0) / commercialFactor : null)
+                  const accountedBefore = Number(item.accounted_quantity_before ?? item.quantity_received ?? 0)
+                  const confirmedLineNet = canViewEconomics && item.confirmed_commercial_economics
+                    ? roundCurrencyCents(Number(item.confirmed_commercial_economics.commercialGrossAmount || 0) - Number(item.confirmed_commercial_economics.discountAmount || 0))
+                    : null
+                  const exceedsPending = sumQty > Number(item.quantity_pending)
+                  const isComplete = Number(item.quantity_pending || 0) <= 0
+                  const invoiceNumbers = invoiceNumbersByItemId.get(item.id) ?? []
+                  const historicalReceivedQuantity = selectedInvoice
+                    ? selectedInvoice.received_quantities[item.id] ?? 0
+                    : accountedBefore
+                  const historicalReceivedAmount = selectedInvoice
+                    ? selectedInvoice.received_amounts?.[item.id]
+                    : null
 
-                    const itemWh = item.warehouse_id || mainWarehouseId
-                    const whLocs = locations.filter(l => l.warehouse_id === itemWh)
+                  const itemWh = item.warehouse_id || mainWarehouseId
+                  const whLocs = locations.filter(l => l.warehouse_id === itemWh)
+                  const primaryRequiresLocation = Boolean(
+                    primarySplit && receivingType === 'WAREHOUSE' && item.item_type === 'PRODUCT' && countsAsReceived(primarySplit.condition)
+                  )
 
-                    if (item.item_type === 'SERVICE') {
-                      const split = splits[0]
-                      return (
-                        <tr key={item.id} className={cn(
-                          'border-b border-theme-border transition-colors',
-                          isComplete ? 'bg-emerald-500/[0.06]' : 'bg-theme-text/[0.02] hover:bg-theme-text/[0.04]',
-                          exceedsPending && 'bg-red-500/[0.02]'
+                  if (item.item_type === 'SERVICE') {
+                    const split = primarySplit
+                    const hasNote = Boolean(split?.notes?.trim())
+                    const noteOpen = Boolean(split && openNotesSplitId === split.id)
+                    return (
+                      <Fragment key={item.id}>
+                        <tr className={cn(
+                          'border-b border-theme-border/80 transition-colors align-middle',
+                          isComplete ? 'bg-emerald-500/[0.06]' : 'bg-theme-surface hover:bg-theme-text/[0.03]',
+                          exceedsPending && 'bg-red-500/[0.04]'
                         )}>
-                          <td className="py-1.5 px-2 text-center font-bold text-theme-text">{originalIndex + 1}</td>
-                          <td className="py-1.5 px-2 text-theme-text-muted">—</td>
-                          <td className="py-1.5 px-2 min-w-[240px]">
-                            <div className="flex items-center gap-2">
-                              <p className="font-semibold text-theme-text text-xs leading-tight">{item.product_description}</p>
+                          <td className="py-1.5 px-2.5 font-mono text-[11px] text-theme-text-muted whitespace-nowrap">
+                            <span className="text-[9px] text-theme-text-muted/60 mr-1">#{originalIndex + 1}</span>—
+                          </td>
+                          <td className="py-1.5 px-2.5 min-w-[210px]">
+                            <div className="flex items-center gap-1.5">
+                              <p className="font-semibold text-theme-text text-xs leading-snug">{item.product_description}</p>
                               {isCommercialOrder && <span className="shrink-0 rounded border border-theme-border bg-theme-text/[0.04] px-1.5 py-0.5 text-[9px] font-semibold text-theme-text-muted">Servicio</span>}
                               {isComplete && <span className="shrink-0 rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-bold text-emerald-700 dark:text-emerald-400">Completa</span>}
+                              {!isComplete && accountedBefore > 0 && <span className="shrink-0 rounded border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 text-[9px] font-bold text-amber-700 dark:text-amber-400">Parcial</span>}
                             </div>
                             {canViewEconomics && (
                               isCommercialOrder ? (
-                                <p className="mt-0.5 text-[10px] text-theme-text-muted">
+                                <p className="mt-0.5 text-[10px] leading-tight text-theme-text-muted">
                                   {discountLabel(item)}
-                                  {confirmedLineNet != null ? ` · Neto confirmado: ${formatReceiptMoney(confirmedLineNet, { alwaysShowCents: true })}` : ''}
-                                  {!exceedsPending && sumActualRec > 0 && linePreview ? ` · Neto rec.: ${formatReceiptMoney(linePreview.netAmount, { alwaysShowCents: true })} · IVA rec.: ${formatReceiptMoney(linePreview.taxAmount, { alwaysShowCents: true })}` : ''}
+                                  {confirmedLineNet != null ? ` · Neto OC: ${formatReceiptMoney(confirmedLineNet, { alwaysShowCents: true })}` : ''}
                                 </p>
                               ) : (
-                                <p className="mt-0.5 text-[10px] text-theme-text-muted">{discountLabel(item)} · Costo neto/un.: {fmtCurrency(netUnitCost)}</p>
+                                <p className="mt-0.5 text-[10px] leading-tight text-theme-text-muted">{discountLabel(item)} · Costo neto/un.: {fmtCurrency(netUnitCost)}</p>
                               )
                             )}
                             {exceedsPending && (
@@ -1212,374 +1314,600 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
                                 Suma ({sumQty}) supera pendiente ({item.quantity_pending})
                               </p>
                             )}
-                            {!isComplete && <div className="flex items-center gap-2 mt-1">
+                          </td>
+                          <td className="py-1.5 px-2 text-right tabular-nums">
+                            <div className="font-semibold text-theme-text">{item.quantity}</div>
+                            <div className="text-[10px] font-medium text-theme-accent">Pend: {item.quantity_pending}</div>
+                          </td>
+                          <td className="py-1.5 px-2 text-right font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                            {historicalReceivedQuantity}
+                          </td>
+                          <td className="py-1.5 px-2 text-right bg-theme-accent/[0.05]">
+                            {isComplete
+                              ? <span className="font-bold text-theme-text-muted tabular-nums">0</span>
+                              : split && <ReceiptQuantityInput value={split.quantity} label={`Cantidad a recepcionar ${item.product_description}`} onChange={value => updateSplitField(item.id, split.id, 'quantity', value)} />}
+                          </td>
+                          <td className="py-1.5 px-2">
+                            {isComplete ? <span className="text-theme-text-muted">—</span> : split && (
                               <select
-                                value={split?.condition || 'CONFORME'}
-                                onChange={e => split && updateSplitField(item.id, split.id, 'condition', e.target.value)}
-                                className={cn(erpSelectClass, 'h-6 rounded px-1.5 text-[10px] font-bold')}
+                                aria-label={`Condición ${item.product_description}`}
+                                value={split.condition}
+                                onChange={e => updateSplitField(item.id, split.id, 'condition', e.target.value)}
+                                className={cn(erpSelectClass, 'h-7 w-full rounded px-1.5 text-[11px] font-semibold')}
                               >
                                 <option value="CONFORME">Conforme</option>
                                 <option value="DANADO">Dañado</option>
                                 <option value="RECHAZADO">Rechazado</option>
                                 <option value="FALTANTE">Faltante</option>
                               </select>
-                              <input
-                                type="text"
-                                value={split?.notes || ''}
-                                onChange={e => split && updateSplitField(item.id, split.id, 'notes', e.target.value)}
-                                placeholder="Observación"
-                                className={cn(erpInputClass, 'h-6 min-w-0 flex-1 rounded px-2 text-[10px]')}
-                              />
-                            </div>}
-                          </td>
-                          <td className="py-1.5 px-2 text-right text-theme-text font-semibold">{item.quantity}</td>
-                           <td className="py-1.5 px-2 text-right text-emerald-600 dark:text-emerald-400 font-semibold">{historicalReceivedQuantity}</td>
-                          <td className="py-1.5 px-2 text-right text-theme-text-accent font-semibold">{item.quantity_pending}</td>
-                           <td className="py-1.5 px-2 text-right">
-                             {isComplete ? <span className="font-bold text-theme-text-muted">0</span> : <input
-                               type="number"
-                               min="0"
-                               max={item.quantity_pending}
-                               step="0.001"
-                               value={split?.quantity || 0}
-                               onChange={e => split && updateSplitField(item.id, split.id, 'quantity', Math.max(0, parseFloat(e.target.value) || 0))}
-                               className={cn(erpInputClass, 'w-16 h-6 rounded px-1.5 text-right font-bold text-[10px]')}
-                             />}
-                           </td>
-                           {canViewEconomics && (
-                             <td className="py-1.5 px-2 text-right font-semibold text-theme-text">
-                               {isCommercialOrder ? (
-                                 <div>
-                                   <div>{formatCommercialPrice(price)}</div>
-                                   <div className="text-[9px] font-normal text-theme-text-muted">unitario (servicio)</div>
-                                 </div>
-                               ) : (
-                                 `$${price.toLocaleString('es-CL')}`
-                               )}
-                             </td>
-                           )}
-                           {canViewEconomics && (
-                             <td className="py-1.5 px-2 text-right font-bold text-theme-text">
-                               {selectedInvoice
-                                 ? (historicalReceivedAmount == null ? '—' : `$${formatHistoricalAmount(historicalReceivedAmount, isCommercialOrder)}`)
-                                 : exceedsPending
-                                   ? <span className="text-[10px] font-bold text-red-600 dark:text-red-400">Inválido</span>
-                                   : formatReceiptMoney(actualMonto, { alwaysShowCents: isCommercialOrder })}
-                             </td>
-                           )}
-                           <td className="py-1.5 px-2 text-right font-mono text-[10px] text-theme-accent">{invoiceNumbers.length > 0 ? invoiceNumbers.join(', ') : '—'}</td>
-                        </tr>
-                      )
-                    }
-
-                    return (
-                      <Fragment key={item.id}>
-                        {/* Product Main Row */}
-                        <tr className={cn(
-                          'border-b border-theme-border transition-colors font-medium',
-                          isComplete ? 'bg-emerald-500/[0.06]' : 'bg-theme-text/[0.02] hover:bg-theme-text/[0.04]',
-                          exceedsPending && "bg-red-500/[0.02]"
-                        )}>
-                          <td className="py-2.5 px-4 text-center font-bold text-theme-text">{originalIndex + 1}</td>
-                          <td className="py-2.5 px-4 text-theme-text font-mono">{receiptItemSku(item)}</td>
-                          <td className="py-2.5 px-4">
-                            <div className="flex items-center gap-2">
-                              <p className="font-semibold text-theme-text text-xs leading-normal">{item.product_description}</p>
-                              {isComplete && <span className="shrink-0 rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-bold text-emerald-700 dark:text-emerald-400">Completa</span>}
-                            </div>
-                            {isCommercialProduct && (
-                              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
-                                <span className="rounded border border-theme-accent/25 bg-theme-accent/[0.07] px-1.5 py-0.5 font-semibold text-theme-accent">
-                                  Presentación: {commercialUnitLabel}
-                                </span>
-                                <span className="rounded border border-theme-border bg-theme-text/[0.03] px-1.5 py-0.5 font-semibold text-theme-text">
-                                  Factor: {fmtQuantity(commercialFactor)} un./{commercialUnitLabel}
-                                </span>
-                                <span className="rounded border border-theme-border bg-theme-text/[0.03] px-1.5 py-0.5 font-semibold text-theme-text-muted">
-                                  Confirmado: {fmtQuantity(confirmedCommercialQty)} {commercialUnitLabel}
-                                </span>
-                              </div>
                             )}
-                            {canViewEconomics && (
-                              isCommercialOrder ? (
-                                <div className="mt-1 space-y-0.5 text-[10px] text-theme-text-muted">
-                                  <p>
-                                    {discountLabel(item)}
-                                    {confirmedLineNet != null ? ` · Neto OC línea: ${formatReceiptMoney(confirmedLineNet, { alwaysShowCents: true })}` : ''}
-                                  </p>
-                                  {!exceedsPending && sumActualRec > 0 && linePreview && (
-                                    <p className="text-theme-text">
-                                      Rec. [{fmtQuantity(accountedBefore)} → {fmtQuantity(accountedBefore + sumActualRec)} un.]: Bruto {formatReceiptMoney(linePreview.grossBeforeDiscount, { alwaysShowCents: true })}
-                                      {' · '}Dcto. -{formatReceiptMoney(linePreview.discountAmount, { alwaysShowCents: true })}
-                                      {' · '}Neto {formatReceiptMoney(linePreview.netAmount, { alwaysShowCents: true })}
-                                      {' · '}IVA {formatReceiptMoney(linePreview.taxAmount, { alwaysShowCents: true })}
-                                    </p>
-                                  )}
+                          </td>
+                          <td className="py-1.5 px-2 text-theme-text-muted">—</td>
+                          <td className="py-1.5 px-2 text-theme-text-muted">—</td>
+                          <td className="py-1.5 px-2 text-theme-text-muted">—</td>
+                          {canViewEconomics && (
+                            <td className="py-1.5 px-2 text-right font-semibold text-theme-text tabular-nums whitespace-nowrap">
+                              {isCommercialOrder ? (
+                                <div>
+                                  <div>{formatCommercialPrice(price)}</div>
+                                  <div className="text-[9px] font-normal text-theme-text-muted">unitario (servicio)</div>
                                 </div>
                               ) : (
-                                <p className="mt-0.5 text-[10px] text-theme-text-muted">{discountLabel(item)} · Costo neto/un.: {fmtCurrency(netUnitCost)}</p>
-                              )
-                            )}
-                            {exceedsPending && (
-                              <p className="text-[10px] text-red-500 font-bold mt-0.5 flex items-center gap-1">
-                                <LucideIcons.AlertTriangle className="w-3 h-3 shrink-0" />
-                                Suma ({sumQty}) supera pendiente ({item.quantity_pending})
-                              </p>
-                            )}
-                          </td>
-                          <td className="py-2.5 px-4 text-right text-theme-text font-semibold">
-                            <div>{item.quantity}</div>
-                            {isCommercialProduct && <div className="text-[9px] font-normal text-theme-text-muted">un. int.</div>}
-                          </td>
-                           <td className="py-2.5 px-4 text-right text-emerald-600 dark:text-emerald-400 font-semibold">
-                             <div>{historicalReceivedQuantity}</div>
-                             {isCommercialProduct && <div className="text-[9px] font-normal text-theme-text-muted">un. int.</div>}
-                           </td>
-                          <td className="py-2.5 px-4 text-right text-theme-text-accent font-semibold">
-                            <div>{item.quantity_pending}</div>
-                            {isCommercialProduct && <div className="text-[9px] font-normal text-theme-text-muted">un. int.</div>}
-                          </td>
-                          <td className="py-2.5 px-4 text-right font-bold text-theme-accent bg-theme-accent/[0.02]">
-                            <div>{sumActualRec}</div>
-                            {isCommercialProduct && <div className="text-[9px] font-normal text-theme-text-muted">un. int.</div>}
-                          </td>
-                           {canViewEconomics && (
-                             <td className="py-2.5 px-4 text-right font-semibold text-theme-text">
-                               {isCommercialProduct && commercialUnitPrice != null ? (
-                                 <div>
-                                   <div>{formatCommercialPrice(commercialUnitPrice)}</div>
-                                   <div className="text-[9px] font-normal text-theme-text-muted">por {commercialUnitLabel}</div>
-                                 </div>
-                               ) : isCommercialOrder ? (
-                                 <div>
-                                   <div>{formatCommercialPrice(price)}</div>
-                                   <div className="text-[9px] font-normal text-theme-text-muted">unitario (un. int.)</div>
-                                 </div>
-                               ) : (
-                                 `$${price.toLocaleString('es-CL')}`
-                               )}
-                             </td>
-                           )}
-                           {canViewEconomics && (
-                             <td className="py-2.5 px-4 text-right font-bold text-theme-text bg-theme-text/[0.02]">
-                               {selectedInvoice
-                                 ? (historicalReceivedAmount == null ? '—' : `$${formatHistoricalAmount(historicalReceivedAmount, isCommercialOrder)}`)
-                                 : exceedsPending
-                                   ? <span className="text-[10px] font-bold text-red-600 dark:text-red-400">Inválido</span>
-                                   : formatReceiptMoney(actualMonto, { alwaysShowCents: isCommercialOrder })}
-                             </td>
-                           )}
-                           <td className="py-2.5 px-4 text-right font-mono text-[10px] text-theme-accent">{invoiceNumbers.length > 0 ? invoiceNumbers.join(', ') : '—'}</td>
-                        </tr>
-
-                        {/* Sub-rows for Splits (Lotes / Partidas) */}
-                        {!isComplete && splits.map((split, sIdx) => {
-                           const requiresLocation = receivingType === 'WAREHOUSE' && item.item_type === 'PRODUCT'
-                             && (split.condition === 'CONFORME' || split.condition === 'DANADO')
-                           const splitSlice = linePreview?.splitSlices[sIdx] ?? null
-
-                          return (
-                            <tr key={split.id} className="border-b border-theme-border/40 hover:bg-theme-text/[0.01] transition-colors bg-theme-text/[0.005]">
-                              {/* Indentation Symbol Column */}
-                              <td className="py-1.5 px-4 text-center font-bold text-theme-accent text-sm">
-                                ↳
-                              </td>
-
-                              {/* Info */}
-                              <td colSpan={2} className="py-1.5 px-4">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="text-[10px] text-theme-text-muted font-bold tracking-wider uppercase">Partida {sIdx + 1}</span>
-                                  {isCommercialProduct && (
-                                    <span className="text-[10px] text-theme-text-muted">Ingreso en un. internas</span>
-                                  )}
-                                  {canViewEconomics && isCommercialOrder && splits.length > 1 && splitSlice && countsAsReceived(split.condition) && Number(split.quantity || 0) > 0 && (
-                                    <span className="rounded border border-theme-border bg-theme-surface px-1.5 py-0.5 text-[10px] text-theme-text-muted">
-                                      Neto {formatReceiptMoney(splitSlice.netAmount, { alwaysShowCents: true })} · c/IVA {formatReceiptMoney(splitSlice.grossAmount, { alwaysShowCents: true })}
-                                    </span>
-                                  )}
-                                </div>
-                              </td>
-
-                            {/* Quantity Input column */}
-                            <td className="py-1.5 px-4 text-right">
-                              <input
-                                type="number"
-                                min="0"
-                                max={item.quantity_pending}
-                                step="0.001"
-                                value={split.quantity}
-                                onChange={e => {
-                                  const val = Math.max(0, parseFloat(e.target.value) || 0)
-                                  updateSplitField(item.id, split.id, 'quantity', val)
-                                }}
-                                className={cn(erpInputClass, 'w-20 h-7 rounded px-2 text-right font-bold text-[11px]')}
-                              />
+                                fmtCurrency(netUnitCost > 0 ? netUnitCost : price)
+                              )}
                             </td>
-
-                             {/* Splits details inputs aligned on rest of columns */}
-                              <td colSpan={canViewEconomics ? 6 : 4} className="py-1.5 px-4">
-                               <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-                                 <select
-                                   value={split.condition}
-                                   onChange={e => updateSplitField(item.id, split.id, 'condition', e.target.value)}
-                                   className={cn(erpSelectClass, 'h-7 rounded px-1.5 text-[11px] font-bold')}
-                                 >
-                                   <option value="CONFORME">Conforme</option>
-                                   <option value="DANADO">Dañado</option>
-                                   <option value="RECHAZADO">Rechazado</option>
-                                   <option value="FALTANTE">Faltante</option>
-                                 </select>
-                                {requiresLocation && whLocs.length > 0 && (
-                                  <div className="flex items-center gap-1 shrink-0">
-                                    <span className="text-[10px] text-theme-text-muted font-bold">Ubic:</span>
-                                    <select
-                                      value={split.location_id}
-                                      onChange={e => updateSplitField(item.id, split.id, 'location_id', e.target.value)}
-                                      className={cn(erpSelectClass, 'h-7 rounded px-1.5 text-[11px] font-bold')}
-                                    >
-                                      <option value="">Seleccionar...</option>
-                                      {whLocs.map(l => (
-                                        <option key={l.id} value={l.id}>{l.code}</option>
-                                      ))}
-                                    </select>
-                                  </div>
+                          )}
+                          {canViewEconomics && (
+                            <td className="py-1.5 px-2 text-right font-semibold text-theme-text tabular-nums whitespace-nowrap">
+                              {selectedInvoice
+                                ? '—'
+                                : exceedsPending
+                                  ? <span className="text-[10px] font-bold text-red-600 dark:text-red-400">Inválido</span>
+                                  : formatReceiptMoney(actualNeto, { alwaysShowCents: isCommercialOrder })}
+                            </td>
+                          )}
+                          {canViewEconomics && (
+                            <td className="py-1.5 px-2 text-right font-bold text-theme-text tabular-nums whitespace-nowrap">
+                              {selectedInvoice
+                                ? (historicalReceivedAmount == null ? '—' : `$${formatHistoricalAmount(historicalReceivedAmount, isCommercialOrder)}`)
+                                : exceedsPending
+                                  ? <span className="text-[10px] font-bold text-red-600 dark:text-red-400">Inválido</span>
+                                  : formatReceiptMoney(actualMonto, { alwaysShowCents: isCommercialOrder })}
+                            </td>
+                          )}
+                          <td className="py-1.5 px-2 text-right whitespace-nowrap">
+                            {invoiceNumbers.length > 0 ? (
+                              <div className="flex flex-wrap justify-end gap-1" title="Facturas registradas asociadas a esta línea">
+                                {invoiceNumbers.map(num => (
+                                  <span key={num} className="rounded border border-theme-accent/25 bg-theme-accent/10 px-1 py-0.5 font-mono text-[10px] font-semibold text-theme-accent">
+                                    FA {num}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              <span className="text-theme-text-muted" title="Guía de recepción no disponible por línea en los datos actuales">—</span>
+                            )}
+                          </td>
+                          <td className="py-1.5 px-2 text-center">
+                            {!isComplete && split && (
+                              <button
+                                type="button"
+                                onClick={() => setOpenNotesSplitId(prev => prev === split.id ? null : split.id)}
+                                title={hasNote ? `Observación: ${split.notes}` : 'Agregar observación'}
+                                aria-label={`Observación ${item.product_description}`}
+                                className={cn(
+                                  'inline-flex h-7 w-7 items-center justify-center rounded border transition-colors',
+                                  hasNote || noteOpen
+                                    ? 'border-theme-accent/40 bg-theme-accent/10 text-theme-accent'
+                                    : 'border-theme-border/60 text-theme-text-muted hover:bg-theme-text/5 hover:text-theme-text',
                                 )}
-
-                                {item.item_type === 'PRODUCT' && (
-                                  <>
-                                    <div className="flex items-center gap-1 shrink-0">
-                                      <span className="text-[10px] text-theme-text-muted font-bold">Lote:</span>
-                                      <input
-                                        type="text"
-                                        value={split.lot_number}
-                                        onChange={e => updateSplitField(item.id, split.id, 'lot_number', e.target.value)}
-                                        placeholder="Código"
-                                        className={cn(erpInputClass, 'w-20 h-7 rounded px-1.5 text-[11px] font-bold')}
-                                      />
-                                    </div>
-
-                                    <div className="flex items-center gap-1 shrink-0">
-                                      <span className="text-[10px] text-theme-text-muted font-bold">Venc:</span>
-                                      <input
-                                        type="date"
-                                        value={split.expiration_date}
-                                        onChange={e => updateSplitField(item.id, split.id, 'expiration_date', e.target.value)}
-                                        className={cn(erpInputClass, 'h-7 rounded px-1.5 text-[11px] font-bold')}
-                                      />
-                                    </div>
-                                  </>
-                                )}
-
-                                {/* Observations Notes */}
-                                 <div className="basis-full flex min-w-0 items-center gap-1 sm:min-w-[220px] sm:flex-1">
-                                   <span className="shrink-0 text-[10px] font-bold text-theme-text-muted">Obs.:</span>
-                                   <input
-                                    type="text"
-                                    value={split.notes}
-                                    onChange={e => updateSplitField(item.id, split.id, 'notes', e.target.value)}
-                                    placeholder="Notas u observaciones (opcional)..."
-                                    className={cn(erpInputClass, 'w-full h-7 rounded px-2 text-[11px]')}
-                                  />
-                                </div>
-
-                                {/* Trash action */}
-                                {splits.length > 1 && (
-                                  <button
-                                    onClick={() => removeSplit(item.id, split.id)}
-                                    className="p-1 rounded text-red-500 hover:bg-red-500/10 transition-colors shrink-0"
-                                    title="Eliminar lote"
-                                  >
-                                    <LucideIcons.Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                )}
+                              >
+                                <LucideIcons.MessageSquare className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                        {!isComplete && split && noteOpen && (
+                          <tr className="border-b border-theme-border/60 bg-theme-accent/[0.03]">
+                            <td colSpan={colCount} className="px-3 py-1.5">
+                              <div className="flex items-center gap-2">
+                                <span className="text-[10px] font-bold uppercase tracking-wider text-theme-text-muted shrink-0">Obs. línea:</span>
+                                <input
+                                  type="text"
+                                  value={split.notes}
+                                  onChange={e => updateSplitField(item.id, split.id, 'notes', e.target.value)}
+                                  onKeyDown={e => { if (e.key === 'Enter' || e.key === 'Escape') setOpenNotesSplitId(null) }}
+                                  placeholder="Notas u observaciones del servicio (opcional)..."
+                                  autoFocus
+                                  className={cn(erpInputClass, 'h-7 flex-1 rounded px-2 text-xs')}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setOpenNotesSplitId(null)}
+                                  className="inline-flex h-7 items-center rounded border border-theme-border bg-theme-surface px-2 text-[10px] font-semibold text-theme-text hover:bg-theme-text/5"
+                                >
+                                  Listo
+                                </button>
                               </div>
                             </td>
                           </tr>
+                        )}
+                      </Fragment>
+                    )
+                  }
+
+                  const primaryHasNote = Boolean(primarySplit?.notes?.trim())
+                  const primaryNoteOpen = Boolean(primarySplit && openNotesSplitId === primarySplit.id)
+
+                  return (
+                    <Fragment key={item.id}>
+                      {/* Product Main Row (includes Partida 1 controls inline) */}
+                      <tr className={cn(
+                        'border-b border-theme-border transition-colors align-middle',
+                        isComplete ? 'bg-emerald-500/[0.06]' : 'bg-theme-surface hover:bg-theme-text/[0.03]',
+                        exceedsPending && 'bg-red-500/[0.04]'
+                      )}>
+                        <td className="py-1.5 px-2.5 font-mono text-[11px] font-bold text-theme-text whitespace-nowrap">
+                          <span className="text-[9px] font-normal text-theme-text-muted/60 mr-1">#{originalIndex + 1}</span>
+                          {receiptItemSku(item)}
+                        </td>
+                        <td className="py-1.5 px-2.5 min-w-[210px]">
+                          <div className="flex items-start justify-between gap-1.5">
+                            <p className="font-semibold text-theme-text text-xs leading-snug">{item.product_description}</p>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {isComplete && <span className="rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-bold text-emerald-700 dark:text-emerald-400">Completa</span>}
+                              {!isComplete && accountedBefore > 0 && <span className="rounded border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 text-[9px] font-bold text-amber-700 dark:text-amber-400">Parcial</span>}
+                            </div>
+                          </div>
+                          {isCommercialProduct && (
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px]">
+                              <span className="rounded border border-theme-accent/25 bg-theme-accent/[0.07] px-1 py-0.25 font-semibold text-theme-accent">
+                                Presentación: {commercialUnitLabel}
+                              </span>
+                              <span className="rounded border border-theme-border bg-theme-text/[0.03] px-1 py-0.25 font-medium text-theme-text">
+                                Factor: {fmtQuantity(commercialFactor)} un./{commercialUnitLabel}
+                              </span>
+                              <span className="rounded border border-theme-border bg-theme-text/[0.03] px-1 py-0.25 font-medium text-theme-text-muted">
+                                Confirmado: {fmtQuantity(confirmedCommercialQty)} {commercialUnitLabel}
+                              </span>
+                            </div>
+                          )}
+                          {canViewEconomics && (
+                            isCommercialOrder ? (
+                              <p className="mt-0.5 text-[10px] leading-tight text-theme-text-muted">
+                                {discountLabel(item)}
+                                {confirmedLineNet != null ? ` · Neto OC: ${formatReceiptMoney(confirmedLineNet, { alwaysShowCents: true })}` : ''}
+                                {!exceedsPending && sumActualRec > 0 && linePreview ? ` · IVA: ${formatReceiptMoney(linePreview.taxAmount, { alwaysShowCents: true })}` : ''}
+                              </p>
+                            ) : (
+                              <p className="mt-0.5 text-[10px] leading-tight text-theme-text-muted">{discountLabel(item)} · Costo neto/un.: {fmtCurrency(netUnitCost)}</p>
+                            )
+                          )}
+                          {exceedsPending && (
+                            <p className="text-[10px] text-red-500 font-bold mt-0.5 flex items-center gap-1">
+                              <LucideIcons.AlertTriangle className="w-3 h-3 shrink-0" />
+                              Suma ({sumQty}) supera pendiente ({item.quantity_pending})
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-1.5 px-2 text-right tabular-nums whitespace-nowrap">
+                          <div className="font-semibold text-theme-text">{item.quantity}</div>
+                          <div className="text-[10px] font-semibold text-theme-accent">Pend: {item.quantity_pending}</div>
+                        </td>
+                        <td className="py-1.5 px-2 text-right tabular-nums whitespace-nowrap">
+                          <div className="font-semibold text-emerald-600 dark:text-emerald-400">{historicalReceivedQuantity}</div>
+                          {isCommercialProduct && <div className="text-[9px] text-theme-text-muted">un. int.</div>}
+                        </td>
+                        <td className="py-1.5 px-2 text-right bg-theme-accent/[0.06] whitespace-nowrap">
+                          {isComplete ? (
+                            <span className="font-bold text-theme-text-muted tabular-nums">0</span>
+                          ) : primarySplit && (
+                            <div className="inline-flex flex-col items-end">
+                              <ReceiptQuantityInput
+                                value={primarySplit.quantity}
+                                label={splits.length > 1 ? `Cantidad partida 1 ${item.product_description}` : `Cantidad a recepcionar ${item.product_description}`}
+                                onChange={value => updateSplitField(item.id, primarySplit.id, 'quantity', value)}
+                              />
+                              {splits.length > 1 && (
+                                <span className="mt-0.5 text-[10px] font-bold text-theme-accent tabular-nums">
+                                  Total: {sumActualRec}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-1.5 px-2">
+                          {isComplete || !primarySplit ? (
+                            <span className="text-theme-text-muted">—</span>
+                          ) : (
+                            <select
+                              aria-label={`Condición ${item.product_description}`}
+                              value={primarySplit.condition}
+                              onChange={e => updateSplitField(item.id, primarySplit.id, 'condition', e.target.value)}
+                              className={cn(erpSelectClass, 'h-7 w-full min-w-[96px] rounded px-1.5 text-[11px] font-semibold')}
+                            >
+                              <option value="CONFORME">Conforme</option>
+                              <option value="DANADO">Dañado</option>
+                              <option value="RECHAZADO">Rechazado</option>
+                              <option value="FALTANTE">Faltante</option>
+                            </select>
+                          )}
+                        </td>
+                        <td className="py-1.5 px-2">
+                          {!isComplete && primarySplit && primaryRequiresLocation && whLocs.length > 0 ? (
+                            <select
+                              aria-label={`Ubicación ${item.product_description}`}
+                              value={primarySplit.location_id}
+                              onChange={e => updateSplitField(item.id, primarySplit.id, 'location_id', e.target.value)}
+                              className={cn(erpSelectClass, 'h-7 w-full min-w-[112px] rounded px-1.5 text-[11px] font-semibold')}
+                            >
+                              <option value="">Seleccionar...</option>
+                              {whLocs.map(l => (
+                                <option key={l.id} value={l.id}>{l.code}</option>
+                              ))}
+                            </select>
+                          ) : (
+                            <span className="text-theme-text-muted">—</span>
+                          )}
+                        </td>
+                        <td className="py-1.5 px-2">
+                          {!isComplete && primarySplit ? (
+                            <input
+                              type="text"
+                              aria-label={`Lote ${item.product_description}`}
+                              value={primarySplit.lot_number}
+                              onChange={e => updateSplitField(item.id, primarySplit.id, 'lot_number', e.target.value)}
+                              placeholder="Código"
+                              className={cn(erpInputClass, 'h-7 w-20 rounded px-1.5 text-[11px] font-medium')}
+                            />
+                          ) : (
+                            <span className="text-theme-text-muted">—</span>
+                          )}
+                        </td>
+                        <td className="py-1.5 px-2">
+                          {!isComplete && primarySplit ? (
+                            <input
+                              type="date"
+                              aria-label={`Vencimiento ${item.product_description}`}
+                              value={primarySplit.expiration_date}
+                              onChange={e => updateSplitField(item.id, primarySplit.id, 'expiration_date', e.target.value)}
+                              className={cn(erpInputClass, 'h-7 w-[118px] rounded px-1.5 text-[11px] font-medium')}
+                            />
+                          ) : (
+                            <span className="text-theme-text-muted">—</span>
+                          )}
+                        </td>
+                        {canViewEconomics && (
+                          <td className="py-1.5 px-2 text-right font-semibold text-theme-text tabular-nums whitespace-nowrap">
+                            {isCommercialProduct && commercialUnitPrice != null ? (
+                              <div>
+                                <div>{formatCommercialPrice(commercialUnitPrice)}</div>
+                                <div className="text-[9px] font-normal text-theme-text-muted">por {commercialUnitLabel}</div>
+                              </div>
+                            ) : isCommercialOrder ? (
+                              <div>
+                                <div>{formatCommercialPrice(price)}</div>
+                                <div className="text-[9px] font-normal text-theme-text-muted">unitario (un. int.)</div>
+                              </div>
+                            ) : (
+                              fmtCurrency(netUnitCost > 0 ? netUnitCost : price)
+                            )}
+                          </td>
+                        )}
+                        {canViewEconomics && (
+                          <td className="py-1.5 px-2 text-right font-semibold text-theme-text tabular-nums whitespace-nowrap">
+                            {selectedInvoice
+                              ? '—'
+                              : exceedsPending
+                                ? <span className="text-[10px] font-bold text-red-600 dark:text-red-400">Inválido</span>
+                                : formatReceiptMoney(actualNeto, { alwaysShowCents: isCommercialOrder })}
+                          </td>
+                        )}
+                        {canViewEconomics && (
+                          <td className="py-1.5 px-2 text-right font-bold text-theme-text bg-theme-text/[0.02] tabular-nums whitespace-nowrap">
+                            {selectedInvoice
+                              ? (historicalReceivedAmount == null ? '—' : `$${formatHistoricalAmount(historicalReceivedAmount, isCommercialOrder)}`)
+                              : exceedsPending
+                                ? <span className="text-[10px] font-bold text-red-600 dark:text-red-400">Inválido</span>
+                                : formatReceiptMoney(actualMonto, { alwaysShowCents: isCommercialOrder })}
+                          </td>
+                        )}
+                        <td className="py-1.5 px-2 text-right whitespace-nowrap">
+                          {invoiceNumbers.length > 0 ? (
+                            <div className="flex flex-wrap justify-end gap-1" title="Facturas registradas asociadas a esta línea">
+                              {invoiceNumbers.map(num => (
+                                <span key={num} className="rounded border border-theme-accent/25 bg-theme-accent/10 px-1 py-0.5 font-mono text-[10px] font-semibold text-theme-accent">
+                                  FA {num}
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-theme-text-muted" title="Guía de recepción no disponible por línea en los datos actuales">—</span>
+                          )}
+                        </td>
+                        <td className="py-1.5 px-2 text-center whitespace-nowrap">
+                          {!isComplete && primarySplit && (
+                            <div className="inline-flex items-center justify-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => setOpenNotesSplitId(prev => prev === primarySplit.id ? null : primarySplit.id)}
+                                title={primaryHasNote ? `Observación: ${primarySplit.notes}` : 'Agregar observación'}
+                                aria-label={`Observación ${item.product_description}`}
+                                className={cn(
+                                  'inline-flex h-7 w-7 items-center justify-center rounded border transition-colors',
+                                  primaryHasNote || primaryNoteOpen
+                                    ? 'border-theme-accent/40 bg-theme-accent/10 text-theme-accent'
+                                    : 'border-theme-border/60 text-theme-text-muted hover:bg-theme-text/5 hover:text-theme-text',
+                                )}
+                              >
+                                <LucideIcons.MessageSquare className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => addSplit(item.id)}
+                                title="Agregar otra partida"
+                                aria-label={`Agregar otra partida para ${item.product_description}`}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded border border-theme-accent/35 bg-theme-accent/10 text-theme-accent hover:bg-theme-accent hover:text-white transition-colors"
+                              >
+                                <LucideIcons.Plus className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+
+                      {/* Optional inline observation editor for Partida 1 (only when toggled) */}
+                      {!isComplete && primarySplit && primaryNoteOpen && (
+                        <tr className="border-b border-theme-border/60 bg-theme-accent/[0.03]">
+                          <td colSpan={colCount} className="px-3 py-1.5">
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-theme-text-muted shrink-0">Obs. partida 1:</span>
+                              <input
+                                type="text"
+                                value={primarySplit.notes}
+                                onChange={e => updateSplitField(item.id, primarySplit.id, 'notes', e.target.value)}
+                                onKeyDown={e => { if (e.key === 'Enter' || e.key === 'Escape') setOpenNotesSplitId(null) }}
+                                placeholder="Notas u observaciones (opcional)..."
+                                autoFocus
+                                className={cn(erpInputClass, 'h-7 flex-1 rounded px-2 text-xs')}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setOpenNotesSplitId(null)}
+                                className="inline-flex h-7 items-center rounded border border-theme-border bg-theme-surface px-2 text-[10px] font-semibold text-theme-text hover:bg-theme-text/5"
+                              >
+                                Listo
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+
+                      {/* Subordinate rows ONLY for additional partidas (Partida 2+) */}
+                      {!isComplete && splits.map((split, sIdx) => {
+                        if (sIdx === 0) return null
+                        const requiresLocation = receivingType === 'WAREHOUSE' && item.item_type === 'PRODUCT' && countsAsReceived(split.condition)
+                        const splitSlice = linePreview?.splitSlices[sIdx] ?? null
+                        const splitHasNote = Boolean(split.notes?.trim())
+                        const splitNoteOpen = openNotesSplitId === split.id
+
+                        return (
+                          <Fragment key={split.id}>
+                            <tr className="border-b border-theme-border/60 bg-theme-accent/[0.03] align-middle transition-colors">
+                              <td colSpan={4} className="py-1.5 pl-6 pr-2.5">
+                                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-theme-accent">
+                                  <span aria-hidden="true">↳</span>
+                                  <span>Partida {sIdx + 1}</span>
+                                  {isCommercialProduct && (
+                                    <span className="text-[10px] font-normal text-theme-text-muted">Ingreso en un. internas</span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="py-1.5 px-2 text-right bg-theme-accent/[0.06] whitespace-nowrap">
+                                <ReceiptQuantityInput
+                                  value={split.quantity}
+                                  label={`Cantidad partida ${sIdx + 1} ${item.product_description}`}
+                                  onChange={value => updateSplitField(item.id, split.id, 'quantity', value)}
+                                />
+                              </td>
+                              <td className="py-1.5 px-2">
+                                <select
+                                  aria-label={`Condición partida ${sIdx + 1} ${item.product_description}`}
+                                  value={split.condition}
+                                  onChange={e => updateSplitField(item.id, split.id, 'condition', e.target.value)}
+                                  className={cn(erpSelectClass, 'h-7 w-full min-w-[96px] rounded px-1.5 text-[11px] font-semibold')}
+                                >
+                                  <option value="CONFORME">Conforme</option>
+                                  <option value="DANADO">Dañado</option>
+                                  <option value="RECHAZADO">Rechazado</option>
+                                  <option value="FALTANTE">Faltante</option>
+                                </select>
+                              </td>
+                              <td className="py-1.5 px-2">
+                                {requiresLocation && whLocs.length > 0 ? (
+                                  <select
+                                    aria-label={`Ubicación partida ${sIdx + 1} ${item.product_description}`}
+                                    value={split.location_id}
+                                    onChange={e => updateSplitField(item.id, split.id, 'location_id', e.target.value)}
+                                    className={cn(erpSelectClass, 'h-7 w-full min-w-[112px] rounded px-1.5 text-[11px] font-semibold')}
+                                  >
+                                    <option value="">Seleccionar...</option>
+                                    {whLocs.map(l => (
+                                      <option key={l.id} value={l.id}>{l.code}</option>
+                                    ))}
+                                  </select>
+                                ) : (
+                                  <span className="text-theme-text-muted">—</span>
+                                )}
+                              </td>
+                              <td className="py-1.5 px-2">
+                                <input
+                                  type="text"
+                                  aria-label={`Lote partida ${sIdx + 1} ${item.product_description}`}
+                                  value={split.lot_number}
+                                  onChange={e => updateSplitField(item.id, split.id, 'lot_number', e.target.value)}
+                                  placeholder="Código"
+                                  className={cn(erpInputClass, 'h-7 w-20 rounded px-1.5 text-[11px] font-medium')}
+                                />
+                              </td>
+                              <td className="py-1.5 px-2">
+                                <input
+                                  type="date"
+                                  aria-label={`Vencimiento partida ${sIdx + 1} ${item.product_description}`}
+                                  value={split.expiration_date}
+                                  onChange={e => updateSplitField(item.id, split.id, 'expiration_date', e.target.value)}
+                                  className={cn(erpInputClass, 'h-7 w-[118px] rounded px-1.5 text-[11px] font-medium')}
+                                />
+                              </td>
+                              {canViewEconomics && (
+                                <td className="py-1.5 px-2 text-right text-[10px] text-theme-text-muted tabular-nums">—</td>
+                              )}
+                              {canViewEconomics && (
+                                <td className="py-1.5 px-2 text-right text-[11px] text-theme-text-muted tabular-nums whitespace-nowrap">
+                                  {splitSlice && countsAsReceived(split.condition) && Number(split.quantity || 0) > 0
+                                    ? formatReceiptMoney(splitSlice.netAmount, { alwaysShowCents: isCommercialOrder })
+                                    : '—'}
+                                </td>
+                              )}
+                              {canViewEconomics && (
+                                <td className="py-1.5 px-2 text-right text-[11px] font-semibold text-theme-text tabular-nums whitespace-nowrap">
+                                  {splitSlice && countsAsReceived(split.condition) && Number(split.quantity || 0) > 0
+                                    ? formatReceiptMoney(splitSlice.grossAmount, { alwaysShowCents: isCommercialOrder })
+                                    : '—'}
+                                </td>
+                              )}
+                              <td className="py-1.5 px-2 text-right text-theme-text-muted">—</td>
+                              <td className="py-1.5 px-2 text-center whitespace-nowrap">
+                                <div className="inline-flex items-center justify-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => setOpenNotesSplitId(prev => prev === split.id ? null : split.id)}
+                                    title={splitHasNote ? `Observación: ${split.notes}` : 'Agregar observación'}
+                                    aria-label={`Observación partida ${sIdx + 1} ${item.product_description}`}
+                                    className={cn(
+                                      'inline-flex h-7 w-7 items-center justify-center rounded border transition-colors',
+                                      splitHasNote || splitNoteOpen
+                                        ? 'border-theme-accent/40 bg-theme-accent/10 text-theme-accent'
+                                        : 'border-theme-border/60 text-theme-text-muted hover:bg-theme-text/5 hover:text-theme-text',
+                                    )}
+                                  >
+                                    <LucideIcons.MessageSquare className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => removeSplit(item.id, split.id)}
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded border border-red-500/25 text-red-500 hover:bg-red-500/10 transition-colors"
+                                    title={`Eliminar partida ${sIdx + 1}`}
+                                    aria-label={`Eliminar partida ${sIdx + 1} ${item.product_description}`}
+                                  >
+                                    <LucideIcons.Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                            {splitNoteOpen && (
+                              <tr className="border-b border-theme-border/60 bg-theme-accent/[0.04]">
+                                <td colSpan={colCount} className="pl-6 pr-3 py-1.5">
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-[10px] font-bold uppercase tracking-wider text-theme-text-muted shrink-0">Obs. partida {sIdx + 1}:</span>
+                                    <input
+                                      type="text"
+                                      value={split.notes}
+                                      onChange={e => updateSplitField(item.id, split.id, 'notes', e.target.value)}
+                                      onKeyDown={e => { if (e.key === 'Enter' || e.key === 'Escape') setOpenNotesSplitId(null) }}
+                                      placeholder="Notas u observaciones (opcional)..."
+                                      autoFocus
+                                      className={cn(erpInputClass, 'h-7 flex-1 rounded px-2 text-xs')}
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => setOpenNotesSplitId(null)}
+                                      className="inline-flex h-7 items-center rounded border border-theme-border bg-theme-surface px-2 text-[10px] font-semibold text-theme-text hover:bg-theme-text/5"
+                                    >
+                                      Listo
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </Fragment>
                         )
                       })}
-
-                      {/* Plus Split Action Row */}
-                       {!isComplete && <tr className="border-b border-theme-border last:border-none bg-theme-text/[0.005]">
-                        <td className="py-1 px-4 text-center"></td>
-                         <td colSpan={canViewEconomics ? 9 : 7} className="py-1 px-4">
-                          <button
-                            onClick={() => addSplit(item.id)}
-                            className="inline-flex items-center gap-1 text-[10px] font-bold text-theme-accent hover:text-theme-accent-hover transition-colors pl-8 py-0.5"
-                          >
-                            <LucideIcons.Plus className="w-3 h-3" />
-                            <span>+ Agregar partida</span>
-                          </button>
-                        </td>
-                       </tr>}
                     </Fragment>
                   )
-                 })}
+                })}
                 {visibleReceiptItems.length === 0 && (
                   <tr>
-                     <td colSpan={canViewEconomics ? 10 : 8} className="px-4 py-8 text-center text-xs text-theme-text-muted">
+                    <td colSpan={canViewEconomics ? 14 : 11} className="px-4 py-8 text-center text-xs text-theme-text-muted">
                       {receiptLineFilter === 'PENDING' ? 'No hay líneas pendientes por recepcionar.' : 'No hay líneas que coincidan con la búsqueda.'}
                     </td>
                   </tr>
                 )}
-               </tbody>
+              </tbody>
             </table>
           </div>
         </div>
       </div>
 
-      <div className="flex flex-col gap-3 md:flex-row md:items-stretch">
+      <div className="sticky bottom-0 z-20 grid grid-cols-1 gap-2 border-t border-theme-border bg-theme-bg py-1.5 shadow-[0_-6px_16px_-12px_rgba(0,0,0,0.5)] md:grid-cols-[minmax(0,1fr)_minmax(300px,0.75fr)]">
+        <div className="min-w-0 rounded-xl border border-theme-border bg-theme-surface px-2.5 py-1.5 flex flex-col justify-between">
+          <label htmlFor="receipt-general-notes" className="flex items-center gap-1.5 text-[11px] font-bold text-theme-text">
+            <LucideIcons.AlignLeft className="h-3.5 w-3.5 text-theme-accent" /> Observaciones Generales de la Recepción
+          </label>
+          <textarea id="receipt-general-notes" value={generalNotes} onChange={e => setGeneralNotes(e.target.value)} rows={1} placeholder={isServiceOnly ? 'Observación administrativa (opcional)...' : 'Observaciones generales (opcional)...'} className={cn(erpInputClass, 'mt-1 min-h-9 w-full resize-y rounded-lg px-2.5 py-1 text-xs')} />
+        </div>
         {/* Dynamic financial totals block: operational values for the new receipt. */}
         {canViewReceiptAmounts && <div className={cn(
-          'flex min-w-0 flex-1 flex-col md:flex-row items-stretch justify-between gap-3 p-3 rounded-xl border shadow-sm text-xs transition-colors',
+          'flex min-w-0 flex-col gap-1 rounded-xl border px-2.5 py-1.5 text-[11px] shadow-sm transition-colors',
           hasPendingOverflow
             ? 'border-red-500/40 bg-red-500/[0.04]'
             : 'border-theme-border bg-theme-surface/50',
         )}>
-          <div className="max-w-md space-y-1.5 flex flex-col justify-center">
-            <div className="flex flex-wrap items-center gap-2">
-              <h4 className="font-bold text-theme-text text-sm">Resumen de Recepción</h4>
-              {hasPendingOverflow && (
-                <span className="inline-flex items-center gap-1 rounded border border-red-500/35 bg-red-500/10 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-red-600 dark:text-red-400">
-                  <LucideIcons.AlertTriangle className="h-3 w-3 shrink-0" />
-                  Resumen económico inválido
-                </span>
-              )}
-            </div>
-            <p className={cn('leading-relaxed', hasPendingOverflow ? 'text-red-700 dark:text-red-300 font-medium' : 'text-theme-text-muted')}>
-              {hasPendingOverflow
-                ? 'Las cantidades aceptadas superan el saldo pendiente en una o más líneas. Ajuste las cantidades al saldo disponible para recalcular un resumen válido y habilitar el registro.'
-                : totalsHelp}
-            </p>
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="font-bold text-theme-text text-xs">Resumen de Recepción</h4>
+            {hasPendingOverflow ? (
+              <span className="inline-flex items-center gap-1 rounded border border-red-500/35 bg-red-500/10 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-red-600 dark:text-red-400">
+                <LucideIcons.AlertTriangle className="h-3 w-3 shrink-0" />
+                Resumen económico inválido
+              </span>
+            ) : (
+              <span className="truncate text-[10px] text-theme-text-muted" title={totalsHelp}>{totalsHelp}</span>
+            )}
           </div>
+          {hasPendingOverflow && (
+            <p className="text-[10px] leading-tight text-red-700 dark:text-red-300 font-medium">
+              Las cantidades aceptadas superan el saldo pendiente en una o más líneas.
+            </p>
+          )}
 
-          <div className="w-full md:w-72 space-y-1.5 border-t md:border-t-0 md:border-l border-theme-border/60 pt-2 md:pt-0 md:pl-4 flex flex-col justify-center">
+          <div className="flex w-full flex-col justify-center gap-0.5">
             <div className="flex justify-between items-center text-theme-text-muted">
               <span>Subtotal antes de descuentos:</span>
-              <span className={cn('font-semibold', hasPendingOverflow ? 'text-red-600 dark:text-red-400' : 'text-theme-text')}>
+              <span className={cn('font-semibold tabular-nums', hasPendingOverflow ? 'text-red-600 dark:text-red-400' : 'text-theme-text')}>
                 {hasPendingOverflow ? 'Inválido (excede pendiente)' : formatReceiptMoney(grossTotalBeforeDiscount, { alwaysShowCents: isCommercialOrder })}
               </span>
             </div>
             <div className="flex justify-between items-center text-theme-text-muted">
               <span>Descuentos comerciales:</span>
-              <span className={cn('font-semibold', hasPendingOverflow ? 'text-red-600 dark:text-red-400' : 'text-emerald-600 dark:text-emerald-400')}>
+              <span className={cn('font-semibold tabular-nums', hasPendingOverflow ? 'text-red-600 dark:text-red-400' : 'text-emerald-600 dark:text-emerald-400')}>
                 {hasPendingOverflow ? 'Inválido (excede pendiente)' : `-${formatReceiptMoney(discountTotal, { alwaysShowCents: isCommercialOrder })}`}
               </span>
             </div>
             <div className="flex justify-between items-center text-theme-text-muted">
               <span>Subtotal neto:</span>
-              <span className={cn('font-semibold', hasPendingOverflow ? 'text-red-600 dark:text-red-400' : 'text-theme-text')}>
+              <span className={cn('font-semibold tabular-nums', hasPendingOverflow ? 'text-red-600 dark:text-red-400' : 'text-theme-text')}>
                 {hasPendingOverflow ? 'Inválido (excede pendiente)' : formatReceiptMoney(netTotal, { alwaysShowCents: isCommercialOrder })}
               </span>
             </div>
             <div className="flex justify-between items-center text-theme-text-muted">
               <span>IVA:</span>
-              <span className={cn('font-semibold', hasPendingOverflow ? 'text-red-600 dark:text-red-400' : 'text-theme-text')}>
+              <span className={cn('font-semibold tabular-nums', hasPendingOverflow ? 'text-red-600 dark:text-red-400' : 'text-theme-text')}>
                 {hasPendingOverflow ? 'Inválido (excede pendiente)' : formatReceiptMoney(taxTotal, { alwaysShowCents: isCommercialOrder })}
               </span>
             </div>
-            <div className="flex justify-between items-center border-t border-theme-border/40 pt-2 text-sm font-bold text-theme-text">
+            <div className="flex items-center justify-between rounded bg-theme-accent/10 px-2 py-0.5 text-xs font-bold text-theme-text">
               <span>Total Recibido:</span>
-              <span className={cn(hasPendingOverflow ? 'text-red-600 dark:text-red-400 text-xs' : 'text-theme-accent')}>
+              <span className={cn('tabular-nums', hasPendingOverflow ? 'text-red-600 dark:text-red-400 text-[11px]' : 'text-theme-accent')}>
                 {hasPendingOverflow ? 'Inválido (excede pendiente)' : formatReceiptMoney(grossTotal, { alwaysShowCents: isCommercialOrder })}
               </span>
             </div>
@@ -1587,7 +1915,7 @@ export function ReceiptWorksheet({ poId, profile, canViewEconomics, canViewRecei
         </div>}
 
         {auditAmountsAvailable && selectedInvoice && (
-          <aside className="min-w-0 flex-1 rounded-xl border border-theme-accent/25 bg-theme-accent/[0.03] p-3 text-xs shadow-sm" aria-label={`Auditoría de factura ${selectedInvoice.document_number || 'seleccionada'}`}>
+          <aside className="min-w-0 rounded-xl border border-theme-accent/25 bg-theme-accent/[0.03] p-2 text-xs shadow-sm md:col-span-2" aria-label={`Auditoría de factura ${selectedInvoice.document_number || 'seleccionada'}`}>
             <div className="flex items-center justify-between gap-2 border-b border-theme-border/50 pb-1.5">
               <h4 className="font-bold text-theme-text">Auditoría — Factura N° {selectedInvoice.document_number || 'seleccionada'}</h4>
               {selectedInvoice.receipt_document_count > 1 && <span className="shrink-0 text-[9px] font-semibold text-theme-text-muted">Recepción asociada</span>}

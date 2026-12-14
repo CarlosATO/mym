@@ -95,9 +95,10 @@ interface LogisticaLayoutClientProps {
   profile: { id: string; nombre: string; apellido: string; email: string; roles: { name: string } }
   permissions: string[]
   canAccessPreparation: boolean
+  companyId?: string | null
 }
 
-export function LogisticaLayoutClient({ children, profile, permissions, canAccessPreparation }: LogisticaLayoutClientProps) {
+export function LogisticaLayoutClient({ children, profile, permissions, canAccessPreparation, companyId }: LogisticaLayoutClientProps) {
   const pathname = usePathname()
   const searchParams = useSearchParams()
   const isReceiptRoute = pathname.startsWith('/dashboard/logistica/recepciones/')
@@ -178,7 +179,7 @@ export function LogisticaLayoutClient({ children, profile, permissions, canAcces
     }
   } else if (activeTab === 'movimientos') {
     if (activeActionId === 'recepciones') {
-      content = <RecepcionesPanel canViewEconomics={permissions.includes('adquisiciones.po.view') || permissions.includes('system.admin')} />
+      content = <RecepcionesPanel companyId={companyId} userKey={profile.email || profile.id} canViewEconomics={permissions.includes('adquisiciones.po.view') || permissions.includes('system.admin')} />
     } else if (activeActionId === 'traspasos') {
       content = <TransfersPanel />
     } else if (activeActionId === 'ajustes') {

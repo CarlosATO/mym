@@ -4,6 +4,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { AccessDenied } from '@/components/access-denied'
 import { LogisticaLayoutClient } from './logistica-layout-client'
 import { getEffectiveRoleForActiveCompany } from '@/app/actions/logistica/authorization'
+import { getActiveCompany } from '@/app/actions/companies'
 
 export default async function Layout({ children }: { children: React.ReactNode }) {
   const supabase = await createClient()
@@ -33,8 +34,10 @@ export default async function Layout({ children }: { children: React.ReactNode }
     ? { ...profile, id: user.id, roles: { name: (profile.roles as { name?: string } | null)?.name ?? '' } }
     : { id: user.id, nombre: '', apellido: '', email: '', roles: { name: '' } }
 
+  const activeCompany = await getActiveCompany()
+
   return (
-    <LogisticaLayoutClient profile={profileWithRole} permissions={permissionCodes} canAccessPreparation={canAccessPreparation}>
+    <LogisticaLayoutClient profile={profileWithRole} permissions={permissionCodes} canAccessPreparation={canAccessPreparation} companyId={activeCompany?.id ?? null}>
       {children}
     </LogisticaLayoutClient>
   )

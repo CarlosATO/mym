@@ -3,17 +3,39 @@
 /* Existing operational component uses legacy mutable state and Supabase row shapes. */
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/set-state-in-effect, react-hooks/refs */
 
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   getPendingReceivablePOs,
+  getPurchaseOrderForReceipt,
   getPurchaseOrderReceiptDetails,
+  getPurchaseOrderReceiptInvoices,
+  getActiveReceiptWarehouses,
   attachReceiptDocument,
   syncPurchaseReceiptBsale,
   reconcilePurchaseReceiptBsale,
   type PurchaseOrderPending,
   type ReceiptDocumentSummary
 } from '@/app/actions/logistica/recepciones'
+import { getLocations } from '@/app/actions/logistica/locations'
+import {
+  buildReceiptCacheScope,
+  fetchLocationsCached,
+  fetchReceiptDetailCached,
+  fetchReceiptInvoicesCached,
+  fetchTrayPOsCached,
+  fetchWarehousesCached,
+  fetchWorksheetPoCached,
+  getCachedReceiptDetail,
+  getCachedTrayPOs,
+  getSavedTrayUiState,
+  invalidateReceiptPoCache,
+  MAX_INITIAL_PREFETCH_POS,
+  MAX_PREFETCH_CONCURRENCY,
+  runWithConcurrency,
+  saveTrayUiState,
+  setCachedReceiptDetail,
+} from './receipt-cache'
 import {
   Search, CheckCircle2, Clock, AlertCircle, Package,
   MapPin, Calendar, FileText, Paperclip, Layers, X,
@@ -29,6 +51,7 @@ import { toast } from 'sonner'
 import { OperationalTableResizeHandle, useOperationalTableWidths, type OperationalTableColumn } from '@/components/ui/operational-table'
 import { OperationalPoPdfModal } from './operational-po-pdf-modal'
 import { ReceiptDocumentViewerModal } from './receipt-document-viewer-modal'
+import { ReceiptConsultationView } from './receipt-consultation-view'
 
 type FilterTab = 'ALL' | 'PENDING' | 'PARTIAL' | 'RECEIVED'
 type ReceptionCategory = Exclude<FilterTab, 'ALL'> | null
@@ -127,7 +150,7 @@ function StatusBadge({ status }: { status: string }) {
   )
 }
 
-function BsaleStatus({ receipt, onRefresh, canViewEconomics }: { receipt: any; onRefresh: () => void; canViewEconomics: boolean }) {
+export function BsaleStatus({ receipt, onRefresh, canViewEconomics }: { receipt: any; onRefresh: () => void; canViewEconomics: boolean }) {
   const [busy, setBusy] = useState(false)
   const status = receipt.bsale?.status ?? 'PENDING'
   const labels: Record<string, string> = { PENDING: 'Pendiente BSale', PREPARED: 'Pendiente BSale', SENDING: 'Enviando', CONFIRMED: 'Sincronizada', FAILED: 'Error', RECONCILIATION_REQUIRED: 'Requiere conciliación' }
@@ -255,6 +278,7 @@ function DetailPanel({
           }
         : null
       if (nextDetail) {
+        invalidateReceiptPoCache(summary.id)
         setDetail(nextDetail)
         onDetailLoaded(summary.id, nextDetail)
       }
@@ -864,16 +888,29 @@ function CompactList({
 
 // ─── Main Panel ───────────────────────────────────────────────────────────────
 
-export function RecepcionesPanel({ canViewEconomics }: { canViewEconomics: boolean }) {
+export function RecepcionesPanel({ canViewEconomics, userKey, companyId }: { canViewEconomics: boolean; userKey?: string; companyId?: string | null }) {
   const router = useRouter()
-  const [pos, setPos] = useState<PurchaseOrderPending[]>([])
-  const [loading, setLoading] = useState(true)
-  const [search, setSearch] = useState('')
-  const [filterTab, setFilterTab] = useState<FilterTab>('ALL')
+  const cacheScope = useMemo(
+    () => buildReceiptCacheScope({ companyId, userKey, canViewEconomics }),
+    [companyId, userKey, canViewEconomics],
+  )
+  const initialTray = useMemo(() => getCachedTrayPOs(cacheScope), [cacheScope])
+  const initialUi = useMemo(() => getSavedTrayUiState(cacheScope), [cacheScope])
+
+  const [pos, setPos] = useState<PurchaseOrderPending[]>(() => initialTray ?? [])
+  const [loading, setLoading] = useState(() => initialTray == null)
+  const [search, setSearch] = useState(() => initialUi?.search ?? '')
+  const [filterTab, setFilterTab] = useState<FilterTab>(() => initialUi?.filterTab ?? 'ALL')
+  const prefetchedScopeRef = useRef<string | null>(null)
 
   const [receivingId, setReceivingId] = useState<string | null>(null)
   const handleReceive = (id: string) => {
     if (receivingId) return
+    saveTrayUiState(cacheScope, {
+      search,
+      filterTab,
+      scrollY: typeof window !== 'undefined' ? window.scrollY : 0,
+    })
     setReceivingId(id)
     router.push(`/dashboard/logistica/recepciones/${id}`)
   }
@@ -915,17 +952,65 @@ export function RecepcionesPanel({ canViewEconomics }: { canViewEconomics: boole
 
   const loadPOs = useCallback(async () => {
     const start = performance.now()
-    setLoading(true)
-    const list = await getPendingReceivablePOs()
-    setPos(list)
-    setLoading(false)
+    const hasWarmTray = getCachedTrayPOs(cacheScope) != null
+    if (!hasWarmTray) setLoading(true)
+    try {
+      const list = await fetchTrayPOsCached(cacheScope, getPendingReceivablePOs, hasWarmTray)
+      setPos(list)
+    } finally {
+      setLoading(false)
+    }
     if (process.env.NODE_ENV === 'development') {
-      console.log('loadRecepciones', Math.round(performance.now() - start), 'ms')
+      console.log('loadRecepciones', Math.round(performance.now() - start), 'ms', { warm: hasWarmTray })
     }
     // NO auto-select
-  }, [])
+  }, [cacheScope])
 
   useEffect(() => { loadPOs() }, [loadPOs])
+
+  // Persist tray search & filter state across navigation
+  useEffect(() => {
+    saveTrayUiState(cacheScope, {
+      search,
+      filterTab,
+      scrollY: typeof window !== 'undefined' ? window.scrollY : (initialUi?.scrollY ?? 0),
+    })
+  }, [cacheScope, search, filterTab, initialUi?.scrollY])
+
+  // Restore scroll position when returning to tray
+  useEffect(() => {
+    if (!loading && !detailPoId && initialUi?.scrollY && typeof window !== 'undefined') {
+      window.scrollTo({ top: initialUi.scrollY, behavior: 'auto' })
+    }
+  }, [loading, detailPoId, initialUi?.scrollY])
+
+  // Warm static catalogs + selective prefetch of top visible POs (bounded concurrency, no PDFs/attachments)
+  useEffect(() => {
+    if (loading || pos.length === 0) return
+    if (prefetchedScopeRef.current === cacheScope) return
+    prefetchedScopeRef.current = cacheScope
+
+    void fetchLocationsCached(cacheScope, async () => {
+      const res = await getLocations({ pageSize: 10000 })
+      return res.data.filter(l => l.is_active)
+    })
+    void fetchWarehousesCached(cacheScope, getActiveReceiptWarehouses)
+
+    const topVisible = pos.slice(0, MAX_INITIAL_PREFETCH_POS)
+    void runWithConcurrency(topVisible, MAX_PREFETCH_CONCURRENCY, async (po) => {
+      if (po.status === 'RECEPCION_TOTAL') {
+        await Promise.all([
+          fetchReceiptDetailCached(cacheScope, po.id, () => getPurchaseOrderReceiptDetails(po.id)),
+          fetchReceiptInvoicesCached(cacheScope, po.id, () => getPurchaseOrderReceiptInvoices(po.id)),
+        ])
+      } else {
+        await Promise.all([
+          fetchWorksheetPoCached(cacheScope, po.id, () => getPurchaseOrderForReceipt(po.id)),
+          fetchReceiptInvoicesCached(cacheScope, po.id, () => getPurchaseOrderReceiptInvoices(po.id)),
+        ])
+      }
+    })
+  }, [loading, pos, cacheScope])
 
   const filteredPOs = pos.filter(po => {
     if (filterTab !== 'ALL' && classifyReceptionStatus(po.status) !== filterTab) return false
@@ -956,9 +1041,14 @@ export function RecepcionesPanel({ canViewEconomics }: { canViewEconomics: boole
   const openOperationalPdf = (poId: string) => setOperationalPdfPoId(poId)
 
   const prefetchDetail = (poId: string) => {
-    if (detailCache.current[poId] || pendingRequestsRef.current[poId]) return
+    const po = pos.find(p => p.id === poId)
+    if (po && po.status !== 'RECEPCION_TOTAL') {
+      void fetchWorksheetPoCached(cacheScope, poId, () => getPurchaseOrderForReceipt(poId))
+    }
+    void fetchReceiptInvoicesCached(cacheScope, poId, () => getPurchaseOrderReceiptInvoices(poId))
+    if (detailCache.current[poId] || getCachedReceiptDetail(cacheScope, poId) || pendingRequestsRef.current[poId]) return
     pendingRequestsRef.current[poId] = true
-    getPurchaseOrderReceiptDetails(poId).then(data => {
+    fetchReceiptDetailCached(cacheScope, poId, () => getPurchaseOrderReceiptDetails(poId)).then(data => {
       if (data) {
         detailCache.current[poId] = data
       }
@@ -993,7 +1083,29 @@ export function RecepcionesPanel({ canViewEconomics }: { canViewEconomics: boole
     )
   }
 
-  // Master-detail mode: detail open
+  // Full-width read-only consultation view for completely received POs (REC-UI-02)
+  if (detailSummary.status === 'RECEPCION_TOTAL') {
+    return (
+      <div className="w-full bg-theme-bg">
+        <ReceiptConsultationView
+          key={detailSummary.id}
+          summary={detailSummary}
+          cacheScope={cacheScope}
+          cachedDetail={detailCache.current[detailSummary.id] ?? getCachedReceiptDetail(cacheScope, detailSummary.id) ?? null}
+          onClose={closeDetail}
+          onDetailLoaded={(poId, data) => {
+            detailCache.current[poId] = data
+            setCachedReceiptDetail(cacheScope, poId, data)
+          }}
+          onOpenOperationalPdf={openOperationalPdf}
+          canViewEconomics={canViewEconomics}
+        />
+        {operationalPdfPoId && <OperationalPoPdfModal poId={operationalPdfPoId} onClose={() => setOperationalPdfPoId(null)} />}
+      </div>
+    )
+  }
+
+  // Master-detail mode: detail open for pending / partial POs
   return (
     <div className="flex h-full overflow-hidden bg-theme-surface">
 
@@ -1025,9 +1137,12 @@ export function RecepcionesPanel({ canViewEconomics }: { canViewEconomics: boole
         <DetailPanel
           key={detailSummary.id}
           summary={detailSummary}
-          cachedDetail={detailCache.current[detailSummary.id] ?? null}
+          cachedDetail={detailCache.current[detailSummary.id] ?? getCachedReceiptDetail(cacheScope, detailSummary.id) ?? null}
           onClose={closeDetail}
-          onDetailLoaded={(poId, data) => { detailCache.current[poId] = data }}
+          onDetailLoaded={(poId, data) => {
+            detailCache.current[poId] = data
+            setCachedReceiptDetail(cacheScope, poId, data)
+          }}
            receivingId={receivingId}
            onReceive={handleReceive}
            onOpenOperationalPdf={openOperationalPdf}
