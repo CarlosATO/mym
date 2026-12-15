@@ -1,0 +1,1259 @@
+'use client'
+
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { getSupplierProductRanking } from '@/app/actions/proveedores/product-ranking'
+import { getPurchasesSalesSeries } from '@/app/actions/proveedores/purchases-sales-series'
+import { cn } from '@/lib/utils'
+import {
+  createGrowthPrefetchController,
+  selectAdaptiveTopProducts,
+} from '@/modules/proveedores/lib/growth-prefetch'
+import type { ProductRankingResult } from '@/modules/proveedores/lib/product-ranking'
+import {
+  getPreviousMonthEndDate,
+  type MonthlyPurchasesSalesPoint,
+  type PurchasesSalesSeriesResult,
+  type StockoutBand,
+} from '@/modules/proveedores/lib/purchases-sales-series'
+import { ProductRankingCard } from './product-ranking-card'
+
+interface PurchasesStockPanelProps {
+  supplierId: string
+  supplierName: string | null
+  supplierRut: string | null
+  cutoffDate: string
+  canViewSales: boolean
+  isVisible?: boolean
+  cacheScope?: string
+  prefetcher?: ReturnType<typeof createGrowthPrefetchController>
+}
+
+const money = new Intl.NumberFormat('es-CL', {
+  style: 'currency',
+  currency: 'CLP',
+  maximumFractionDigits: 0,
+})
+
+const CHART_WIDTH = 880
+const CHART_HEIGHT = 192
+const PAD_LEFT = 46
+const PAD_RIGHT = 22
+const PAD_TOP = 18
+const PAD_BOTTOM = 24
+const PLOT_WIDTH = CHART_WIDTH - PAD_LEFT - PAD_RIGHT
+const PLOT_HEIGHT = CHART_HEIGHT - PAD_TOP - PAD_BOTTOM
+
+function formatAxisCompact(value: number): string {
+  const abs = Math.abs(value)
+  if (abs >= 1_000_000) {
+    const millions = value / 1_000_000
+    return `${Number.isInteger(millions) ? millions : millions.toFixed(1)} M`
+  }
+  if (abs >= 1_000) {
+    return `${Math.round(value / 1_000)} K`
+  }
+  return `${Math.round(value)}`
+}
+
+function formatMillionsLabel(value: number): string {
+  if (value === 0) return '0M'
+  const millions = value / 1_000_000
+  const rounded = Math.abs(millions) >= 10 ? Math.round(millions * 10) / 10 : Math.round(millions * 10) / 10
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)}M`
+}
+
+function formatShortDate(isoDate: string): string {
+  const [y, m, d] = isoDate.split('-')
+  if (!y || !m || !d) return isoDate
+  return `${d}-${m}-${y}`
+}
+
+function buildNiceScale(minVal: number, maxVal: number): {
+  minY: number
+  maxY: number
+  ticks: number[]
+} {
+  const safeMin = Math.min(0, minVal)
+  const safeMax = Math.max(0, maxVal)
+  const span = safeMax - safeMin
+
+  if (span <= 0) {
+    return { minY: 0, maxY: 1_000_000, ticks: [0, 250_000, 500_000, 750_000, 1_000_000] }
+  }
+
+  const rawStep = span / 4
+  const magnitude = 10 ** Math.floor(Math.log10(rawStep))
+  const residual = rawStep / magnitude
+  const niceFactor =
+    residual <= 1 ? 1 : residual <= 2 ? 2 : residual <= 2.5 ? 2.5 : residual <= 5 ? 5 : 10
+  const step = niceFactor * magnitude
+
+  const minY = Math.floor(safeMin / step) * step
+  const maxY = Math.ceil(safeMax / step) * step
+  const ticks: number[] = []
+  for (let v = minY; v <= maxY + step * 0.001; v += step) {
+    ticks.push(Math.round(v))
+  }
+  return { minY, maxY, ticks }
+}
+
+function buildSegments(
+  months: MonthlyPurchasesSalesPoint[],
+  accessor: (m: MonthlyPurchasesSalesPoint) => number | null
+): Array<Array<{ index: number; value: number }>> {
+  const segments: Array<Array<{ index: number; value: number }>> = []
+  let current: Array<{ index: number; value: number }> = []
+
+  months.forEach((m, index) => {
+    const val = accessor(m)
+    if (val === null) {
+      if (current.length > 0) {
+        segments.push(current)
+        current = []
+      }
+    } else {
+      current.push({ index, value: val })
+    }
+  })
+  if (current.length > 0) {
+    segments.push(current)
+  }
+  return segments
+}
+
+function dateToContinuousIndex(isoDate: string, months: MonthlyPurchasesSalesPoint[]): number {
+  if (months.length === 0) return 0
+  const monthKey = isoDate.slice(0, 7)
+  const day = Number(isoDate.slice(8, 10)) || 1
+  const idx = months.findIndex((m) => m.monthKey === monthKey)
+  if (idx === -1) {
+    return isoDate < months[0].from ? 0 : months.length - 1
+  }
+  const [y, m] = monthKey.split('-').map(Number)
+  const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate() || 30
+  const offset = ((day - 0.5) / daysInMonth - 0.5) * 0.85
+  return Math.max(0, Math.min(months.length - 1, idx + offset))
+}
+
+type QuarterWindowId = '12M' | 'T1' | 'T2' | 'T3' | 'T4'
+
+const QUARTER_OPTIONS: ReadonlyArray<{ id: QuarterWindowId; label: string; title: string; start: number; end: number }> = [
+  { id: '12M', label: '12M', title: 'Últimos 12 meses', start: 0, end: 12 },
+  { id: 'T1', label: 'T1', title: 'Primer trimestre de la ventana', start: 0, end: 3 },
+  { id: 'T2', label: 'T2', title: 'Segundo trimestre de la ventana', start: 3, end: 6 },
+  { id: 'T3', label: 'T3', title: 'Tercer trimestre de la ventana', start: 6, end: 9 },
+  { id: 'T4', label: 'T4', title: 'Cuarto trimestre de la ventana', start: 9, end: 12 },
+]
+
+function sumNullable(values: Array<number | null>): { total: number | null; count: number } {
+  const valid = values.filter((v): v is number => v !== null)
+  if (valid.length === 0) return { total: null, count: 0 }
+  return {
+    total: Math.round(valid.reduce((acc, v) => acc + v, 0) * 100) / 100,
+    count: valid.length,
+  }
+}
+
+function formatPctDelta(current: number | null, previous: number | null): string | null {
+  if (current === null || previous === null || previous === 0) return null
+  const pct = ((current - previous) / Math.abs(previous)) * 100
+  const sign = pct > 0 ? '+' : ''
+  return `${sign}${pct.toFixed(1)}%`
+}
+
+export function PurchasesStockPanel({
+  supplierId,
+  supplierName,
+  supplierRut,
+  cutoffDate,
+  canViewSales,
+  isVisible = true,
+  cacheScope = 'default',
+  prefetcher: externalPrefetcher,
+}: PurchasesStockPanelProps) {
+  const [seriesState, setSeriesState] = useState<{
+    key: string
+    data: PurchasesSalesSeriesResult | null
+    error: string | null
+  } | null>(null)
+  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null)
+  const [hoveredBandIndex, setHoveredBandIndex] = useState<number | null>(null)
+  const [pinnedBandIndex, setPinnedBandIndex] = useState<number | null>(null)
+  const [selectedWindow, setSelectedWindow] = useState<QuarterWindowId>('12M')
+  const [selectedSku, setSelectedSku] = useState<string | null>(null)
+  const [rankingState, setRankingState] = useState<{
+    key: string
+    data: ProductRankingResult | null
+    error: string | null
+  } | null>(null)
+  const hoverSkuTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const localPrefetcherRef = useRef<ReturnType<typeof createGrowthPrefetchController> | null>(null)
+  if (!externalPrefetcher && !localPrefetcherRef.current) {
+    localPrefetcherRef.current = createGrowthPrefetchController()
+  }
+  const prefetcher = externalPrefetcher ?? localPrefetcherRef.current!
+
+  const supplierContextKey =
+    canViewSales && supplierId && cutoffDate
+      ? `${cacheScope}|purchases-sales|${supplierId}|${cutoffDate}`
+      : ''
+  const requestKey = supplierContextKey
+    ? `${supplierContextKey}|${selectedSku || 'ALL'}`
+    : ''
+  const rankingKey =
+    canViewSales && supplierId && cutoffDate
+      ? `${cacheScope}|product-ranking|${supplierId}|${cutoffDate}`
+      : ''
+
+  function clearSkuHoverTimer() {
+    if (hoverSkuTimerRef.current) {
+      clearTimeout(hoverSkuTimerRef.current)
+      hoverSkuTimerRef.current = null
+    }
+  }
+
+  useEffect(() => {
+    setSelectedSku(null)
+    clearSkuHoverTimer()
+  }, [supplierId, cutoffDate])
+
+  useEffect(() => {
+    setPinnedBandIndex(null)
+    setHoveredBandIndex(null)
+  }, [requestKey])
+
+  useEffect(() => {
+    if (externalPrefetcher) return
+    prefetcher.invalidateAll()
+  }, [cacheScope, prefetcher, externalPrefetcher])
+
+  useEffect(() => {
+    if (externalPrefetcher) return
+    const onInvalidate = () => prefetcher.invalidateAll()
+    window.addEventListener('proveedores:growth-invalidate', onInvalidate)
+    window.addEventListener('bsale-sync-updated', onInvalidate)
+    return () => {
+      window.removeEventListener('proveedores:growth-invalidate', onInvalidate)
+      window.removeEventListener('bsale-sync-updated', onInvalidate)
+    }
+  }, [prefetcher, externalPrefetcher])
+
+  useEffect(() => {
+    if (!requestKey || !isVisible) return
+    let cancelled = false
+
+    const fetchSeries = async (targetCutoff: string, targetSku: string | null) => {
+      const response = await getPurchasesSalesSeries({
+        supplierId,
+        cutoffDate: targetCutoff,
+        sku: targetSku ?? undefined,
+      })
+      if (!response.ok) {
+        throw new Error(response.error)
+      }
+      return response.data
+    }
+
+    void prefetcher
+      .fetchWithReuse(requestKey, () => fetchSeries(cutoffDate, selectedSku), 'direct')
+      .then(({ value }) => {
+        if (cancelled) return
+        setSeriesState({ key: requestKey, data: value, error: null })
+
+        // Precarga selectiva de bajo costo (concurrencia 1): cierre del mes calendario anterior
+        if (!selectedSku) {
+          const prevCutoff = getPreviousMonthEndDate(cutoffDate)
+          if (prevCutoff && prevCutoff !== cutoffDate) {
+            const prevKey = `${cacheScope}|purchases-sales|${supplierId}|${prevCutoff}|ALL`
+            prefetcher.enqueuePrefetch(prevKey, 1, () => fetchSeries(prevCutoff, null))
+          }
+        }
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return
+        setSeriesState({
+          key: requestKey,
+          data: null,
+          error:
+            error instanceof Error
+              ? error.message
+              : 'No se pudo cargar la evolución de compras y ventas.',
+        })
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [requestKey, isVisible, supplierId, cutoffDate, selectedSku, cacheScope, prefetcher])
+
+  // Carga consolidada única del ranking de productos (solo cuando la pestaña está visible; en segundo plano lo hace el selector maestro)
+  useEffect(() => {
+    if (!rankingKey || !isVisible) return
+    let cancelled = false
+
+    void prefetcher
+      .fetchWithReuse(
+        rankingKey,
+        async () => {
+          const res = await getSupplierProductRanking({ supplierId, cutoffDate })
+          if (!res.ok) throw new Error(res.error)
+          return res.data
+        },
+        'direct'
+      )
+      .then(({ value }) => {
+        if (cancelled) return
+        setRankingState({ key: rankingKey, data: value, error: null })
+        // Precarga selectiva adaptativa (hasta 3 SKU con mayor participación en ventas, tope 70%, concurrencia 1)
+        const topSkus = selectAdaptiveTopProducts(
+          value.items,
+          prefetcher.getDynamicCommuneLimit()
+        )
+        if (supplierContextKey) {
+          topSkus.forEach((item, index) => {
+            const topSkuKey = `${supplierContextKey}|${item.sku}`
+            prefetcher.enqueuePrefetch(topSkuKey, 3 + index, async () => {
+              const res = await getPurchasesSalesSeries({
+                supplierId,
+                cutoffDate,
+                sku: item.sku,
+              })
+              if (!res.ok) throw new Error(res.error)
+              return res.data
+            })
+          })
+        }
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setRankingState({
+            key: rankingKey,
+            data: null,
+            error: error instanceof Error ? error.message : 'No se pudo cargar el ranking de productos.',
+          })
+        }
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [rankingKey, isVisible, supplierId, cutoffDate, prefetcher])
+
+  function handleHoverSku(sku: string) {
+    if (!supplierContextKey || sku === selectedSku) return
+    clearSkuHoverTimer()
+    hoverSkuTimerRef.current = setTimeout(() => {
+      const skuKey = `${supplierContextKey}|${sku}`
+      prefetcher.enqueuePrefetch(skuKey, 2, async () => {
+        const res = await getPurchasesSalesSeries({ supplierId, cutoffDate, sku })
+        if (!res.ok) throw new Error(res.error)
+        return res.data
+      })
+    }, 120)
+  }
+
+  const activeData = seriesState?.key === requestKey ? seriesState.data : null
+  const activeError = seriesState?.key === requestKey ? seriesState.error : null
+  const isLoading = Boolean(requestKey) && seriesState?.key !== requestKey
+
+  const statusText = !canViewSales
+    ? 'Se requieren permisos comerciales para consultar compras y ventas.'
+    : !supplierId
+      ? 'Seleccione un proveedor en el selector maestro.'
+      : isLoading
+        ? 'Cargando evolución de compras, ventas y quiebres…'
+        : activeError
+
+  const allMonths = activeData?.months ?? []
+  const allStockoutBands = activeData?.stockoutBands ?? []
+
+  const activeWindowOption =
+    QUARTER_OPTIONS.find((opt) => opt.id === selectedWindow) ?? QUARTER_OPTIONS[0]
+
+  const months = useMemo(() => {
+    if (allMonths.length === 0 || selectedWindow === '12M') return allMonths
+    return allMonths.slice(activeWindowOption.start, activeWindowOption.end)
+  }, [allMonths, selectedWindow, activeWindowOption])
+
+  const visibleFrom = months[0]?.from ?? activeData?.from ?? ''
+  const visibleTo = months[months.length - 1]?.to ?? activeData?.to ?? cutoffDate
+
+  const stockoutBands = useMemo(() => {
+    if (!visibleFrom || !visibleTo || selectedWindow === '12M') return allStockoutBands
+    return allStockoutBands
+      .filter((b) => b.endDate >= visibleFrom && b.startDate <= visibleTo)
+      .map((b) => {
+        const startDate = b.startDate < visibleFrom ? visibleFrom : b.startDate
+        const endDate = b.endDate > visibleTo ? visibleTo : b.endDate
+        const [sy, sm, sd] = startDate.split('-').map(Number)
+        const [ey, em, ed] = endDate.split('-').map(Number)
+        const durationDays = Math.max(
+          1,
+          Math.round((Date.UTC(ey, em - 1, ed) - Date.UTC(sy, sm - 1, sd)) / 86_400_000) + 1
+        )
+        return { ...b, startDate, endDate, durationDays }
+      })
+  }, [allStockoutBands, visibleFrom, visibleTo, selectedWindow])
+
+  const visibleTotals = useMemo(() => {
+    if (selectedWindow === '12M' && activeData) return activeData.totals
+    const p = sumNullable(months.map((m) => m.purchasesNet))
+    const s = sumNullable(months.map((m) => m.salesNet))
+    const u = sumNullable(months.map((m) => m.profitNet))
+    return {
+      purchasesNet: p.total,
+      purchasesObservedMonths: p.count,
+      salesNet: s.total,
+      salesObservedMonths: s.count,
+      profitNet: u.total,
+      profitObservedMonths: u.count,
+      stockoutEventsCount: stockoutBands.length,
+      stockoutTotalDays: stockoutBands.reduce((acc, b) => acc + b.durationDays, 0),
+    }
+  }, [selectedWindow, activeData, months, stockoutBands])
+
+  const quarterComparison = useMemo(() => {
+    if (selectedWindow === '12M' || allMonths.length < 12) return null
+    const qIndex = QUARTER_OPTIONS.findIndex((opt) => opt.id === selectedWindow)
+    if (qIndex <= 1) return null
+    const prevOpt = QUARTER_OPTIONS[qIndex - 1]
+    const prevMonths = allMonths.slice(prevOpt.start, prevOpt.end)
+    const prevSales = sumNullable(prevMonths.map((m) => m.salesNet)).total
+    const prevPurchases = sumNullable(prevMonths.map((m) => m.purchasesNet)).total
+    const prevProfit = sumNullable(prevMonths.map((m) => m.profitNet)).total
+    return {
+      prevLabel: prevOpt.label,
+      salesDelta: formatPctDelta(visibleTotals.salesNet, prevSales),
+      purchasesDelta: formatPctDelta(visibleTotals.purchasesNet, prevPurchases),
+      profitDelta: formatPctDelta(visibleTotals.profitNet, prevProfit),
+    }
+  }, [selectedWindow, allMonths, visibleTotals])
+
+  const partialMonth = months.find((m) => m.isPartial) ?? null
+
+  const { minY, maxY, ticks } = useMemo(() => {
+    const values: number[] = []
+    for (const m of months) {
+      if (m.purchasesNet !== null) values.push(m.purchasesNet)
+      if (m.salesNet !== null) values.push(m.salesNet)
+      if (m.profitNet !== null) values.push(m.profitNet)
+    }
+    if (values.length === 0) return buildNiceScale(0, 1_000_000)
+    return buildNiceScale(Math.min(...values), Math.max(...values))
+  }, [months])
+
+  const xInset = months.length <= 4 ? 32 : 0
+  const usablePlotWidth = PLOT_WIDTH - xInset * 2
+  const xAt = (index: number) =>
+    months.length <= 1
+      ? PAD_LEFT + PLOT_WIDTH / 2
+      : PAD_LEFT + xInset + (index / (months.length - 1)) * usablePlotWidth
+
+  const yAt = (value: number) => {
+    const span = maxY - minY || 1
+    return PAD_TOP + ((maxY - value) / span) * PLOT_HEIGHT
+  }
+
+  const purchaseSegments = useMemo(
+    () => buildSegments(months, (m) => m.purchasesNet),
+    [months]
+  )
+  const salesSegments = useMemo(() => buildSegments(months, (m) => m.salesNet), [months])
+  const profitSegments = useMemo(() => buildSegments(months, (m) => m.profitNet), [months])
+
+  const plottedBands = useMemo(() => {
+    return stockoutBands.map((band, index) => {
+      const xStart = xAt(dateToContinuousIndex(band.startDate, months))
+      const xEnd = xAt(dateToContinuousIndex(band.endDate, months))
+      const rawWidth = xEnd - xStart
+      const width = Math.max(10, rawWidth)
+      const x = Math.min(PAD_LEFT + PLOT_WIDTH - width, rawWidth < 10 ? xStart - (10 - rawWidth) / 2 : xStart)
+      return {
+        ...band,
+        index,
+        x: Math.max(PAD_LEFT, x),
+        width,
+      }
+    })
+  }, [stockoutBands, months])
+
+  const activeBandIndex = hoveredBandIndex ?? pinnedBandIndex
+  const activeBand: (StockoutBand & { index: number; x: number; width: number }) | null =
+    activeBandIndex !== null ? plottedBands[activeBandIndex] ?? null : null
+  const hoveredMonth =
+    activeBand === null && hoveredIndex !== null ? months[hoveredIndex] ?? null : null
+
+  function handleChartMouseMove(event: React.MouseEvent<SVGSVGElement>) {
+    if (months.length === 0) return
+    const rect = event.currentTarget.getBoundingClientRect()
+    if (!rect.width) return
+    const svgX = ((event.clientX - rect.left) / rect.width) * CHART_WIDTH
+    const clampedRatio = Math.max(0, Math.min(1, (svgX - (PAD_LEFT + xInset)) / (usablePlotWidth || 1)))
+    const nearestIndex = Math.round(clampedRatio * (months.length - 1))
+    setHoveredIndex(nearestIndex)
+  }
+
+  return (
+    <div className="flex min-h-0 w-full flex-col gap-1.5">
+      {statusText && (
+        <p
+          role="status"
+          className="rounded-md border border-theme-border bg-theme-surface/50 px-2.5 py-1 text-[11px] text-theme-text-muted"
+        >
+          {statusText}
+        </p>
+      )}
+
+      <div className="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,60fr)_minmax(0,40fr)] xl:items-start">
+        {/* Columna izquierda (~60%): KPI + gráfico */}
+        <div className="flex min-w-0 flex-col gap-1.5">
+
+      {/* Banda ejecutiva compacta */}
+      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-5">
+        <div className="rounded-lg border border-theme-border bg-theme-surface/75 px-2.5 py-1.5">
+          <div className="flex items-center gap-1.5">
+            <span className="h-1.5 w-1.5 rounded-full bg-[#1d8cf8]" aria-hidden="true" />
+            <p className="text-[9.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
+              Compras {selectedWindow}
+            </p>
+          </div>
+          <div className="mt-0.5 flex items-baseline justify-between gap-1.5">
+            <p className="truncate text-xs font-bold text-theme-text sm:text-sm">
+              {selectedSku
+                ? 'No disp. por SKU'
+                : visibleTotals.purchasesNet !== null
+                  ? money.format(visibleTotals.purchasesNet)
+                  : 'Sin datos'}
+            </p>
+            <span className="shrink-0 text-[9.5px] text-theme-text-muted">
+              {selectedSku ? 'Solo proveedor' : activeData ? `${visibleTotals.purchasesObservedMonths}/${months.length}m` : '—'}
+            </span>
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-theme-border bg-theme-surface/75 px-2.5 py-1.5">
+          <div className="flex items-center gap-1.5">
+            <span className="h-1.5 w-1.5 rounded-full bg-[#10b981]" aria-hidden="true" />
+            <p className="text-[9.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
+              Ventas {selectedWindow}
+            </p>
+          </div>
+          <div className="mt-0.5 flex items-baseline justify-between gap-1.5">
+            <p className="truncate text-xs font-bold text-theme-text sm:text-sm">
+              {visibleTotals.salesNet !== null
+                ? money.format(visibleTotals.salesNet)
+                : 'Sin datos'}
+            </p>
+            <span className="shrink-0 text-[9.5px] text-theme-text-muted">
+              {activeData ? `${visibleTotals.salesObservedMonths}/${months.length}m` : '—'}
+            </span>
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-theme-border bg-theme-surface/75 px-2.5 py-1.5">
+          <div className="flex items-center gap-1.5">
+            <span className="h-1.5 w-1.5 rounded-full bg-[#f59e0b]" aria-hidden="true" />
+            <p className="text-[9.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
+              Utilidad {selectedWindow}
+            </p>
+          </div>
+          <div className="mt-0.5 flex items-baseline justify-between gap-1.5">
+            <p className="truncate text-xs font-bold text-theme-text sm:text-sm">
+              {visibleTotals.profitNet !== null
+                ? money.format(visibleTotals.profitNet)
+                : 'Sin datos'}
+            </p>
+            <span className="shrink-0 text-[9.5px] text-theme-text-muted">
+              {visibleTotals.profitNet !== null && visibleTotals.salesNet
+                ? `${((visibleTotals.profitNet / visibleTotals.salesNet) * 100).toFixed(1)}%`
+                : activeData
+                  ? `${visibleTotals.profitObservedMonths}/${months.length}m`
+                  : '—'}
+            </span>
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-theme-border bg-theme-surface/75 px-2.5 py-1.5">
+          <div className="flex items-center gap-1.5">
+            <span className="h-1.5 w-1.5 rounded-full bg-[#ef4444]" aria-hidden="true" />
+            <p className="text-[9.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
+              Quiebres
+            </p>
+          </div>
+          <div className="mt-0.5 flex items-baseline justify-between gap-1.5">
+            <p className="truncate text-xs font-bold text-theme-text sm:text-sm">
+              {activeData
+                ? visibleTotals.stockoutEventsCount > 0
+                  ? `${visibleTotals.stockoutEventsCount} período${visibleTotals.stockoutEventsCount === 1 ? '' : 's'}`
+                  : 'Sin quiebres (60d)'
+                : '—'}
+            </p>
+            {activeData && visibleTotals.stockoutTotalDays > 0 && (
+              <span className="shrink-0 text-[9.5px] font-medium text-red-500 dark:text-red-400">
+                {visibleTotals.stockoutTotalDays}d
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="col-span-2 rounded-lg border border-theme-border bg-theme-surface/75 px-2.5 py-1.5 sm:col-span-1">
+          <p className="text-[9.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
+            Ventana ({selectedWindow})
+          </p>
+          <p className="mt-0.5 truncate text-[11px] font-semibold text-theme-text sm:text-xs">
+            {activeData ? `${visibleFrom} — ${visibleTo}` : `Corte ${cutoffDate}`}
+          </p>
+          <p className="text-[9.5px] text-theme-text-muted">
+            {partialMonth ? `* ${partialMonth.label} parcial al ${partialMonth.to}` : 'Meses completos'}
+          </p>
+        </div>
+      </div>
+
+      {/* Tarjeta principal del gráfico */}
+      <section className="relative flex flex-col rounded-xl border border-theme-border bg-theme-surface/90 p-3">
+        {/* Cabecera fija: título a la izquierda, selector y leyenda anclados a la derecha */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-theme-border/60 pb-2">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm font-bold tracking-tight text-theme-text">
+                Evolución de compras, ventas y quiebres
+              </h2>
+              {selectedSku && (
+                <>
+                  <span className="rounded bg-theme-accent/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-theme-accent">
+                    SKU: {selectedSku}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSku(null)}
+                    className="rounded border border-theme-border bg-theme-bg/70 px-1.5 py-0.5 text-[10px] font-semibold text-theme-text-muted hover:border-theme-accent/60 hover:text-theme-text"
+                  >
+                    Ver consolidado
+                  </button>
+                </>
+              )}
+            </div>
+            <p className="truncate text-[10.5px] text-theme-text-muted">
+              {selectedSku
+                ? `Detalle individual SKU ${selectedSku} · Ventas y quiebres reales (compras no disponibles por SKU)`
+                : supplierName
+                  ? `${supplierName}${supplierRut ? ` · RUT ${supplierRut}` : ''} · Consolidado empresa sin IVA`
+                  : 'Consolidado empresa sin IVA · Últimos 12 meses'}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            {/* Selector delicado de trimestres (posición estable) */}
+            <div
+              role="group"
+              aria-label="Seleccionar período trimestral"
+              className="inline-flex items-center rounded-md border border-theme-border bg-theme-bg/60 p-0.5"
+            >
+              {QUARTER_OPTIONS.map((opt) => {
+                const slice = allMonths.slice(opt.start, opt.end)
+                const rangeText =
+                  opt.id !== '12M' && slice.length >= 2
+                    ? `${slice[0].label}–${slice[slice.length - 1].label}`
+                    : null
+                const isActive = selectedWindow === opt.id
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={isActive}
+                    title={rangeText ? `${opt.title} (${rangeText})` : opt.title}
+                    disabled={allMonths.length === 0}
+                    onClick={() => {
+                      setSelectedWindow(opt.id)
+                      setHoveredIndex(null)
+                      setHoveredBandIndex(null)
+                      setPinnedBandIndex(null)
+                    }}
+                    className={cn(
+                      'inline-flex items-baseline gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-semibold transition-colors disabled:opacity-40',
+                      isActive
+                        ? 'bg-theme-accent text-white'
+                        : 'text-theme-text-muted hover:text-theme-text'
+                    )}
+                  >
+                    <span>{opt.label}</span>
+                    {rangeText && (
+                      <span
+                        className={cn(
+                          'hidden text-[9px] font-normal md:inline',
+                          isActive ? 'text-white/80' : 'text-theme-text-muted/75'
+                        )}
+                      >
+                        {rangeText}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] font-medium text-theme-text-muted">
+              <span className="inline-flex items-center gap-1">
+                <span className="h-1.5 w-1.5 rounded-full bg-[#1d8cf8]" aria-hidden="true" />
+                <span>Compras</span>
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-1.5 w-1.5 rounded-full bg-[#10b981]" aria-hidden="true" />
+                <span>Ventas</span>
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-1.5 w-1.5 rounded-full bg-[#f59e0b]" aria-hidden="true" />
+                <span>Utilidad</span>
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2 w-1.5 rounded-[2px] border border-red-500/70 bg-red-500/25" aria-hidden="true" />
+                <span>Quiebre</span>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Línea contextual fija (siempre ocupa 1 línea para evitar saltos verticales del gráfico) */}
+        <div className="mt-1.5 flex min-h-[18px] flex-wrap items-center justify-between gap-2 text-[10px] text-theme-text-muted">
+          {quarterComparison ? (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+              <span className="font-semibold text-theme-text">
+                Comparativa {selectedWindow} vs {quarterComparison.prevLabel}:
+              </span>
+              {quarterComparison.purchasesDelta && (
+                <span>
+                  Compras <strong className="text-theme-text">{quarterComparison.purchasesDelta}</strong>
+                </span>
+              )}
+              {quarterComparison.salesDelta && (
+                <span>
+                  Ventas <strong className="text-theme-text">{quarterComparison.salesDelta}</strong>
+                </span>
+              )}
+              {quarterComparison.profitDelta && (
+                <span>
+                  Utilidad <strong className="text-theme-text">{quarterComparison.profitDelta}</strong>
+                </span>
+              )}
+            </div>
+          ) : (
+            <span>
+              {selectedWindow === '12M'
+                ? 'Vista general de los últimos 12 meses calendario'
+                : `Primer trimestre de la ventana (${visibleFrom} — ${visibleTo})`}
+            </span>
+          )}
+          {partialMonth && (
+            <span className="font-medium text-amber-600 dark:text-amber-300">
+              * {partialMonth.fullLabel} parcial al {partialMonth.to}
+            </span>
+          )}
+        </div>
+
+        {/* Gráfico SVG compacto */}
+        <div className="relative mt-1 w-full overflow-x-auto">
+          {months.length > 0 ? (
+            <svg
+              viewBox={`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`}
+              preserveAspectRatio="xMinYMid meet"
+              className="h-auto max-h-[205px] min-w-[520px] w-full select-none"
+              role="img"
+              aria-label="Gráfico mensual de compras netas, ventas netas sin IVA y períodos con quiebres de stock"
+              onMouseMove={handleChartMouseMove}
+              onMouseLeave={() => {
+                setHoveredIndex(null)
+                setHoveredBandIndex(null)
+              }}
+            >
+              {/* Grilla horizontal y etiquetas Y */}
+              {ticks.map((tick) => {
+                const y = yAt(tick)
+                return (
+                  <g key={tick}>
+                    <line
+                      x1={PAD_LEFT}
+                      y1={y}
+                      x2={CHART_WIDTH - PAD_RIGHT}
+                      y2={y}
+                      stroke="currentColor"
+                      strokeOpacity={tick === 0 ? 0.25 : 0.12}
+                      strokeDasharray={tick === 0 ? undefined : '3 4'}
+                      className="text-theme-text-muted"
+                    />
+                    <text
+                      x={PAD_LEFT - 10}
+                      y={y + 3.5}
+                      textAnchor="end"
+                      className="fill-theme-text-muted text-[10.5px] font-medium"
+                    >
+                      {formatAxisCompact(tick)}
+                    </text>
+                  </g>
+                )
+              })}
+
+              {/* Franjas verticales rojas: períodos con quiebre de stock */}
+              {plottedBands.map((band) => {
+                const isActive = activeBandIndex === band.index
+                return (
+                  <g
+                    key={`${band.startDate}-${band.endDate}`}
+                    className="cursor-pointer"
+                    onMouseEnter={() => setHoveredBandIndex(band.index)}
+                    onMouseLeave={() => setHoveredBandIndex(null)}
+                    onClick={() =>
+                      setPinnedBandIndex((curr) => (curr === band.index ? null : band.index))
+                    }
+                  >
+                    <rect
+                      x={band.x}
+                      y={PAD_TOP}
+                      width={band.width}
+                      height={PLOT_HEIGHT}
+                      rx={2}
+                      fill="#ef4444"
+                      fillOpacity={isActive ? 0.28 : 0.14}
+                    />
+                    <line
+                      x1={band.x}
+                      y1={PAD_TOP}
+                      x2={band.x}
+                      y2={PAD_TOP + PLOT_HEIGHT}
+                      stroke="#ef4444"
+                      strokeOpacity={isActive ? 0.9 : 0.5}
+                      strokeWidth={isActive ? 2 : 1.5}
+                    />
+                  </g>
+                )
+              })}
+
+              {/* Guía vertical al posicionar el cursor sobre meses */}
+              {activeBand === null && hoveredIndex !== null && (
+                <line
+                  x1={xAt(hoveredIndex)}
+                  y1={PAD_TOP}
+                  x2={xAt(hoveredIndex)}
+                  y2={PAD_TOP + PLOT_HEIGHT}
+                  stroke="currentColor"
+                  strokeOpacity={0.25}
+                  strokeDasharray="3 3"
+                  className="text-theme-text"
+                />
+              )}
+
+              {/* Línea verde: ventas netas mensuales sin IVA */}
+              {salesSegments.map((seg, idx) =>
+                seg.length >= 2 ? (
+                  <polyline
+                    key={`sales-${idx}`}
+                    fill="none"
+                    stroke="#10b981"
+                    strokeWidth={2.25}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    points={seg
+                      .map((p) => `${xAt(p.index).toFixed(1)},${yAt(p.value).toFixed(1)}`)
+                      .join(' ')}
+                  />
+                ) : (
+                  <line
+                    key={`sales-single-${idx}`}
+                    x1={xAt(seg[0].index) - 5}
+                    y1={yAt(seg[0].value)}
+                    x2={xAt(seg[0].index) + 5}
+                    y2={yAt(seg[0].value)}
+                    stroke="#10b981"
+                    strokeWidth={2.75}
+                    strokeLinecap="round"
+                  />
+                )
+              )}
+
+              {/* Línea azul: compras netas mensuales sin IVA */}
+              {purchaseSegments.map((seg, idx) =>
+                seg.length >= 2 ? (
+                  <polyline
+                    key={`purchases-${idx}`}
+                    fill="none"
+                    stroke="#1d8cf8"
+                    strokeWidth={2.25}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    points={seg
+                      .map((p) => `${xAt(p.index).toFixed(1)},${yAt(p.value).toFixed(1)}`)
+                      .join(' ')}
+                  />
+                ) : (
+                  <line
+                    key={`purchases-single-${idx}`}
+                    x1={xAt(seg[0].index) - 5}
+                    y1={yAt(seg[0].value)}
+                    x2={xAt(seg[0].index) + 5}
+                    y2={yAt(seg[0].value)}
+                    stroke="#1d8cf8"
+                    strokeWidth={2.75}
+                    strokeLinecap="round"
+                  />
+                )
+              )}
+
+              {/* Línea ámbar: utilidad mensual (ventas netas - COGS) */}
+              {profitSegments.map((seg, idx) =>
+                seg.length >= 2 ? (
+                  <polyline
+                    key={`profit-${idx}`}
+                    fill="none"
+                    stroke="#f59e0b"
+                    strokeWidth={2}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    points={seg
+                      .map((p) => `${xAt(p.index).toFixed(1)},${yAt(p.value).toFixed(1)}`)
+                      .join(' ')}
+                  />
+                ) : (
+                  <line
+                    key={`profit-single-${idx}`}
+                    x1={xAt(seg[0].index) - 5}
+                    y1={yAt(seg[0].value)}
+                    x2={xAt(seg[0].index) + 5}
+                    y2={yAt(seg[0].value)}
+                    stroke="#f59e0b"
+                    strokeWidth={2.5}
+                    strokeLinecap="round"
+                  />
+                )
+              )}
+
+              {/* Montos mensuales en millones sobre las líneas (sin puntos visibles) */}
+              {months.map((month, index) => {
+                const x = xAt(index)
+                const hasPurchases = month.purchasesNet !== null
+                const hasSales = month.salesNet !== null
+                const hasProfit = month.profitNet !== null
+                if (!hasPurchases && !hasSales && !hasProfit) return null
+
+                const yP = hasPurchases ? yAt(month.purchasesNet!) : null
+                const yS = hasSales ? yAt(month.salesNet!) : null
+                const yU = hasProfit ? yAt(month.profitNet!) : null
+                const closePS = yP !== null && yS !== null && Math.abs(yP - yS) < 16
+
+                const purchaseDy =
+                  yP === null
+                    ? 0
+                    : closePS && month.purchasesNet! < month.salesNet!
+                      ? 12
+                      : -6
+                const salesDy =
+                  yS === null
+                    ? 0
+                    : closePS && month.salesNet! <= month.purchasesNet!
+                      ? 12
+                      : -6
+                const profitDy =
+                  yU === null
+                    ? 0
+                    : (yS !== null && Math.abs(yU - yS) < 14) || (yP !== null && Math.abs(yU - yP) < 14)
+                      ? 12
+                      : -6
+
+                return (
+                  <g key={`labels-${month.monthKey}`} className="pointer-events-none">
+                    {yS !== null && (
+                      <text
+                        x={x}
+                        y={Math.min(PAD_TOP + PLOT_HEIGHT - 2, Math.max(10, yS + salesDy))}
+                        textAnchor="middle"
+                        paintOrder="stroke"
+                        stroke="currentColor"
+                        strokeOpacity={0.85}
+                        strokeWidth={3}
+                        className="fill-[#34d399] stroke-theme-surface text-[9.5px] font-semibold"
+                      >
+                        {formatMillionsLabel(month.salesNet!)}
+                      </text>
+                    )}
+                    {yP !== null && (
+                      <text
+                        x={x}
+                        y={Math.min(PAD_TOP + PLOT_HEIGHT - 2, Math.max(10, yP + purchaseDy))}
+                        textAnchor="middle"
+                        paintOrder="stroke"
+                        stroke="currentColor"
+                        strokeOpacity={0.85}
+                        strokeWidth={3}
+                        className="fill-[#60a5fa] stroke-theme-surface text-[9.5px] font-semibold"
+                      >
+                        {formatMillionsLabel(month.purchasesNet!)}
+                      </text>
+                    )}
+                    {yU !== null && (
+                      <text
+                        x={x}
+                        y={Math.min(PAD_TOP + PLOT_HEIGHT - 2, Math.max(10, yU + profitDy))}
+                        textAnchor="middle"
+                        paintOrder="stroke"
+                        stroke="currentColor"
+                        strokeOpacity={0.85}
+                        strokeWidth={3}
+                        className="fill-[#fbbf24] stroke-theme-surface text-[9.5px] font-semibold"
+                      >
+                        {formatMillionsLabel(month.profitNet!)}
+                      </text>
+                    )}
+                  </g>
+                )
+              })}
+
+              {/* Indicador temporal solo bajo cursor */}
+              {hoveredMonth && hoveredIndex !== null && (
+                <>
+                  {hoveredMonth.salesNet !== null && (
+                    <circle
+                      cx={xAt(hoveredIndex)}
+                      cy={yAt(hoveredMonth.salesNet)}
+                      r={4}
+                      fill="#10b981"
+                      stroke="#ffffff"
+                      strokeWidth={1.5}
+                    />
+                  )}
+                  {hoveredMonth.purchasesNet !== null && (
+                    <circle
+                      cx={xAt(hoveredIndex)}
+                      cy={yAt(hoveredMonth.purchasesNet)}
+                      r={4}
+                      fill="#1d8cf8"
+                      stroke="#ffffff"
+                      strokeWidth={1.5}
+                    />
+                  )}
+                  {hoveredMonth.profitNet !== null && (
+                    <circle
+                      cx={xAt(hoveredIndex)}
+                      cy={yAt(hoveredMonth.profitNet)}
+                      r={4}
+                      fill="#f59e0b"
+                      stroke="#ffffff"
+                      strokeWidth={1.5}
+                    />
+                  )}
+                </>
+              )}
+
+              {/* Eje horizontal mensual */}
+              {months.map((month, index) => (
+                <text
+                  key={month.monthKey}
+                  x={xAt(index)}
+                  y={CHART_HEIGHT - 8}
+                  textAnchor="middle"
+                  className={
+                    month.isPartial
+                      ? 'fill-amber-500 text-[10.5px] font-bold'
+                      : 'fill-theme-text-muted text-[10.5px] font-medium'
+                  }
+                >
+                  {month.isPartial ? `${month.label}*` : month.label}
+                </text>
+              ))}
+            </svg>
+          ) : (
+            <div className="flex h-48 items-center justify-center rounded-lg border border-dashed border-theme-border bg-theme-bg/30 text-xs text-theme-text-muted">
+              {isLoading
+                ? 'Cargando serie mensual real…'
+                : 'Seleccione un proveedor para visualizar compras, ventas y quiebres de stock.'}
+            </div>
+          )}
+
+          {/* Detalle contextual de quiebre al interactuar con período rojo */}
+          {activeBand && (
+            <div
+              className="absolute top-2 z-20 w-64 rounded-lg border border-red-500/35 bg-theme-surface/95 p-3 shadow-lg backdrop-blur-sm"
+              style={{
+                left: activeBand.x > CHART_WIDTH * 0.55 ? '0.75rem' : undefined,
+                right: activeBand.x <= CHART_WIDTH * 0.55 ? '0.75rem' : undefined,
+              }}
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-theme-border/70 pb-1.5">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-theme-text">
+                  <span className="h-2 w-2 rounded-full bg-[#ef4444]" />
+                  Quiebre observado
+                </span>
+                <div className="flex items-center gap-1">
+                  {activeBand.isOpen && (
+                    <span className="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-red-600 dark:text-red-300">
+                      Activo
+                    </span>
+                  )}
+                  {pinnedBandIndex === activeBand.index && (
+                    <button
+                      type="button"
+                      onClick={() => setPinnedBandIndex(null)}
+                      className="rounded px-1 text-[10px] font-semibold text-theme-text-muted hover:text-theme-text"
+                      aria-label="Cerrar detalle de quiebre"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="mt-2 space-y-1 text-xs">
+                <p className="font-semibold text-theme-text">
+                  {activeBand.affectedSkusCount} SKU afectado{activeBand.affectedSkusCount === 1 ? '' : 's'} · Duración: {activeBand.durationDays} día{activeBand.durationDays === 1 ? '' : 's'}
+                </p>
+                <div className="grid grid-cols-2 gap-2 pt-0.5 text-[11px] text-theme-text-muted">
+                  <div>
+                    <span className="block text-[10px] uppercase tracking-wide">Inicio</span>
+                    <strong className="font-medium text-theme-text">
+                      {formatShortDate(activeBand.startDate)}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] uppercase tracking-wide">Término</span>
+                    <strong className="font-medium text-theme-text">
+                      {formatShortDate(activeBand.endDate)}
+                    </strong>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Tooltip exacto de compras y ventas al posicionar el cursor */}
+          {hoveredMonth && hoveredIndex !== null && (
+            <div
+              className="pointer-events-none absolute top-2 z-10 w-60 rounded-lg border border-theme-border bg-theme-surface/95 p-2.5 shadow-lg backdrop-blur-sm"
+              style={{
+                left: hoveredIndex >= 7 ? '0.75rem' : undefined,
+                right: hoveredIndex < 7 ? '0.75rem' : undefined,
+              }}
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-theme-border/70 pb-1">
+                <span className="text-xs font-bold text-theme-text">
+                  {hoveredMonth.fullLabel}
+                </span>
+                {hoveredMonth.isPartial && (
+                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-600 dark:text-amber-300">
+                    Parcial
+                  </span>
+                )}
+              </div>
+              <div className="mt-1.5 space-y-1.5 text-[11px]">
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-theme-text-muted">
+                      <span className="h-2 w-2 rounded-full bg-[#1d8cf8]" />
+                      Compras
+                    </span>
+                    <span className="font-semibold text-theme-text">
+                      {hoveredMonth.purchasesNet !== null
+                        ? money.format(hoveredMonth.purchasesNet)
+                        : 'Sin información'}
+                    </span>
+                  </div>
+                  {hoveredMonth.purchasesNote && (
+                    <p className="text-[10px] text-theme-text-muted/85">{hoveredMonth.purchasesNote}</p>
+                  )}
+                </div>
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-theme-text-muted">
+                      <span className="h-2 w-2 rounded-full bg-[#10b981]" />
+                      Ventas
+                    </span>
+                    <span className="font-semibold text-theme-text">
+                      {hoveredMonth.salesNet !== null
+                        ? money.format(hoveredMonth.salesNet)
+                        : 'Sin información'}
+                    </span>
+                  </div>
+                  {hoveredMonth.salesNote && (
+                    <p className="text-[10px] text-theme-text-muted/85">{hoveredMonth.salesNote}</p>
+                  )}
+                </div>
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-theme-text-muted">
+                      <span className="h-2 w-2 rounded-full bg-[#f59e0b]" />
+                      Utilidad
+                    </span>
+                    <span className="font-semibold text-theme-text">
+                      {hoveredMonth.profitNet !== null
+                        ? `${money.format(hoveredMonth.profitNet)}${
+                            hoveredMonth.salesNet
+                              ? ` (${((hoveredMonth.profitNet / hoveredMonth.salesNet) * 100).toFixed(1)}%)`
+                              : ''
+                          }`
+                        : 'Sin información'}
+                    </span>
+                  </div>
+                  {hoveredMonth.profitNote && (
+                    <p className="text-[10px] text-theme-text-muted/85">{hoveredMonth.profitNote}</p>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Lista compacta de quiebres observados para acceso rápido por clic o teclado */}
+        {plottedBands.length > 0 && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-theme-border/50 pt-2">
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-theme-text-muted">
+              Quiebres:
+            </span>
+            {plottedBands.map((band) => {
+              const isSelected = activeBandIndex === band.index
+              return (
+                <button
+                  key={`pill-${band.startDate}-${band.endDate}`}
+                  type="button"
+                  onMouseEnter={() => setHoveredBandIndex(band.index)}
+                  onMouseLeave={() => setHoveredBandIndex(null)}
+                  onClick={() =>
+                    setPinnedBandIndex((curr) => (curr === band.index ? null : band.index))
+                  }
+                  className={cn(
+                    'inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition-colors',
+                    isSelected
+                      ? 'border-red-500/60 bg-red-500/15 text-red-700 dark:text-red-300'
+                      : 'border-theme-border bg-theme-bg/60 text-theme-text-muted hover:border-red-500/40 hover:text-theme-text'
+                  )}
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#ef4444]" />
+                  <span>
+                    {formatShortDate(band.startDate)} → {formatShortDate(band.endDate)} · {band.affectedSkusCount} SKU · {band.durationDays}d
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        )}
+
+        {/* Metodología discreta */}
+        <p className="mt-2 border-t border-theme-border/50 pt-2 text-[10.5px] leading-relaxed text-theme-text-muted">
+          <strong>Metodología:</strong> Compras netas sin IVA (espejo tributario SII 33, 34, -61 desde 2026) y ventas netas sin IVA consolidadas empresa (documentos 1 y 5, menos NC tipo 2; excluye NC sobre guías 7/23 y RUTs internos). Meses sin movimientos se muestran sin trazo.{' '}
+          {activeData?.stockoutSourceNote ??
+            'Quiebres confirmados desde intervalos consolidados de inventario (bsale_stock_break_intervals_12m).'}
+        </p>
+      </section>
+        </div>
+
+        {/* Columna derecha (~40%): Ranking interactivo de productos */}
+        <div className="min-w-0">
+          <ProductRankingCard
+            items={rankingState?.key === rankingKey ? (rankingState.data?.items ?? []) : []}
+            loading={Boolean(rankingKey) && rankingState?.key !== rankingKey}
+            error={rankingState?.key === rankingKey ? rankingState.error : null}
+            selectedSku={selectedSku}
+            onSelectSku={(sku) => setSelectedSku(sku)}
+            onHoverSku={handleHoverSku}
+            onLeaveSku={clearSkuHoverTimer}
+          />
+        </div>
+      </div>
+    </div>
+  )
+}

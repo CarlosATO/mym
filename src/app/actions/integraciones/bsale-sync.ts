@@ -2836,6 +2836,29 @@ export async function runReplenishmentBsaleSync(
       }
     }
 
+    if (finalStatus === 'COMPLETED') {
+      try {
+        const refreshTo = new Date()
+        const refreshFrom = new Date(refreshTo)
+        refreshFrom.setUTCDate(refreshFrom.getUTCDate() - 7)
+        const { error: refresh12mError } = await integrDb()
+          .schema('public')
+          .rpc('proveedores_refresh_stock_break_intervals_12m_v1', {
+            p_company_id: companyId,
+            p_from: refreshFrom.toISOString().slice(0, 10),
+            p_to: refreshTo.toISOString().slice(0, 10),
+            p_office_ids: [1],
+            p_since_ingested_at: refreshFrom.toISOString(),
+            p_enable_reconstruction: false,
+          })
+        if (refresh12mError) {
+          console.warn('[runReplenishmentBsaleSync] Refresco incremental 12M:', refresh12mError.message)
+        }
+      } catch (refresh12mErr: unknown) {
+        console.warn('[runReplenishmentBsaleSync] Error no bloqueante en refresco 12M:', refresh12mErr)
+      }
+    }
+
     const counts = {
       productTypes: catalogResult.productTypesResult,
       products: catalogResult.productsResult,
