@@ -34,9 +34,14 @@ export default async function DashboardPage() {
   const { data: modules } = await supabase.rpc('get_visible_modules', {
     p_user_id: user.id,
   })
-  const { data: isSystemAdmin } = await supabase.rpc('has_permission', {
-    p_permission_code: 'system.admin',
-  })
+  const [{ data: isSystemAdmin }, { data: canViewSuppliers }] = await Promise.all([
+    supabase.rpc('has_permission', {
+      p_permission_code: 'system.admin',
+    }),
+    supabase.rpc('has_permission', {
+      p_permission_code: 'adquisiciones.suppliers.view',
+    }),
+  ])
 
   const allModules: Modulo[] = modules ?? []
   const operationalModules = allModules.filter(
@@ -96,6 +101,7 @@ export default async function DashboardPage() {
       roleName={role?.name ?? ''}
       operationalModules={operationalModules}
       isSystemAdmin={isSystemAdmin === true}
+      canViewProveedores={isSystemAdmin === true || canViewSuppliers === true}
       executiveData={
         isSystemAdmin === true
           ? {

@@ -58,6 +58,7 @@ interface PortalHomeClientProps {
   roleName: string
   operationalModules: Modulo[]
   isSystemAdmin: boolean
+  canViewProveedores?: boolean
   executiveData: {
     latestRouteGuides: PortalRouteGuide[]
     sales: Record<PortalPeriodMode, PortalSales | null>
@@ -285,6 +286,7 @@ export function PortalHomeClient({
   roleName,
   operationalModules,
   isSystemAdmin,
+  canViewProveedores = false,
   executiveData,
 }: PortalHomeClientProps) {
   const storageKey = `caylo:portal-home-shortcuts:v1:${userId}`
@@ -293,7 +295,7 @@ export function PortalHomeClient({
   const catalogItems = useMemo<PortalShortcutItem[]>(() => {
     const allowedModuleCodes = new Set(operationalModules.map((m) => m.code))
 
-    const moduleShortcuts: PortalShortcutItem[] = operationalModules
+    const baseModuleShortcuts: PortalShortcutItem[] = operationalModules
       .map((mod) => {
         const meta = MODULE_META[mod.code]
         const route =
@@ -315,14 +317,32 @@ export function PortalHomeClient({
           disabled: route.length === 0,
         }
       })
-      .sort((a, b) => a.title.localeCompare(b.title, 'es'))
+
+    if ((canViewProveedores || isSystemAdmin) && !allowedModuleCodes.has('proveedores')) {
+      baseModuleShortcuts.push({
+        id: 'module:proveedores',
+        title: 'Proveedores',
+        description:
+          'Inteligencia comercial, crecimiento territorial, compras, stock y ranking por producto',
+        href: '/dashboard/proveedores',
+        category: 'modulo' as const,
+        moduleCode: 'proveedores',
+        iconName: 'BarChart3',
+        accent: 'sky',
+        disabled: false,
+      })
+    }
+
+    const moduleShortcuts = baseModuleShortcuts.sort((a, b) =>
+      a.title.localeCompare(b.title, 'es')
+    )
 
     const availableDirectShortcuts = DIRECT_SHORTCUTS.filter(
       (item) => isSystemAdmin || allowedModuleCodes.has(item.moduleCode)
     )
 
     return [...moduleShortcuts, ...availableDirectShortcuts]
-  }, [operationalModules, isSystemAdmin])
+  }, [operationalModules, isSystemAdmin, canViewProveedores])
 
   const defaultIds = useMemo(
     () =>

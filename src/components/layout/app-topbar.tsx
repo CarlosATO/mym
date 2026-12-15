@@ -42,6 +42,7 @@ export interface TopbarNavModule {
 // Mapa de rutas → nombre de ubicación (orden importa: más específico primero)
 export const ROUTE_NAMES: { prefix: string; name: string }[] = [
   { prefix: '/dashboard/adquisiciones',    name: 'Adquisiciones' },
+  { prefix: '/dashboard/proveedores',      name: 'Proveedores' },
   { prefix: '/dashboard/logistica/mermas', name: 'Mermas' },
   { prefix: '/dashboard/logistica',        name: 'WMS · Logística' },
   { prefix: '/dashboard/comercial',        name: 'Clientes / Ventas' },
@@ -60,6 +61,13 @@ export const TOPBAR_MODULES: TopbarNavModule[] = [
     href: '/dashboard/adquisiciones/ordenes-compra',
     permission: 'module.adquisiciones.view',
     matchPrefixes: ['/dashboard/adquisiciones'],
+  },
+  {
+    id: 'proveedores',
+    label: 'Proveedores',
+    href: '/dashboard/proveedores',
+    permission: 'adquisiciones.suppliers.view',
+    matchPrefixes: ['/dashboard/proveedores'],
   },
   {
     id: 'comercial',
@@ -147,9 +155,10 @@ export function AppTopbar({ profile, activeCompany, permissions }: AppTopbarProp
   const isAtPortalRoot = pathname === '/dashboard'
   const isAnalysisCommercialSurface = pathname.startsWith('/dashboard/analisis-comercial')
   const isAdquisicionesSurface = pathname.startsWith('/dashboard/adquisiciones')
+  const isProveedoresSurface = pathname.startsWith('/dashboard/proveedores')
   const isWmsSurface = pathname.startsWith('/dashboard/logistica')
   const isMermasSurface = pathname.startsWith('/dashboard/logistica/mermas')
-  const usesExecutiveTheme = isAnalysisCommercialSurface || isAdquisicionesSurface || isWmsSurface || isMermasSurface
+  const usesExecutiveTheme = isAnalysisCommercialSurface || isAdquisicionesSurface || isProveedoresSurface || isWmsSurface || isMermasSurface
   const legacyExecutiveClass = usesExecutiveTheme ? 'border-[#D1C7BD] bg-[#EFE9E1]/95' : 'border-theme-border/80 bg-theme-surface/95'
 
   function handleToggleModuleSidebar() {

@@ -23,6 +23,7 @@ export function DashboardLayoutClient({ children, profile, permissions, activeCo
   // Solo necesitamos saber si debemos envolver el contenido con el max-w del portal
   const MODULE_PREFIXES = [
     '/dashboard/adquisiciones',
+    '/dashboard/proveedores',
     '/dashboard/logistica',
     '/dashboard/comercial',
     '/dashboard/analisis-comercial',
