@@ -78,6 +78,13 @@ export interface GrowthComparisonPeriod {
   units: number;
   monthlyEquivalent: number;
   clients: GrowthPeriodClientSummary[];
+  matched?: number;
+}
+
+export interface GrowthTotalPage {
+  period: GrowthComparisonPeriod["key"];
+  clients: GrowthPeriodClientSummary[];
+  matched: number;
 }
 
 export interface GrowthCommuneComparison {

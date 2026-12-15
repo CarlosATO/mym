@@ -1,3 +1,5 @@
+import type { StockBreakType } from '@/modules/proveedores/lib/purchases-sales-series'
+
 export interface ProductRankingItem {
   sku: string
   description: string
@@ -11,6 +13,7 @@ export interface ProductRankingItem {
   cogsComplete: boolean
   stockAvailable: number | null
   stockoutDays: number | null
+  stockoutBreakTypes?: StockBreakType[]
 }
 
 export interface ProductRankingResult {

@@ -118,6 +118,8 @@ export async function getGrowthTerritory(params: {
   zone?: GrowthZone;
   customerKey?: string | null;
   analysisCommuneKey?: string | null;
+  totalComparison?: boolean;
+  totalPage?: { period: "firstSemester" | "secondSemester" | "recent"; page: number; search: string; sort: "net_desc" | "net_asc" | "name_asc" | "name_desc" | "units_desc" | "units_asc" };
 }): Promise<
   | {
       ok: true;
@@ -125,10 +127,16 @@ export async function getGrowthTerritory(params: {
       comparison: GrowthCommuneComparison | null;
       customer: GrowthCustomerDetail | null;
       communeAnalysis: GrowthTerritoryResult | null;
+      totalPage?: import("@/modules/proveedores/lib/growth-territory").GrowthTotalPage;
     }
   | { ok: false; error: string }
 > {
   const { supplierId, dateFrom, dateTo } = params;
+  if (params.totalPage && (!params.totalComparison || !["firstSemester", "secondSemester", "recent"].includes(params.totalPage.period) ||
+    !Number.isSafeInteger(params.totalPage.page) || params.totalPage.page < 0 || params.totalPage.page > 100000 ||
+    typeof params.totalPage.search !== "string" || params.totalPage.search.length > 100 ||
+    !["net_desc", "net_asc", "name_asc", "name_desc", "units_desc", "units_asc"].includes(params.totalPage.sort)))
+    return { ok: false, error: "Página de comparación inválida." };
   if (
     !supplierId ||
     !validGrowthDate(dateFrom) ||
@@ -195,6 +203,30 @@ export async function getGrowthTerritory(params: {
       Boolean(value),
     );
     const windows = getGrowthWindows(dateTo);
+    if (params.totalComparison) {
+      const { data: totalData, error: totalError } = await perf.measure(() =>
+        admin.schema("public").rpc("proveedores_growth_total_comparison_v1", {
+          p_company_id: companyId, p_supplier_id: supplierId,
+          p_first_from: windows.firstSemester.from, p_first_to: windows.firstSemester.to,
+          p_second_from: windows.secondSemester.from, p_second_to: windows.secondSemester.to,
+          p_recent_from: windows.recent.from, p_internal_ruts: internalRutList,
+          ...(params.totalPage ? { p_period: params.totalPage.period, p_page: params.totalPage.page, p_search: params.totalPage.search, p_sort: params.totalPage.sort } : {}),
+        }),
+      );
+      if (totalError) {
+        if (totalError.code === "PGRST202" || totalError.code === "42883")
+          return { ok: false, error: "La comparación total requiere la RPC preparada en la migración local." };
+        throw totalError;
+      }
+      return {
+        ok: true,
+        data: aggregateGrowthViews([], windows.firstSemester.from, dateTo, windows.recent.from),
+        comparison: params.totalPage ? null : (totalData as GrowthCommuneComparison | null) ?? null,
+        ...(params.totalPage ? { totalPage: totalData as import("@/modules/proveedores/lib/growth-territory").GrowthTotalPage } : {}),
+        customer: null,
+        communeAnalysis: null,
+      };
+    }
     if (process.env.PROVEEDORES_GROWTH_SQL === "1") {
       const emptyViews = () =>
         aggregateGrowthViews(

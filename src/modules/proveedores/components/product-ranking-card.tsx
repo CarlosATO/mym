@@ -73,7 +73,7 @@ export function ProductRankingCard({
   }
 
   return (
-    <section className="flex min-h-[340px] flex-col rounded-xl border border-theme-border bg-theme-surface/90 p-3 xl:h-full xl:max-h-[430px]">
+    <section className="flex h-[380px] flex-col rounded-xl border border-theme-border bg-theme-surface/90 p-3 xl:h-[400px]">
       {/* Cabecera */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-theme-border/60 pb-2">
         <div className="flex items-center gap-2">
@@ -233,8 +233,24 @@ export function ProductRankingCard({
                           S/I
                         </span>
                       ) : item.stockoutDays > 0 ? (
-                        <span className="inline-flex items-center rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-bold text-red-600 dark:text-red-400">
+                        <span
+                          className="inline-flex items-center gap-1 rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-bold text-red-600 dark:text-red-400"
+                          title={
+                            item.stockoutBreakTypes?.length
+                              ? `Quiebres: ${item.stockoutBreakTypes.map((t) => (t === 'PHYSICAL' ? 'Físico' : t === 'COMMERCIAL' ? 'Comercial' : 'Físico y comercial')).join(', ')}`
+                              : 'Días con quiebre observado'
+                          }
+                        >
                           {item.stockoutDays}d
+                          {item.stockoutBreakTypes?.length ? (
+                            <span className="text-[9px] font-semibold opacity-80">
+                              {item.stockoutBreakTypes.includes('BOTH') || (item.stockoutBreakTypes.includes('PHYSICAL') && item.stockoutBreakTypes.includes('COMMERCIAL'))
+                                ? 'F+C'
+                                : item.stockoutBreakTypes.includes('PHYSICAL')
+                                  ? 'F'
+                                  : 'C'}
+                            </span>
+                          ) : null}
                         </span>
                       ) : (
                         <span className="text-theme-text-muted">0d</span>

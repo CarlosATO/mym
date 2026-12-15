@@ -641,6 +641,7 @@ type RawStockoutIntervalRow = {
   start_date: string
   end_date: string
   is_open: boolean | null
+  break_type?: 'PHYSICAL' | 'COMMERCIAL' | 'BOTH' | null
 }
 
 async function fetchSupplierStockoutBands(params: {
@@ -665,12 +666,11 @@ async function fetchSupplierStockoutBands(params: {
       ...((children ?? []) as { id: string }[]).map((c) => c.id),
     ]
 
-    const { data: mappings, error: mappingsError } = await adqQuery('product_supplier_mappings')
+    const mappings = await fetchAll<{ sku: string | null }>(adqQuery('product_supplier_mappings')
       .select('sku')
       .eq('company_id', companyId)
       .eq('is_active', true)
-      .in('supplier_id', supplierIds)
-    if (mappingsError) throw mappingsError
+      .in('supplier_id', supplierIds).order('sku').order('id'))
 
     const skus = [
       ...new Set(
@@ -683,15 +683,16 @@ async function fetchSupplierStockoutBands(params: {
 
     const skuByVariant = new Map<number, string>()
     for (const skuChunk of chunkArray(skus, 250)) {
-      const { data, error } = await adqQuery('products')
+      const data = await fetchAll<RawProductRow>(adqQuery('products')
         .select('id,sku,bsale_variant_id')
         .eq('company_id', companyId)
-        .in('sku', skuChunk)
-      if (error) throw error
+        .in('sku', skuChunk).order('id'))
       for (const row of (data ?? []) as RawProductRow[]) {
         if (CONFIRMED_TEST_PRODUCT_IDS.has(row.id)) continue
         if (row.bsale_variant_id && Number.isFinite(row.bsale_variant_id)) {
-          skuByVariant.set(Number(row.bsale_variant_id), row.sku)
+          const variant = Number(row.bsale_variant_id)
+          const previous = skuByVariant.get(variant)
+          if (!previous || Buffer.compare(Buffer.from(row.sku), Buffer.from(previous)) > 0) skuByVariant.set(variant, row.sku)
         }
       }
     }
@@ -701,22 +702,25 @@ async function fetchSupplierStockoutBands(params: {
 
     const rawIntervals: RawStockoutIntervalRow[] = []
     for (const variantChunk of chunkArray(variantIds, 200)) {
-      const { data, error } = await integQuery('bsale_stock_break_intervals_12m')
-        .select('variant_id,start_date,end_date,is_open')
-        .eq('company_id', companyId)
-        .in('variant_id', variantChunk)
-        .lte('start_date', to)
-        .gte('end_date', from)
-        .order('start_date')
-      if (error) {
-        const isMissing12m =
-          error.code === 'PGRST205' ||
-          error.code === '42P01' ||
-          Boolean(error.message?.includes('bsale_stock_break_intervals_12m'))
-        if (isMissing12m) return []
-        throw error
+      let rows: RawStockoutIntervalRow[]
+      try {
+        rows = await fetchAll<RawStockoutIntervalRow>(integQuery('bsale_stock_break_intervals_12m')
+          .select('variant_id,start_date,end_date,is_open,break_type')
+          .eq('company_id', companyId)
+          .in('variant_id', variantChunk)
+          .lte('start_date', to)
+          .gte('end_date', from)
+          .order('start_date').order('variant_id'))
+      } catch {
+        rows = await fetchAll<RawStockoutIntervalRow>(integQuery('bsale_stock_break_intervals_12m')
+          .select('variant_id,start_date,end_date,is_open')
+          .eq('company_id', companyId)
+          .in('variant_id', variantChunk)
+          .lte('start_date', to)
+          .gte('end_date', from)
+          .order('start_date').order('variant_id'))
       }
-      rawIntervals.push(...((data ?? []) as RawStockoutIntervalRow[]))
+      rawIntervals.push(...rows)
     }
 
     return mergeStockoutIntervals(
@@ -725,9 +729,11 @@ async function fetchSupplierStockoutBands(params: {
         startDate: row.start_date,
         endDate: row.end_date,
         isOpen: Boolean(row.is_open),
+        ...(row.break_type ? { breakType: row.break_type } : {}),
       })),
       from,
       to,
+      true,
     )
   } catch (error) {
     console.warn('fetchSupplierStockoutBands: no se pudieron consultar intervalos de quiebre', error)

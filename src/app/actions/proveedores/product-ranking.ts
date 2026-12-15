@@ -6,7 +6,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { createClient } from '@/lib/supabase/server'
 import { canViewHistoricalPurchases } from '@/modules/proveedores/lib/historical-purchases'
 import type { ProductRankingItem, ProductRankingResult } from '@/modules/proveedores/lib/product-ranking'
-import { buildLast12MonthWindows, diffDaysInclusive, validIsoDate } from '@/modules/proveedores/lib/purchases-sales-series'
+import { buildLast12MonthWindows, diffDaysInclusive, validIsoDate, type StockBreakType } from '@/modules/proveedores/lib/purchases-sales-series'
 import { normalizeRut } from '@/modules/proveedores/lib/territorial-sales'
 
 const canonicalRut = (value: unknown) =>
@@ -36,6 +36,7 @@ type RpcRankingRow = {
   cogs_complete: boolean | null
   stock_available: number | string | null
   stockout_days: number | null
+  stockout_break_types?: string[] | null
 }
 
 function isMissingRpcError(error: { code?: string; message?: string } | null): boolean {
@@ -145,6 +146,13 @@ export async function getSupplierProductRanking(params: {
         cogsComplete: r.cogs_complete ?? true,
         stockAvailable: r.stock_available !== null ? Number(r.stock_available) : null,
         stockoutDays: r.stockout_days !== null ? Number(r.stockout_days) : null,
+        ...(r.stockout_break_types?.length
+          ? {
+              stockoutBreakTypes: r.stockout_break_types.filter(
+                (t): t is StockBreakType => t === 'PHYSICAL' || t === 'COMMERCIAL' || t === 'BOTH'
+              ),
+            }
+          : {}),
       }))
 
       return {
@@ -283,6 +291,7 @@ async function buildRankingFallback(params: {
   const stockByVariant = new Map<number, { total: number; hasNull: boolean }>()
   const coverageByVariant = new Map<number, number>()
   const breakDaysByVariant = new Map<number, number>()
+  const breakTypesByVariant = new Map<number, Set<StockBreakType>>()
 
   await Promise.all([
     (async () => {
@@ -344,7 +353,7 @@ async function buildRankingFallback(params: {
     (async () => {
       for (const vChunk of chunkArray(variantIds, 200)) {
         const { data, error } = await integQuery('bsale_stock_break_coverage_12m')
-          .select('variant_id,observed_days_count,snapshots_from,coverage_to')
+          .select('variant_id,observed_days_count,kardex_from,snapshots_from,coverage_to')
           .eq('company_id', companyId)
           .eq('office_id', 1)
           .in('variant_id', vChunk)
@@ -357,10 +366,12 @@ async function buildRankingFallback(params: {
         for (const r of (data ?? []) as Array<{
           variant_id: number
           observed_days_count: number
+          kardex_from?: string | null
           snapshots_from: string | null
           coverage_to: string | null
         }>) {
-          const effectiveStart = r.snapshots_from ?? r.coverage_to
+          const candidates = [r.kardex_from, r.snapshots_from, r.coverage_to].filter((d): d is string => Boolean(d))
+          const effectiveStart = candidates.length > 0 ? candidates.sort()[0] : null
           if (effectiveStart && effectiveStart > to) continue
           const vid = Number(r.variant_id)
           coverageByVariant.set(vid, (coverageByVariant.get(vid) ?? 0) + Number(r.observed_days_count ?? 0))
@@ -369,27 +380,45 @@ async function buildRankingFallback(params: {
     })(),
     (async () => {
       for (const vChunk of chunkArray(variantIds, 200)) {
-        const { data, error } = await integQuery('bsale_stock_break_intervals_12m')
-          .select('variant_id,start_date,end_date,evidence_level')
+        type IntervalRow = { variant_id: number; start_date: string; end_date: string; break_type?: StockBreakType | null }
+        let data: IntervalRow[] = []
+        let error: { code?: string; message?: string } | null = null
+        const withType = await integQuery('bsale_stock_break_intervals_12m')
+          .select('variant_id,start_date,end_date,evidence_level,break_type')
           .eq('company_id', companyId)
           .in('variant_id', vChunk)
           .eq('evidence_level', 'OBSERVED')
           .lte('start_date', to)
           .gte('end_date', from)
+        if (withType.error && (withType.error.code === '42703' || withType.error.message?.includes('break_type'))) {
+          const withoutType = await integQuery('bsale_stock_break_intervals_12m')
+            .select('variant_id,start_date,end_date,evidence_level')
+            .eq('company_id', companyId)
+            .in('variant_id', vChunk)
+            .eq('evidence_level', 'OBSERVED')
+            .lte('start_date', to)
+            .gte('end_date', from)
+          data = (withoutType.data ?? []) as IntervalRow[]
+          error = withoutType.error
+        } else {
+          data = (withType.data ?? []) as IntervalRow[]
+          error = withType.error
+        }
         if (error) {
           if (error.code === 'PGRST205' || error.code === '42P01') break
           throw error
         }
-        for (const r of (data ?? []) as Array<{
-          variant_id: number
-          start_date: string
-          end_date: string
-        }>) {
+        for (const r of data) {
           const vid = Number(r.variant_id)
           const s = r.start_date < from ? from : r.start_date
           const e = r.end_date > to ? to : r.end_date
           if (s <= e) {
             breakDaysByVariant.set(vid, (breakDaysByVariant.get(vid) ?? 0) + diffDaysInclusive(s, e))
+            if (r.break_type) {
+              const set = breakTypesByVariant.get(vid) ?? new Set<StockBreakType>()
+              set.add(r.break_type)
+              breakTypesByVariant.set(vid, set)
+            }
           }
         }
       }
@@ -671,6 +700,7 @@ async function buildRankingFallback(params: {
     const stk = meta.variantId !== null ? stockByVariant.get(meta.variantId) : undefined
     const covDays = meta.variantId !== null ? coverageByVariant.get(meta.variantId) ?? 0 : 0
     const brkDays = meta.variantId !== null ? breakDaysByVariant.get(meta.variantId) ?? 0 : 0
+    const brkTypes = meta.variantId !== null ? [...(breakTypesByVariant.get(meta.variantId) ?? [])] : []
 
     const salesNet = s && s.count > 0 ? Math.round(s.salesNet * 100) / 100 : null
     const hasObservedCogs = Boolean((c && c.docCount > 0) || (ncC && ncC.resolvedCount > 0))
@@ -700,6 +730,7 @@ async function buildRankingFallback(params: {
       cogsComplete,
       stockAvailable: stk && !stk.hasNull ? Math.round(stk.total * 100) / 100 : null,
       stockoutDays: brkDays > 0 ? brkDays : covDays > 0 ? 0 : null,
+      ...(brkTypes.length > 0 ? { stockoutBreakTypes: brkTypes } : {}),
     }
   })
 

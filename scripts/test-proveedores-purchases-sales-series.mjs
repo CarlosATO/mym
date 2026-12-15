@@ -56,6 +56,16 @@ test('mergeStockoutIntervals fusiona intervalos superpuestos y cuenta SKU único
   })
 })
 
+test('recuenta SKU por trimestre cuando una banda consolidada cruza el límite', () => {
+  const [band] = mergeStockoutIntervals([
+    { sku: 'A', startDate: '2026-03-29', endDate: '2026-03-31', isOpen: false },
+    { sku: 'B', startDate: '2026-03-31', endDate: '2026-04-02', isOpen: false },
+    { sku: 'C', startDate: '2026-04-02', endDate: '2026-04-03', isOpen: false },
+  ], '2026-01-01', '2026-12-15', true)
+  assert.equal(band.affectedSkusCount, 3)
+  assert.deepEqual(band.affectedSkusByQuarter, [2, 2, 0, 0])
+})
+
 test('contrato de RPC SQL, breadcrumb y política petgroup-performance en Compras y stock', async () => {
   const [sql, action, panel, workspace, nav] = await Promise.all([
     readFile(

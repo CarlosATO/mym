@@ -18,12 +18,16 @@ export interface MonthlyPurchasesSalesPoint extends MonthWindow {
   profitNote: string | null
 }
 
+export type StockBreakType = 'PHYSICAL' | 'COMMERCIAL' | 'BOTH'
+
 export interface StockoutBand {
   startDate: string
   endDate: string
   durationDays: number
   affectedSkusCount: number
   isOpen: boolean
+  affectedSkusByQuarter?: number[]
+  breakTypes?: StockBreakType[]
 }
 
 export interface PurchasesSalesSeriesResult {
@@ -136,6 +140,7 @@ export interface RawStockoutIntervalInput {
   startDate: string
   endDate: string
   isOpen: boolean
+  breakType?: StockBreakType
 }
 
 function parseUtcDayMs(isoDate: string): number {
@@ -160,6 +165,7 @@ export function mergeStockoutIntervals(
   intervals: RawStockoutIntervalInput[],
   windowFrom: string,
   windowTo: string,
+  includeQuarterCounts = false,
 ): StockoutBand[] {
   const clamped = intervals
     .map((item) => {
@@ -170,6 +176,7 @@ export function mergeStockoutIntervals(
         startDate,
         endDate,
         isOpen: item.isOpen,
+        breakType: item.breakType,
       }
     })
     .filter((item) => item.sku && validIsoDate(item.startDate) && validIsoDate(item.endDate) && item.startDate <= item.endDate)
@@ -181,7 +188,9 @@ export function mergeStockoutIntervals(
     startDate: string
     endDate: string
     skus: Set<string>
+    quarters: Array<Set<string>>
     isOpen: boolean
+    breakTypes: Set<StockBreakType>
   }> = []
 
   for (const item of clamped) {
@@ -191,12 +200,24 @@ export function mergeStockoutIntervals(
         startDate: item.startDate,
         endDate: item.endDate,
         skus: new Set([item.sku]),
+        quarters: Array.from({ length: 4 }, () => new Set<string>()),
         isOpen: item.isOpen,
+        breakTypes: new Set(item.breakType ? [item.breakType] : []),
       })
     } else {
       if (item.endDate > last.endDate) last.endDate = item.endDate
       last.skus.add(item.sku)
       last.isOpen = last.isOpen || item.isOpen
+      if (item.breakType) last.breakTypes.add(item.breakType)
+    }
+    if (includeQuarterCounts) {
+      const group = groups[groups.length - 1]
+      const [year, month] = windowFrom.split('-').map(Number)
+      for (let q = 0; q < 4; q += 1) {
+        const qFrom = new Date(Date.UTC(year, month - 1 + q * 3, 1)).toISOString().slice(0, 10)
+        const qTo = new Date(Date.UTC(year, month - 1 + (q + 1) * 3, 0)).toISOString().slice(0, 10)
+        if (item.startDate <= qTo && item.endDate >= qFrom) group.quarters[q].add(item.sku)
+      }
     }
   }
 
@@ -206,5 +227,7 @@ export function mergeStockoutIntervals(
     durationDays: diffDaysInclusive(group.startDate, group.endDate),
     affectedSkusCount: group.skus.size,
     isOpen: group.isOpen,
+    ...(group.breakTypes.size > 0 ? { breakTypes: [...group.breakTypes] } : {}),
+    ...(includeQuarterCounts ? { affectedSkusByQuarter: group.quarters.map((quarter) => quarter.size) } : {}),
   }))
 }

@@ -3,12 +3,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { getSupplierProductRanking } from '@/app/actions/proveedores/product-ranking'
 import { getPurchasesSalesSeries } from '@/app/actions/proveedores/purchases-sales-series'
+import { getInventoryHistory } from '@/app/actions/proveedores/inventory-history'
 import { cn } from '@/lib/utils'
 import {
   createGrowthPrefetchController,
   selectAdaptiveTopProducts,
 } from '@/modules/proveedores/lib/growth-prefetch'
 import type { ProductRankingResult } from '@/modules/proveedores/lib/product-ranking'
+import type { InventoryHistoryResult } from '@/modules/proveedores/lib/inventory-history'
 import {
   getPreviousMonthEndDate,
   type MonthlyPurchasesSalesPoint,
@@ -16,6 +18,8 @@ import {
   type StockoutBand,
 } from '@/modules/proveedores/lib/purchases-sales-series'
 import { ProductRankingCard } from './product-ranking-card'
+import { StockoutPeriodTable } from './stockout-period-table'
+import { InventoryHistoryChart } from './inventory-history-chart'
 
 interface PurchasesStockPanelProps {
   supplierId: string
@@ -180,10 +184,16 @@ export function PurchasesStockPanel({
   const [hoveredBandIndex, setHoveredBandIndex] = useState<number | null>(null)
   const [pinnedBandIndex, setPinnedBandIndex] = useState<number | null>(null)
   const [selectedWindow, setSelectedWindow] = useState<QuarterWindowId>('12M')
+  const [showProfit, setShowProfit] = useState(false)
   const [selectedSku, setSelectedSku] = useState<string | null>(null)
   const [rankingState, setRankingState] = useState<{
     key: string
     data: ProductRankingResult | null
+    error: string | null
+  } | null>(null)
+  const [inventoryState, setInventoryState] = useState<{
+    key: string
+    data: InventoryHistoryResult | null
     error: string | null
   } | null>(null)
   const hoverSkuTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -205,6 +215,9 @@ export function PurchasesStockPanel({
     canViewSales && supplierId && cutoffDate
       ? `${cacheScope}|product-ranking|${supplierId}|${cutoffDate}`
       : ''
+  const inventoryKey = selectedSku && supplierContextKey
+    ? `${supplierContextKey}|inventory-history|${selectedSku}`
+    : ''
 
   function clearSkuHoverTimer() {
     if (hoverSkuTimerRef.current) {
@@ -287,6 +300,25 @@ export function PurchasesStockPanel({
     }
   }, [requestKey, isVisible, supplierId, cutoffDate, selectedSku, cacheScope, prefetcher])
 
+  useEffect(() => {
+    if (!inventoryKey || !isVisible || !selectedSku) return
+    let cancelled = false
+    void prefetcher.fetchWithReuse(inventoryKey, async () => {
+      const response = await getInventoryHistory({ supplierId, sku: selectedSku, cutoffDate })
+      if (!response.ok) throw new Error(response.error)
+      return response.data
+    }, 'direct').then(({ value }) => {
+      if (!cancelled) setInventoryState({ key: inventoryKey, data: value, error: null })
+    }).catch((error: unknown) => {
+      if (!cancelled) setInventoryState({
+        key: inventoryKey,
+        data: null,
+        error: error instanceof Error ? error.message : 'No se pudo cargar el histórico de inventario.',
+      })
+    })
+    return () => { cancelled = true }
+  }, [inventoryKey, isVisible, selectedSku, supplierId, cutoffDate, prefetcher])
+
   // Carga consolidada única del ranking de productos (solo cuando la pestaña está visible; en segundo plano lo hace el selector maestro)
   useEffect(() => {
     if (!rankingKey || !isVisible) return
@@ -313,11 +345,21 @@ export function PurchasesStockPanel({
         if (supplierContextKey) {
           topSkus.forEach((item, index) => {
             const topSkuKey = `${supplierContextKey}|${item.sku}`
-            prefetcher.enqueuePrefetch(topSkuKey, 3 + index, async () => {
+            const topInvKey = `${supplierContextKey}|inventory-history|${item.sku}`
+            prefetcher.enqueuePrefetch(topSkuKey, 3 + index * 2, async () => {
               const res = await getPurchasesSalesSeries({
                 supplierId,
                 cutoffDate,
                 sku: item.sku,
+              })
+              if (!res.ok) throw new Error(res.error)
+              return res.data
+            })
+            prefetcher.enqueuePrefetch(topInvKey, 4 + index * 2, async () => {
+              const res = await getInventoryHistory({
+                supplierId,
+                sku: item.sku,
+                cutoffDate,
               })
               if (!res.ok) throw new Error(res.error)
               return res.data
@@ -345,17 +387,29 @@ export function PurchasesStockPanel({
     clearSkuHoverTimer()
     hoverSkuTimerRef.current = setTimeout(() => {
       const skuKey = `${supplierContextKey}|${sku}`
+      const invKey = `${supplierContextKey}|inventory-history|${sku}`
       prefetcher.enqueuePrefetch(skuKey, 2, async () => {
         const res = await getPurchasesSalesSeries({ supplierId, cutoffDate, sku })
+        if (!res.ok) throw new Error(res.error)
+        return res.data
+      })
+      prefetcher.enqueuePrefetch(invKey, 2, async () => {
+        const res = await getInventoryHistory({ supplierId, sku, cutoffDate })
         if (!res.ok) throw new Error(res.error)
         return res.data
       })
     }, 120)
   }
 
-  const activeData = seriesState?.key === requestKey ? seriesState.data : null
+  const cachedSeries = requestKey ? prefetcher.getCached<PurchasesSalesSeriesResult>(requestKey) : undefined
+  const activeData = (seriesState?.key === requestKey ? seriesState.data : null) ?? cachedSeries ?? seriesState?.data ?? null
   const activeError = seriesState?.key === requestKey ? seriesState.error : null
-  const isLoading = Boolean(requestKey) && seriesState?.key !== requestKey
+  const isLoading = Boolean(requestKey) && !activeData && !activeError
+  const isRefreshingSeries = Boolean(requestKey) && seriesState?.key !== requestKey && !cachedSeries
+
+  const cachedInventory = inventoryKey ? prefetcher.getCached<InventoryHistoryResult>(inventoryKey) : undefined
+  const activeInventoryData = (inventoryState?.key === inventoryKey ? inventoryState.data : null) ?? cachedInventory ?? null
+  const activeInventoryError = inventoryState?.key === inventoryKey ? inventoryState.error : null
 
   const statusText = !canViewSales
     ? 'Se requieren permisos comerciales para consultar compras y ventas.'
@@ -392,9 +446,23 @@ export function PurchasesStockPanel({
           1,
           Math.round((Date.UTC(ey, em - 1, ed) - Date.UTC(sy, sm - 1, sd)) / 86_400_000) + 1
         )
-        return { ...b, startDate, endDate, durationDays }
+        const quarterIndex = QUARTER_OPTIONS.findIndex((option) => option.id === selectedWindow) - 1
+        return { ...b, startDate, endDate, durationDays, affectedSkusCount: b.affectedSkusByQuarter?.[quarterIndex] ?? b.affectedSkusCount }
       })
   }, [allStockoutBands, visibleFrom, visibleTo, selectedWindow])
+
+  const stockoutSummary = useMemo(() => {
+    let physical = 0
+    let commercial = 0
+    let both = 0
+    for (const b of stockoutBands) {
+      const types = b.breakTypes ?? []
+      if (types.includes('BOTH') || (types.includes('PHYSICAL') && types.includes('COMMERCIAL'))) both += 1
+      else if (types.includes('PHYSICAL')) physical += 1
+      else if (types.includes('COMMERCIAL')) commercial += 1
+    }
+    return { physical, commercial, both, totalDays: stockoutBands.reduce((acc, b) => acc + b.durationDays, 0) }
+  }, [stockoutBands])
 
   const visibleTotals = useMemo(() => {
     if (selectedWindow === '12M' && activeData) return activeData.totals
@@ -437,11 +505,11 @@ export function PurchasesStockPanel({
     for (const m of months) {
       if (m.purchasesNet !== null) values.push(m.purchasesNet)
       if (m.salesNet !== null) values.push(m.salesNet)
-      if (m.profitNet !== null) values.push(m.profitNet)
+      if (showProfit && m.profitNet !== null) values.push(m.profitNet)
     }
     if (values.length === 0) return buildNiceScale(0, 1_000_000)
     return buildNiceScale(Math.min(...values), Math.max(...values))
-  }, [months])
+  }, [months, showProfit])
 
   const xInset = months.length <= 4 ? 32 : 0
   const usablePlotWidth = PLOT_WIDTH - xInset * 2
@@ -505,11 +573,7 @@ export function PurchasesStockPanel({
         </p>
       )}
 
-      <div className="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,60fr)_minmax(0,40fr)] xl:items-start">
-        {/* Columna izquierda (~60%): KPI + gráfico */}
-        <div className="flex min-w-0 flex-col gap-1.5">
-
-      {/* Banda ejecutiva compacta */}
+      {/* Banda ejecutiva compacta (ancho completo sobre la cuadrícula 2×2) */}
       <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-5">
         <div className="rounded-lg border border-theme-border bg-theme-surface/75 px-2.5 py-1.5">
           <div className="flex items-center gap-1.5">
@@ -610,8 +674,10 @@ export function PurchasesStockPanel({
         </div>
       </div>
 
-      {/* Tarjeta principal del gráfico */}
-      <section className="relative flex flex-col rounded-xl border border-theme-border bg-theme-surface/90 p-3">
+      {/* Cuadrícula 2×2 (60/40) con separación uniforme de 12px */}
+      <div className="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,60fr)_minmax(0,40fr)] xl:items-stretch">
+        {/* Superior izquierda: Evolución de compras, ventas y quiebres */}
+        <section className="relative flex min-w-0 flex-col rounded-xl border border-theme-border bg-theme-surface/90 p-3 xl:h-[400px]">
         {/* Cabecera fija: título a la izquierda, selector y leyenda anclados a la derecha */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-theme-border/60 pb-2">
           <div className="min-w-0">
@@ -619,6 +685,11 @@ export function PurchasesStockPanel({
               <h2 className="text-sm font-bold tracking-tight text-theme-text">
                 Evolución de compras, ventas y quiebres
               </h2>
+              {isRefreshingSeries && (
+                <span className="rounded bg-theme-bg/80 px-1.5 py-0.5 text-[10px] font-medium text-theme-text-muted">
+                  Actualizando…
+                </span>
+              )}
               {selectedSku && (
                 <>
                   <span className="rounded bg-theme-accent/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-theme-accent">
@@ -702,10 +773,10 @@ export function PurchasesStockPanel({
                 <span className="h-1.5 w-1.5 rounded-full bg-[#10b981]" aria-hidden="true" />
                 <span>Ventas</span>
               </span>
-              <span className="inline-flex items-center gap-1">
+              <button type="button" aria-pressed={showProfit} onClick={() => setShowProfit(value => !value)} className={cn('inline-flex items-center gap-1 rounded border px-1.5 py-0.5', showProfit ? 'border-amber-500/60 text-theme-text' : 'border-theme-border text-theme-text-muted')}>
                 <span className="h-1.5 w-1.5 rounded-full bg-[#f59e0b]" aria-hidden="true" />
-                <span>Utilidad</span>
-              </span>
+                <span>Mostrar utilidad</span>
+              </button>
               <span className="inline-flex items-center gap-1">
                 <span className="h-2 w-1.5 rounded-[2px] border border-red-500/70 bg-red-500/25" aria-hidden="true" />
                 <span>Quiebre</span>
@@ -899,7 +970,7 @@ export function PurchasesStockPanel({
               )}
 
               {/* Línea ámbar: utilidad mensual (ventas netas - COGS) */}
-              {profitSegments.map((seg, idx) =>
+              {showProfit && profitSegments.map((seg, idx) =>
                 seg.length >= 2 ? (
                   <polyline
                     key={`profit-${idx}`}
@@ -931,7 +1002,7 @@ export function PurchasesStockPanel({
                 const x = xAt(index)
                 const hasPurchases = month.purchasesNet !== null
                 const hasSales = month.salesNet !== null
-                const hasProfit = month.profitNet !== null
+                const hasProfit = showProfit && month.profitNet !== null
                 if (!hasPurchases && !hasSales && !hasProfit) return null
 
                 const yP = hasPurchases ? yAt(month.purchasesNet!) : null
@@ -1029,7 +1100,7 @@ export function PurchasesStockPanel({
                       strokeWidth={1.5}
                     />
                   )}
-                  {hoveredMonth.profitNet !== null && (
+                  {showProfit && hoveredMonth.profitNet !== null && (
                     <circle
                       cx={xAt(hoveredIndex)}
                       cy={yAt(hoveredMonth.profitNet)}
@@ -1198,50 +1269,15 @@ export function PurchasesStockPanel({
           )}
         </div>
 
-        {/* Lista compacta de quiebres observados para acceso rápido por clic o teclado */}
-        {plottedBands.length > 0 && (
-          <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-theme-border/50 pt-2">
-            <span className="text-[10px] font-semibold uppercase tracking-wide text-theme-text-muted">
-              Quiebres:
-            </span>
-            {plottedBands.map((band) => {
-              const isSelected = activeBandIndex === band.index
-              return (
-                <button
-                  key={`pill-${band.startDate}-${band.endDate}`}
-                  type="button"
-                  onMouseEnter={() => setHoveredBandIndex(band.index)}
-                  onMouseLeave={() => setHoveredBandIndex(null)}
-                  onClick={() =>
-                    setPinnedBandIndex((curr) => (curr === band.index ? null : band.index))
-                  }
-                  className={cn(
-                    'inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition-colors',
-                    isSelected
-                      ? 'border-red-500/60 bg-red-500/15 text-red-700 dark:text-red-300'
-                      : 'border-theme-border bg-theme-bg/60 text-theme-text-muted hover:border-red-500/40 hover:text-theme-text'
-                  )}
-                >
-                  <span className="h-1.5 w-1.5 rounded-full bg-[#ef4444]" />
-                  <span>
-                    {formatShortDate(band.startDate)} → {formatShortDate(band.endDate)} · {band.affectedSkusCount} SKU · {band.durationDays}d
-                  </span>
-                </button>
-              )
-            })}
-          </div>
-        )}
-
         {/* Metodología discreta */}
-        <p className="mt-2 border-t border-theme-border/50 pt-2 text-[10.5px] leading-relaxed text-theme-text-muted">
+        <p className="mt-auto border-t border-theme-border/50 pt-2 text-[10.5px] leading-relaxed text-theme-text-muted">
           <strong>Metodología:</strong> Compras netas sin IVA (espejo tributario SII 33, 34, -61 desde 2026) y ventas netas sin IVA consolidadas empresa (documentos 1 y 5, menos NC tipo 2; excluye NC sobre guías 7/23 y RUTs internos). Meses sin movimientos se muestran sin trazo.{' '}
           {activeData?.stockoutSourceNote ??
             'Quiebres confirmados desde intervalos consolidados de inventario (bsale_stock_break_intervals_12m).'}
         </p>
       </section>
-        </div>
 
-        {/* Columna derecha (~40%): Ranking interactivo de productos */}
+        {/* Superior derecha: Desempeño por producto */}
         <div className="min-w-0">
           <ProductRankingCard
             items={rankingState?.key === rankingKey ? (rankingState.data?.items ?? []) : []}
@@ -1253,6 +1289,86 @@ export function PurchasesStockPanel({
             onLeaveSku={clearSkuHoverTimer}
           />
         </div>
+
+        {/* Inferior izquierda: Stock histórico */}
+        <div className="min-w-0">
+          {selectedSku && activeInventoryData ? (
+            <InventoryHistoryChart sku={selectedSku} data={activeInventoryData} />
+          ) : selectedSku && inventoryKey && !activeInventoryData && !activeInventoryError ? (
+            <section className="flex h-full min-h-[160px] flex-col justify-center rounded-xl border border-theme-border bg-theme-surface/90 p-3 text-xs text-theme-text-muted">
+              Cargando histórico de inventario para SKU {selectedSku}…
+            </section>
+          ) : selectedSku && activeInventoryError ? (
+            <section role="status" className="flex h-full min-h-[160px] flex-col justify-center rounded-xl border border-red-500/30 bg-red-500/5 p-3 text-xs text-red-600 dark:text-red-300">
+              {activeInventoryError}
+            </section>
+          ) : (
+            <section className="flex h-full min-h-[112px] flex-col justify-center rounded-xl border border-theme-border bg-theme-surface/90 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold tracking-tight text-theme-text">Stock histórico</h2>
+                  <p className="mt-0.5 text-[10.5px] text-theme-text-muted">
+                    Selecciona un producto en Desempeño por producto para ver su serie diaria física, comprometida y quiebres intradía.
+                  </p>
+                </div>
+              </div>
+            </section>
+          )}
+        </div>
+
+        {/* Inferior derecha: Períodos de quiebre */}
+        <section className="flex h-[300px] min-w-0 flex-col rounded-xl border border-theme-border bg-theme-surface/90 p-3 xl:h-[310px]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-theme-border/60 pb-2">
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold tracking-tight text-theme-text">Períodos de quiebre</h2>
+              <p className="truncate text-[10.5px] text-theme-text-muted">
+                {selectedSku ? `SKU ${selectedSku}` : 'Consolidado'} · {selectedWindow} · {visibleFrom} — {visibleTo}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+              {stockoutBands.length > 0 ? (
+                <>
+                  <span className="rounded-md border border-theme-border bg-theme-bg/70 px-1.5 py-0.5 font-semibold text-theme-text">
+                    {stockoutBands.length} {stockoutBands.length === 1 ? 'período' : 'períodos'} · {stockoutSummary.totalDays}d
+                  </span>
+                  {stockoutSummary.physical > 0 && (
+                    <span className="rounded-md bg-red-500/10 px-1.5 py-0.5 font-semibold text-red-600 dark:text-red-400">
+                      Físico: {stockoutSummary.physical}
+                    </span>
+                  )}
+                  {stockoutSummary.commercial > 0 && (
+                    <span className="rounded-md bg-orange-500/10 px-1.5 py-0.5 font-semibold text-orange-600 dark:text-orange-400">
+                      Comercial: {stockoutSummary.commercial}
+                    </span>
+                  )}
+                  {stockoutSummary.both > 0 && (
+                    <span className="rounded-md bg-rose-500/15 px-1.5 py-0.5 font-semibold text-rose-700 dark:text-rose-300">
+                      Físico y comercial: {stockoutSummary.both}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span className="text-theme-text-muted">
+                  {isLoading ? 'Cargando…' : 'Sin quiebres observados'}
+                </span>
+              )}
+            </div>
+          </div>
+          <div className="mt-2 min-h-0 flex-1 overflow-auto rounded-lg border border-theme-border/60">
+            {activeData && stockoutBands.length > 0 ? (
+              <StockoutPeriodTable key={`${requestKey}|${selectedWindow}`} bands={stockoutBands} supplierId={supplierId} cutoffDate={cutoffDate} sku={selectedSku} cacheScope={cacheScope} prefetcher={prefetcher} />
+            ) : (
+              <div className="flex h-full items-center justify-center px-3 text-center text-xs text-theme-text-muted">
+                {isLoading ? 'Cargando períodos…' : activeData ? 'No hay quiebres observados en la ventana seleccionada.' : 'Sin información disponible.'}
+              </div>
+            )}
+          </div>
+          {activeData && stockoutBands.length > 0 && (
+            <p className="mt-1.5 text-[10px] text-theme-text-muted">
+              * SKU afectados dentro de las fechas visibles del período.
+            </p>
+          )}
+        </section>
       </div>
     </div>
   )

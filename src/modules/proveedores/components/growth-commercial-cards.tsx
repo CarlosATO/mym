@@ -33,7 +33,7 @@ export function GrowthCommercialCards({ data, commune, status }: { data: GrowthT
   const x = (i: number) => 80 + i * (900 / Math.max(1, months.length - 1));
   const y = (n: number) => 146 - ((n - low) / range) * 106;
 
-  return <div className="grid min-h-0 gap-2 lg:grid-rows-[3fr_2fr]">
+  return <div className="grid min-h-0 gap-2 lg:h-full lg:grid-rows-[3fr_2fr]">
     <section className="flex min-h-[300px] min-w-0 flex-col overflow-hidden rounded-lg border border-theme-border bg-theme-surface/75 p-3 lg:min-h-0">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div><h2 className="text-sm font-bold text-theme-text">Ranking de productos{commune ? ` · ${commune}` : ''}</h2><p className="text-[11px] text-theme-text-muted">Últimos 12 meses · venta neta sin IVA</p></div>

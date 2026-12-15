@@ -19,6 +19,7 @@ import {
 } from "@/modules/proveedores/lib/growth-prefetch";
 import { GrowthCommercialCards } from "./growth-commercial-cards";
 import { GrowthTerritoryMap } from "./growth-territory-map";
+import { GrowthTotalClientList } from "./growth-total-client-list";
 
 type View = "NORTE" | "SUR" | "AMBOS";
 const number = new Intl.NumberFormat("es-CL", { maximumFractionDigits: 2 });
@@ -353,6 +354,37 @@ export function GrowthPanel({
       });
   }
 
+  function openTotalComparison() {
+    if (!supplierId || !key) return;
+    const targetKey = `${key}|TOTAL`;
+    if (comparison?.key === targetKey && comparison.loading) return;
+    const totalCacheKey = `${cacheScope}|total-comparison|${supplierId}|${period.from}|${period.to}`;
+    const openedAt = performance.now();
+    const startEpoch = prefetcher.getEpoch();
+    activeComparisonKeyRef.current = targetKey;
+    scrollPosition.current = window.scrollY;
+    setClientSearch("");
+    const cached = prefetcher.getCached<GrowthCommuneComparison | null>(totalCacheKey, true);
+    if (cached !== undefined) {
+      prefetcher.recordModalOpen(performance.now() - openedAt);
+      setComparison({ key: targetKey, data: cached, error: null, loading: false });
+      return;
+    }
+    setComparison({ key: targetKey, data: null, error: null, loading: true });
+    void prefetcher.fetchWithReuse(totalCacheKey, async () => {
+      const response = await getGrowthTerritory({ supplierId, dateFrom: period.from, dateTo: period.to, totalComparison: true });
+      if (!response.ok) throw new Error(response.error);
+      return response.comparison;
+    }, "direct").then(({ value }) => {
+      if (activeComparisonKeyRef.current !== targetKey || prefetcher.getEpoch() !== startEpoch) return;
+      prefetcher.recordModalOpen(performance.now() - openedAt);
+      setComparison({ key: targetKey, data: value, error: value ? null : "Sin información para la comparación.", loading: false });
+    }).catch((error: unknown) => {
+      if (activeComparisonKeyRef.current !== targetKey || prefetcher.getEpoch() !== startEpoch) return;
+      setComparison({ key: targetKey, data: null, error: error instanceof Error ? error.message : "No se pudo cargar la comparación total.", loading: false });
+    });
+  }
+
   function closeComparison() {
     activeComparisonKeyRef.current = null;
     setComparison(null);
@@ -502,37 +534,25 @@ export function GrowthPanel({
         )
       : clients;
   };
+  const territoryControls = (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <div role="group" aria-label="Territorio" className="inline-flex rounded-lg border border-theme-border bg-theme-bg/60 p-0.5">
+        {(["NORTE", "SUR", "AMBOS"] as const).map((zone) => (
+          <button key={zone} type="button" aria-pressed={view === zone}
+            onClick={() => { if (zone !== view) { setSelection(null); setView(zone); } }}
+            className={cn("rounded-md px-2.5 py-1 text-[11px] font-semibold", view === zone ? "bg-theme-accent text-white" : "text-theme-text-muted")}
+          >{zone === "NORTE" ? "Norte" : zone === "SUR" ? "Sur" : "Ambos"}</button>
+        ))}
+      </div>
+      <button type="button" onClick={openTotalComparison} disabled={!key || !data}
+        className="rounded-md border border-theme-accent/50 bg-theme-accent/10 px-2.5 py-1 text-[11px] font-semibold text-theme-accent disabled:opacity-50">
+        Total
+      </button>
+    </div>
+  );
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
-      {hideHeader ? (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="text-[11px] text-theme-text-muted">
-            Análisis de presencia y desarrollo territorial · Período {period.from} — {period.to}
-          </p>
-          <div
-            role="group"
-            aria-label="Territorio"
-            className="inline-flex rounded-lg border border-theme-border bg-theme-bg/60 p-0.5"
-          >
-            {(["NORTE", "SUR", "AMBOS"] as const).map((zone) => (
-              <button
-                key={zone}
-                type="button"
-                aria-pressed={view === zone}
-                onClick={() => { if (zone !== view) { setSelection(null); setView(zone); } }}
-                className={cn(
-                  "rounded-md px-2.5 py-1 text-[11px] font-semibold",
-                  view === zone
-                    ? "bg-theme-accent text-white"
-                    : "text-theme-text-muted",
-                )}
-              >
-                {zone === "NORTE" ? "Norte" : zone === "SUR" ? "Sur" : "Ambos"}
-              </button>
-            ))}
-          </div>
-        </div>
-      ) : (
+      {!hideHeader && (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-theme-border bg-theme-surface/75 px-3 py-2">
           <div className="min-w-[150px] flex-1">
             <h1 className="text-sm font-bold text-theme-text">
@@ -545,28 +565,7 @@ export function GrowthPanel({
           <div className="min-w-[210px] flex-1 xl:max-w-xs">
             {supplierSelector}
           </div>
-          <div
-            role="group"
-            aria-label="Territorio"
-            className="inline-flex rounded-lg border border-theme-border bg-theme-bg/60 p-0.5"
-          >
-            {(["NORTE", "SUR", "AMBOS"] as const).map((zone) => (
-              <button
-                key={zone}
-                type="button"
-                aria-pressed={view === zone}
-                onClick={() => { if (zone !== view) { setSelection(null); setView(zone); } }}
-                className={cn(
-                  "rounded-md px-2.5 py-1.5 text-[11px] font-semibold",
-                  view === zone
-                    ? "bg-theme-accent text-white"
-                    : "text-theme-text-muted",
-                )}
-              >
-                {zone === "NORTE" ? "Norte" : zone === "SUR" ? "Sur" : "Ambos"}
-              </button>
-            ))}
-          </div>
+          {territoryControls}
           <form
             className="flex flex-wrap items-center gap-1.5 text-[11px] text-theme-text"
             onSubmit={handleCutoffSubmit}
@@ -602,59 +601,11 @@ export function GrowthPanel({
           {status}
         </p>
       )}
-      <div className="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-6">
-        {[
-          ["Ventas netas", data ? money.format(data.net) : "—"],
-          [
-            "Compras netas · consolidado",
-            purchaseData ? money.format(purchaseData.net) : "—",
-          ],
-          ["Unidades comerciales", data ? number.format(data.units) : "—"],
-          ["SKU comercializados", data ? number.format(data.skus) : "—"],
-          ["Compradores únicos", data ? number.format(data.buyers) : "—"],
-          ["Comunas atendidas", data ? number.format(communeCount) : "—"],
-        ].map(([label, value]) => (
-          <div
-            key={label}
-            className="min-w-0 rounded-lg border border-theme-border bg-theme-surface/75 px-3 py-2"
-          >
-            <p className="text-[10px] font-semibold uppercase tracking-wide text-theme-text-muted">
-              {label}
-            </p>
-            <p
-              className="mt-1 truncate text-base font-bold leading-tight text-theme-text"
-              title={value}
-            >
-              {value}
-            </p>
-          </div>
-        ))}
-      </div>
-      <div className="grid gap-2 lg:h-[max(370px,calc(100vh-16rem))] lg:grid-cols-[minmax(0,43fr)_minmax(0,57fr)]">
+      <div className="grid gap-2 lg:h-[max(400px,calc(100vh-11rem))] lg:grid-cols-[minmax(0,43fr)_minmax(0,57fr)]">
         <section className="flex min-h-[400px] min-w-0 flex-col rounded-lg border border-theme-border bg-theme-surface/75 p-3 lg:min-h-0">
-          <h2 className="text-sm font-bold text-theme-text">
-            Presencia y desarrollo territorial
-          </h2>
-          <div className="mt-2 grid grid-cols-3 gap-2 text-[10px] text-theme-text-muted">
-            {[
-              ["Compradores", data ? number.format(data.buyers) : "—"],
-              ["Comunas atendidas", data ? number.format(communeCount) : "—"],
-              [
-                "Incorporados",
-                data
-                  ? `${number.format(data.recent)} · ${data.buyers ? number.format((data.recent / data.buyers) * 100) : "0"}%`
-                  : "—",
-              ],
-            ].map(([label, value]) => (
-              <div key={label}>
-                <strong className="block text-base leading-tight text-theme-text">
-                  {value}
-                </strong>
-                {label}
-              </div>
-            ))}
-          </div>
-          <label className="mt-2 flex items-center gap-2 text-[11px] text-theme-text-muted">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-bold text-theme-text">Presencia y desarrollo territorial</h2>
+          <label className="flex items-center gap-2 text-[11px] text-theme-text-muted">
             Buscar cliente
             <input
               disabled
@@ -662,6 +613,7 @@ export function GrowthPanel({
               className="h-7 min-w-0 flex-1 rounded-md border border-theme-border bg-theme-bg px-2 text-xs opacity-70"
             />
           </label>
+          </div>
           <div className="relative mt-2 min-h-[220px] flex-1 overflow-hidden rounded-md border border-theme-border bg-slate-100 dark:bg-slate-800">
             <GrowthTerritoryMap
               communes={mapped}
@@ -813,7 +765,30 @@ export function GrowthPanel({
             </div>
           )}
         </section>
+        <div className="flex min-h-0 min-w-0 flex-col gap-2">
+      <section aria-label="Indicadores comerciales" className="rounded-lg border border-theme-border bg-theme-surface/75 px-3 py-2">
+      {hideHeader && <div className="mb-1 flex justify-end">{territoryControls}</div>}
+      <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 sm:grid-cols-4">
+        {[
+          ["Ventas netas", data ? money.format(data.net) : "—"],
+          ["Compras netas · consolidado", purchaseData ? money.format(purchaseData.net) : "—"],
+          ["Unidades comerciales", data ? number.format(data.units) : "—"],
+          ["SKU comercializados", data ? number.format(data.skus) : "—"],
+          ["Compradores únicos", data ? number.format(data.buyers) : "—"],
+          ["Comunas atendidas", data ? number.format(communeCount) : "—"],
+          ["Incorporados", data ? `${number.format(data.recent)} · ${data.buyers ? number.format((data.recent / data.buyers) * 100) : "0"}%` : "—"],
+        ].map(([label, value]) => (
+          <div key={label} className="min-w-0">
+            <p className="truncate text-[9px] font-semibold uppercase tracking-wide text-theme-text-muted" title={label}>{label}</p>
+            <p className="truncate text-sm font-bold leading-tight text-theme-text" title={value}>{value}</p>
+          </div>
+        ))}
+      </div>
+      </section>
+      <div className="min-h-0 flex-1">
         <GrowthCommercialCards data={selected ? (communeResult?.key === communeResultKey ? communeResult.data : null) : data} commune={active?.name} status={selected ? (communeResult?.key === communeResultKey ? communeResult.error : "Cargando análisis de la comuna…") : null} />
+      </div>
+        </div>
       </div>
       <p className="text-[10px] text-theme-text-muted">
         Facturas electrónicas, boletas y notas de crédito vigentes; se excluyen
@@ -833,21 +808,21 @@ export function GrowthPanel({
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-3 backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
-          aria-label={`Comparación comercial de ${comparisonData?.commune ?? active?.name ?? "comuna"}`}
+          aria-label={`Comparación comercial de ${comparisonData?.commune ?? (comparison.key.endsWith("|TOTAL") ? "Total · Norte + Sur" : active?.name ?? "comuna")}`}
         >
           <div className="flex max-h-[94vh] w-full max-w-[1500px] flex-col overflow-hidden rounded-2xl border border-theme-border bg-theme-bg shadow-2xl">
             <div className="flex items-start justify-between gap-4 border-b border-theme-border bg-theme-surface px-5 py-4">
               <div>
                 <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-theme-text-muted">
                   Comparación territorial ·{" "}
-                  {view === "AMBOS"
+                  {comparison.key.endsWith("|TOTAL") ? "Norte + Sur" : view === "AMBOS"
                     ? "Norte + Sur"
                     : view === "NORTE"
                       ? "Norte"
                       : "Sur"}
                 </p>
                 <h2 className="mt-1 text-xl font-bold tracking-tight text-theme-text">
-                  {comparisonData?.commune ?? active?.name ?? "Comuna"}
+                  {comparisonData?.commune ?? (comparison.key.endsWith("|TOTAL") ? "Total · Norte + Sur" : active?.name ?? "Comuna")}
                 </h2>
                 <p className="mt-1 text-xs text-theme-text-muted">
                   Primera compra válida observada del cliente al proveedor · NC
@@ -864,7 +839,7 @@ export function GrowthPanel({
             </div>
             {comparison.loading && (
               <div className="flex min-h-64 items-center justify-center text-sm text-theme-text-muted">
-                Cargando comparación de la comuna…
+                Cargando comparación comercial…
               </div>
             )}
             {comparison.error && (
@@ -946,7 +921,7 @@ export function GrowthPanel({
                             </div>
                           </div>
                         </div>
-                        <div className="mt-3 min-h-0 flex-1 overflow-auto">
+                        {comparison.key.endsWith("|TOTAL") ? <GrowthTotalClientList key={`${comparison.key}|${periodCard.key}`} period={periodCard} supplierId={supplierId} from={period.from} to={period.to} search={clientSearch} cacheScope={cacheScope} prefetcher={prefetcher} onCustomer={openCustomerDetail} /> : <div className="mt-3 min-h-0 flex-1 overflow-auto">
                           <table className="w-full text-left text-[10px]">
                             <thead className="sticky top-0 bg-theme-surface text-[9px] uppercase tracking-wide text-theme-text-muted">
                               <tr>
@@ -1008,7 +983,7 @@ export function GrowthPanel({
                               )}
                             </tbody>
                           </table>
-                        </div>
+                        </div>}
                       </section>
                     );
                   })}
