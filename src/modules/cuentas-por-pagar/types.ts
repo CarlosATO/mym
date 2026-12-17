@@ -343,6 +343,9 @@ export interface RegisterInvoicePaymentInput {
   amount: number
   reference?: string | null
   operationId: string
+  originAccountId?: string | null
+  paymentMethod?: CxpPaymentMethod | string | null
+  bankReference?: string | null
 }
 
 export interface ReverseInvoicePaymentInput {

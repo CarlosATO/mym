@@ -48,23 +48,28 @@ export function ClpAmountInput({
   value,
   onChangeValue,
   ariaLabel,
+  id,
   placeholder = '$0',
   disabled = false,
   className,
+  formatValue = formatClpInputDisplay,
 }: {
   value: number | null
   onChangeValue: (next: number | null) => void
   ariaLabel?: string
+  id?: string
   placeholder?: string
   disabled?: boolean
   className?: string
+  formatValue?: (amount: number | null | undefined) => string
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null)
-  const displayValue = formatClpInputDisplay(value)
+  const displayValue = formatValue(value)
 
   return (
     <input
       ref={inputRef}
+      id={id}
       type="text"
       inputMode="numeric"
       aria-label={ariaLabel}
@@ -77,7 +82,7 @@ export function ClpAmountInput({
         const caret = el.selectionStart ?? raw.length
         const digitsBeforeCaret = raw.slice(0, caret).replace(/\D/g, '').length
         const nextNum = parseClpDigitsInput(raw)
-        const nextFormatted = formatClpInputDisplay(nextNum)
+        const nextFormatted = formatValue(nextNum)
 
         onChangeValue(nextNum)
 

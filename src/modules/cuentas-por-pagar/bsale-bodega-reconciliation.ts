@@ -232,6 +232,7 @@ export interface ReconciledInvoiceEntry {
     category: string
     categoryLabel: string
     concept: string
+    beneficiaryName?: string | null
     documentType: string
     notes: string | null
     hasAttachment: boolean

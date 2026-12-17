@@ -57,6 +57,7 @@ interface InvoicePaymentFormProps {
   invoiceId?: string | null
   bsaleDocumentId?: number | null
   supplierId?: string | null
+  requireOriginAccount?: boolean
   scheduleItems?: ResolvedPaymentScheduleItem[]
   currentBalance: number
   priorPaymentStatus?: PriorPaymentStatus | null
@@ -78,6 +79,7 @@ export function InvoicePaymentForm({
   invoiceId,
   bsaleDocumentId,
   supplierId,
+  requireOriginAccount = false,
   scheduleItems = [],
   currentBalance,
   priorPaymentStatus,
@@ -122,7 +124,7 @@ export function InvoicePaymentForm({
   const attemptRef = useRef<OperationAttemptTracker | null>(null)
 
   useEffect(() => {
-    if (!supplierId) return
+    if (!supplierId && !requireOriginAccount) return
     let active = true
     getCxpPaymentOriginAccounts().then(res => {
       if (!active || !res.ok) return
@@ -134,7 +136,7 @@ export function InvoicePaymentForm({
     return () => {
       active = false
     }
-  }, [supplierId])
+  }, [supplierId, requireOriginAccount])
 
   function syncSuggestedAllocations(nextAmount: number) {
     if (!Number.isFinite(nextAmount) || nextAmount <= 0) return
@@ -197,6 +199,15 @@ export function InvoicePaymentForm({
       createOperationUuid,
     )
     attemptRef.current = tracker
+
+    if ((supplierId || requireOriginAccount) && !originAccountId) {
+      setFormError('Seleccione una cuenta de origen.')
+      return
+    }
+    if ((supplierId || requireOriginAccount) && !paymentMethod) {
+      setFormError('Seleccione un medio de pago.')
+      return
+    }
 
     setIsSubmitting(true)
     try {
@@ -321,6 +332,12 @@ export function InvoicePaymentForm({
         amount: validation.amount,
         reference: validation.reference,
         operationId: tracker.operationId,
+        ...(requireOriginAccount
+          ? {
+              originAccountId,
+              paymentMethod,
+            }
+          : {}),
       })
 
       if (!result.ok) {
@@ -471,7 +488,7 @@ export function InvoicePaymentForm({
           </label>
         </div>
 
-        {supplierId && (
+        {(supplierId || requireOriginAccount) && (
           <div className="grid grid-cols-12 gap-2">
             <label className="col-span-4 block">
               <span className="mb-0.5 block text-[10px] font-bold uppercase tracking-wider text-theme-text-muted">
@@ -516,28 +533,30 @@ export function InvoicePaymentForm({
               </select>
             </label>
 
-            <label className="col-span-4 block">
-              <span className="mb-0.5 block text-[10px] font-bold uppercase tracking-wider text-theme-text-muted">
-                Comprobante (opc.)
-              </span>
-              <div className="flex items-center gap-1">
-                <label className="inline-flex h-7 flex-1 cursor-pointer items-center gap-1 truncate rounded border border-theme-border bg-theme-bg px-2 text-[11px] text-theme-text hover:bg-theme-surface-hover">
-                  <Paperclip className="h-3 w-3 shrink-0" />
-                  <span className="truncate">
-                    {voucherFile ? voucherFile.name : 'Adjuntar'}
-                  </span>
-                  <input
-                    type="file"
-                    accept="application/pdf,image/jpeg,image/png,image/webp"
-                    className="hidden"
-                    onChange={e => {
-                      setVoucherFile(e.target.files?.[0] ?? null)
-                      setFormError(null)
-                    }}
-                  />
-                </label>
-              </div>
-            </label>
+            {supplierId && (
+              <label className="col-span-4 block">
+                <span className="mb-0.5 block text-[10px] font-bold uppercase tracking-wider text-theme-text-muted">
+                  Comprobante (opc.)
+                </span>
+                <div className="flex items-center gap-1">
+                  <label className="inline-flex h-7 flex-1 cursor-pointer items-center gap-1 truncate rounded border border-theme-border bg-theme-bg px-2 text-[11px] text-theme-text hover:bg-theme-surface-hover">
+                    <Paperclip className="h-3 w-3 shrink-0" />
+                    <span className="truncate">
+                      {voucherFile ? voucherFile.name : 'Adjuntar'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="application/pdf,image/jpeg,image/png,image/webp"
+                      className="hidden"
+                      onChange={e => {
+                        setVoucherFile(e.target.files?.[0] ?? null)
+                        setFormError(null)
+                      }}
+                    />
+                  </label>
+                </div>
+              </label>
+            )}
           </div>
         )}
 

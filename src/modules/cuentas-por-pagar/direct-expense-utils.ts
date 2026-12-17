@@ -86,11 +86,41 @@ export const DIRECT_EXPENSE_DOCUMENT_TYPE_LABELS: Record<string, string> =
     DIRECT_EXPENSE_DOCUMENT_TYPE_OPTIONS.map(opt => [opt.value, opt.label]),
   )
 
+export interface DirectExpenseInvoiceDetailContract {
+  invoice: {
+    id: string
+    company_id: string
+    supplier_id?: string | null
+    issuer_rut?: string | null
+    beneficiary_name?: string | null
+    document_type: string
+    document_folio?: string | null
+    issue_date: string
+    due_date?: string | null
+    total_amount?: number | string | null
+    validation_status: string
+    service_description?: string | null
+    expense_category?: string | null
+    expense_notes?: string | null
+    is_direct_expense?: boolean | null
+    validated_at?: string | null
+  }
+  supplier?: {
+    business_name?: string | null
+    fantasy_name?: string | null
+  } | null
+  documents?: Array<{
+    id?: string | null
+    has_file?: boolean | null
+  }>
+}
+
 export interface DirectExpenseInvoiceRow {
   id: string
   company_id: string
-  supplier_id: string
-  issuer_rut: string
+  supplier_id: string | null
+  issuer_rut: string | null
+  beneficiary_name?: string | null
   document_type: string
   document_folio: string | null
   issue_date: string
@@ -104,6 +134,42 @@ export interface DirectExpenseInvoiceRow {
   validated_at: string | null
 }
 
+export function buildDirectExpenseRowFromInvoiceDetail(
+  detail: DirectExpenseInvoiceDetailContract,
+): { row: DirectExpenseInvoiceRow; supplierName: string | null } | null {
+  const inv = detail?.invoice
+  if (!inv || inv.is_direct_expense !== true) return null
+  const hasAttachment = (detail.documents ?? []).some(
+    doc => doc.id === inv.id && doc.has_file === true,
+  )
+  const supplierName = inv.supplier_id
+    ? detail.supplier?.business_name?.trim() ||
+      detail.supplier?.fantasy_name?.trim() ||
+      null
+    : null
+  return {
+    row: {
+      id: inv.id,
+      company_id: inv.company_id,
+      supplier_id: inv.supplier_id ?? null,
+      issuer_rut: inv.issuer_rut ?? null,
+      beneficiary_name: inv.beneficiary_name ?? null,
+      document_type: inv.document_type,
+      document_folio: inv.document_folio ?? null,
+      issue_date: inv.issue_date,
+      due_date: inv.due_date ?? null,
+      total_amount: inv.total_amount ?? 0,
+      validation_status: inv.validation_status,
+      service_description: inv.service_description ?? null,
+      expense_category: inv.expense_category ?? null,
+      expense_notes: inv.expense_notes ?? null,
+      attachment_storage_path: hasAttachment ? 'direct-expense-attachment' : null,
+      validated_at: inv.validated_at ?? null,
+    },
+    supplierName,
+  }
+}
+
 export function buildDirectExpenseReconciliationItem(params: {
   row: DirectExpenseInvoiceRow
   supplierName: string | null
@@ -114,6 +180,10 @@ export function buildDirectExpenseReconciliationItem(params: {
   overlay: InvoiceFinancialStatusOverlay
 } {
   const { row, supplierName, paymentsHistory } = params
+  const displayBeneficiary =
+    supplierName?.trim() ||
+    row.beneficiary_name?.trim() ||
+    'Gasto directo'
   const reconciliationKey = `DIRECT_EXPENSE:${row.id}`
   const totalClp = Math.round(Number(row.total_amount ?? 0))
   const historyRecords = paymentsHistory?.payments ?? []
@@ -141,10 +211,10 @@ export function buildDirectExpenseReconciliationItem(params: {
     reconciliationKey,
     category: 'BSALE_INVOICE_WITHOUT_RECEIPT_OPERATIONAL',
     companyId: row.company_id,
-    issuerRutNormalized: row.issuer_rut,
-    supplierId: row.supplier_id,
-    bsaleSupplierName: supplierName,
-    bodegaSupplierName: supplierName,
+    issuerRutNormalized: row.issuer_rut ?? null,
+    supplierId: row.supplier_id ?? null,
+    bsaleSupplierName: displayBeneficiary,
+    bodegaSupplierName: displayBeneficiary,
     codeSii:
       row.document_type === '33' || row.document_type === '34'
         ? row.document_type
@@ -197,6 +267,7 @@ export function buildDirectExpenseReconciliationItem(params: {
       category,
       categoryLabel,
       concept: row.service_description ?? 'Gasto directo',
+      beneficiaryName: row.beneficiary_name ?? null,
       documentType: row.document_type,
       notes: row.expense_notes ?? null,
       hasAttachment: Boolean(row.attachment_storage_path),

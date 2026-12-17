@@ -19,7 +19,7 @@ export const cuentasPorPagarNavigation: ModuleNavigation = {
         },
         {
           id: 'ingreso-servicios',
-          label: 'Ingreso de Servicios',
+          label: 'Ingreso de gastos',
           icon: FilePlus2,
           target: { href: servicesPath },
           active: ({ pathname }: NavigationLocation) =>
@@ -32,7 +32,7 @@ export const cuentasPorPagarNavigation: ModuleNavigation = {
 
 export function getCuentasPorPagarBreadcrumb({ pathname }: NavigationLocation) {
   if (pathname.startsWith(servicesPath)) {
-    return ['Cuentas por Pagar', 'Ingreso de Servicios']
+    return ['Cuentas por Pagar', 'Ingreso de gastos']
   }
   return ['Cuentas por Pagar', 'Bandeja de facturas']
 }

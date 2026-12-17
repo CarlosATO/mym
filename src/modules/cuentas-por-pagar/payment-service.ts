@@ -484,15 +484,58 @@ export async function executeRegisterInvoicePayment(
     }
   }
 
+  const trimmedOriginAccountId = input.originAccountId
+    ? String(input.originAccountId).trim() || null
+    : null
+  const trimmedPaymentMethod = input.paymentMethod
+    ? String(input.paymentMethod).trim().toUpperCase() || null
+    : null
+  if (trimmedOriginAccountId && !isUuid(trimmedOriginAccountId)) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      error: 'La cuenta de origen seleccionada no es válida.',
+      uncertainOutcome: false,
+      operationId: input.operationId,
+    }
+  }
+  if (
+    trimmedPaymentMethod &&
+    !['TRANSFER', 'CASH', 'CARD', 'CHECK', 'OTHER'].includes(
+      trimmedPaymentMethod,
+    )
+  ) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      error: 'El medio de pago seleccionado no es válido.',
+      uncertainOutcome: false,
+      operationId: input.operationId,
+    }
+  }
+  if ((trimmedOriginAccountId === null) !== (trimmedPaymentMethod === null)) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      error: 'Debe indicar cuenta de origen y medio de pago en conjunto.',
+      uncertainOutcome: false,
+      operationId: input.operationId,
+    }
+  }
+
   try {
-    const { data, error } = await db.rpc('cxp_register_invoice_payment', {
+    const rpcArgs: Record<string, unknown> = {
       p_invoice_id: hasValidInvoiceId ? input.invoiceId : null,
       p_payment_date: input.paymentDate,
       p_amount: Math.round(input.amount * 100) / 100,
       p_operation_id: input.operationId,
       p_reference: trimmedReference,
       p_bsale_document_id: validBsaleDocumentId,
-    })
+    }
+    if (trimmedOriginAccountId) rpcArgs.p_origin_account_id = trimmedOriginAccountId
+    if (trimmedPaymentMethod) rpcArgs.p_payment_method = trimmedPaymentMethod
+    if (input.bankReference?.trim()) rpcArgs.p_bank_reference = input.bankReference.trim()
+    const { data, error } = await db.rpc('cxp_register_invoice_payment', rpcArgs)
 
     if (error) {
       const classified = classifyPaymentRpcError(

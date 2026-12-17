@@ -146,6 +146,14 @@ export interface PaginatedBsaleInvoicesResult {
   endIndex: number
 }
 
+function normalizeInboxSearchText(value: unknown): string {
+  return String(value ?? '')
+    .toLocaleLowerCase('es-CL')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+}
+
 export function formatSignedClpDifference(
   differenceClp: number | null | undefined,
 ): string {
@@ -190,6 +198,44 @@ export function extractSiiInvoicesFromReport(
 }
 
 /**
+ * Extrae el conjunto combinado de la bandeja CxP: facturas SII (33/34) más gastos
+ * directos registrados en Cuentas por Pagar. Deduplica por identidad de obligación
+ * y mantiene orden estable por fecha de emisión, folio y documento.
+ */
+export function extractCombinedInboxEntriesFromReport(
+  report: BsaleBodegaReconciliationReport,
+): ReconciledInvoiceEntry[] {
+  const byKey = new Map<string, ReconciledInvoiceEntry>()
+  for (const entry of report.entries) {
+    const isDirectExpense = Boolean(entry.directExpense)
+    const isSiiInvoice =
+      entry.bsaleDocumentId !== null &&
+      (entry.codeSii === '33' || entry.codeSii === '34')
+    if (!isDirectExpense && !isSiiInvoice) continue
+    const dedupeKey = getFinancialEntryDedupeKey(entry)
+    if (!byKey.has(dedupeKey)) byKey.set(dedupeKey, entry)
+  }
+
+  return Array.from(byKey.values()).sort((a, b) => {
+    const dateA = a.dates.siiEmissionDate ?? ''
+    const dateB = b.dates.siiEmissionDate ?? ''
+    if (dateA !== dateB) return dateB.localeCompare(dateA)
+
+    const folioA = Number(a.documentFolio ?? 0)
+    const folioB = Number(b.documentFolio ?? 0)
+    if (folioA !== folioB) return folioB - folioA
+
+    const bsaleA = a.bsaleDocumentId ?? 0
+    const bsaleB = b.bsaleDocumentId ?? 0
+    if (bsaleA !== bsaleB) return bsaleB - bsaleA
+
+    return a.reconciliationKey.localeCompare(b.reconciliationKey)
+  })
+}
+
+export const extractInboxEntriesFromReport = extractCombinedInboxEntriesFromReport
+
+/**
  * Retorna la última fecha física de recepción en Bodega (YYYY-MM-DD en America/Santiago)
  * o null cuando la factura no tiene recepciones registradas.
  */
@@ -223,6 +269,22 @@ export function extractBodegaIncidentsFromReport(
     }
     return Number(b.documentFolio ?? 0) - Number(a.documentFolio ?? 0)
   })
+}
+
+/**
+ * Clave estable para evitar doble conteo entre obligaciones SII y gastos directos
+ * que apunten a la misma factura CxP. Los gastos directos usan su invoiceId.
+ */
+export function getFinancialEntryDedupeKey(
+  entry: ReconciledInvoiceEntry,
+): string {
+  if (entry.directExpense?.invoiceId) {
+    return `direct:${entry.directExpense.invoiceId}`
+  }
+  if (entry.bsaleDocumentId !== null) {
+    return `bsale:${entry.bsaleDocumentId}`
+  }
+  return entry.reconciliationKey
 }
 
 /**
@@ -272,6 +334,14 @@ export function buildBsaleSupplierFilterOptions(
 export function resolveMonetaryReconciliationBadge(
   entry: ReconciledInvoiceEntry,
 ): BsaleStatusBadgeModel {
+  if (entry.directExpense) {
+    return {
+      label: 'No aplica',
+      detail: 'Gasto directo sin documento SII ni cruce con Bodega',
+      tone: 'slate',
+    }
+  }
+
   if (entry.monetary.status === 'EXACT_MATCH') {
     return {
       label: 'Coincidencia exacta',
@@ -335,6 +405,14 @@ export function resolveMonetaryReconciliationBadge(
 export function resolvePhysicalReceptionBadge(
   entry: ReconciledInvoiceEntry,
 ): BsaleStatusBadgeModel {
+  if (entry.directExpense) {
+    return {
+      label: 'No aplica',
+      detail: 'Gasto directo sin recepción en Bodega',
+      tone: 'slate',
+    }
+  }
+
   if (entry.receptionStatus === 'COMPLETE') {
     const recLabel =
       entry.receiptCount > 1
@@ -580,10 +658,7 @@ export function summarizeFinancialInboxGroups(
           ?.pendingBalanceClp ??
         0,
     )
-    const dedupeKey =
-      entry.bsaleDocumentId !== null
-        ? `bsale:${entry.bsaleDocumentId}`
-        : entry.reconciliationKey
+    const dedupeKey = getFinancialEntryDedupeKey(entry)
 
     if (group === 'CONFIRMED_DEBT') {
       confirmedDebtCount++
@@ -659,10 +734,7 @@ export function summarizeFinancialInboxGroups(
       toPayCount++
       toPayTotalClp += pendingClp
     } else if (tab === 'SCHEDULED') {
-      const dedupeKey =
-        entry.bsaleDocumentId !== null
-          ? `bsale:${entry.bsaleDocumentId}`
-          : entry.reconciliationKey
+      const dedupeKey = getFinancialEntryDedupeKey(entry)
       if (!seenScheduledKeys.has(dedupeKey)) {
         seenScheduledKeys.add(dedupeKey)
         scheduledCount++
@@ -942,6 +1014,10 @@ export function buildDocumentaryAlertsForEntry(
   entry: ReconciledInvoiceEntry,
 ): BsaleDocumentaryAlert[] {
   const alerts: BsaleDocumentaryAlert[] = []
+
+  if (entry.directExpense) {
+    return alerts
+  }
 
   if (entry.category === 'BSALE_INVOICE_WITHOUT_RECEIPT_HISTORICAL') {
     alerts.push({
@@ -1274,9 +1350,7 @@ export function filterAndPaginateBsaleInvoices(
   siiInvoices: ReconciledInvoiceEntry[],
   params?: BsaleInvoiceFilterParams,
 ): PaginatedBsaleInvoicesResult {
-  const searchQuery = (params?.searchQuery ?? '')
-    .toLocaleLowerCase('es-CL')
-    .trim()
+  const searchQuery = normalizeInboxSearchText(params?.searchQuery)
   const supplierRut = (params?.supplierRut ?? 'ALL').trim()
   const folioQuery = (params?.folioQuery ?? '').trim()
   const dateFrom = (params?.dateFrom ?? '').trim()
@@ -1367,21 +1441,21 @@ export function filterAndPaginateBsaleInvoices(
       `FA ${entry.documentFolio ?? ''}`,
       `FE ${entry.documentFolio ?? ''}`,
       entry.codeSii ?? '',
+      entry.directExpense?.concept ?? '',
+      entry.directExpense?.beneficiaryName ?? '',
+      entry.directExpense?.notes ?? '',
+      entry.directExpense ? 'Gasto directo' : '',
       ...entry.purchaseOrderCorrelatives,
     ]
       .join(' ')
-      .toLocaleLowerCase('es-CL')
 
-    return haystack.includes(searchQuery)
+    return normalizeInboxSearchText(haystack).includes(searchQuery)
   })
 
   const deduped: ReconciledInvoiceEntry[] = []
   const seenKeys = new Set<string>()
   for (const entry of filtered) {
-    const dedupeKey =
-      entry.bsaleDocumentId !== null
-        ? `bsale:${entry.bsaleDocumentId}`
-        : entry.reconciliationKey
+    const dedupeKey = getFinancialEntryDedupeKey(entry)
     if (seenKeys.has(dedupeKey)) continue
     seenKeys.add(dedupeKey)
     deduped.push(entry)
@@ -1423,9 +1497,7 @@ export function filterBodegaIncidents(
     'searchQuery' | 'supplierRut' | 'folioQuery' | 'receiptDateFrom' | 'receiptDateTo'
   >,
 ): ReconciledInvoiceEntry[] {
-  const searchQuery = (params?.searchQuery ?? '')
-    .toLocaleLowerCase('es-CL')
-    .trim()
+  const searchQuery = normalizeInboxSearchText(params?.searchQuery)
   const supplierRut = (params?.supplierRut ?? 'ALL').trim()
   const folioQuery = (params?.folioQuery ?? '').trim()
   const receiptDateFrom = (params?.receiptDateFrom ?? '').trim()
@@ -1466,8 +1538,7 @@ export function filterBodegaIncidents(
       ...incident.purchaseOrderCorrelatives,
     ]
       .join(' ')
-      .toLocaleLowerCase('es-CL')
 
-    return haystack.includes(searchQuery)
+    return normalizeInboxSearchText(haystack).includes(searchQuery)
   })
 }

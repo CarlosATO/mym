@@ -88,6 +88,7 @@ interface BsaleReconciliationDetailPanelProps {
   financial?: InvoiceFinancialStatusOverlay | null
   onClose: () => void
   onFinancialUpdated?: () => void
+  onDirectExpensePaymentUpdated?: (invoiceId: string) => void
   onScheduleUpdated?: (
     reconciliationKey: string,
     next: ResolvedPaymentScheduleInfo,
@@ -212,6 +213,7 @@ function BsaleReconciliationDetailPanelContent({
   cacheScope,
   onClose,
   onFinancialUpdated,
+  onDirectExpensePaymentUpdated,
   onScheduleUpdated,
   onDueDateUpdated,
 }: {
@@ -220,6 +222,7 @@ function BsaleReconciliationDetailPanelContent({
   cacheScope?: string
   onClose: () => void
   onFinancialUpdated?: () => void
+  onDirectExpensePaymentUpdated?: (invoiceId: string) => void
   onScheduleUpdated?: (
     reconciliationKey: string,
     next: ResolvedPaymentScheduleInfo,
@@ -382,10 +385,19 @@ function BsaleReconciliationDetailPanelContent({
           effectivePaymentDate: isFullyPaid ? payment.payment_date : prev.effectivePaymentDate,
         }
       })
-      onFinancialUpdated?.()
-      router.refresh()
+      if (entry.directExpense && onDirectExpensePaymentUpdated) {
+        onDirectExpensePaymentUpdated(resolvedId)
+      } else {
+        onFinancialUpdated?.()
+        router.refresh()
+      }
     },
-    [onFinancialUpdated, router],
+    [
+      entry.directExpense,
+      onDirectExpensePaymentUpdated,
+      onFinancialUpdated,
+      router,
+    ],
   )
 
   // Parte 2: Reapertura administrativa auditada de validación (independiente de la anulación de pagos)
@@ -1003,9 +1015,16 @@ function BsaleReconciliationDetailPanelContent({
 
   const docTypePrefix =
     entry.bodegaDocumentType === 'GD' ? 'GD' : 'FA'
-  const folioTitle = entry.documentFolio
-    ? `${docTypePrefix} ${entry.documentFolio}`
-    : `${docTypePrefix} S/F`
+  const folioTitle = entry.directExpense
+    ? entry.documentFolio
+      ? `Folio ${entry.documentFolio}`
+      : 'Sin folio'
+    : entry.documentFolio
+      ? `${docTypePrefix} ${entry.documentFolio}`
+      : `${docTypePrefix} S/F`
+  const directExpenseConcept = entry.directExpense?.concept?.trim() || null
+  const directExpenseBeneficiary =
+    entry.directExpense?.beneficiaryName?.trim() || null
 
   const receiptIds = useMemo(
     () => entry.receipts.map(r => r.receiptId),
@@ -1157,6 +1176,21 @@ function BsaleReconciliationDetailPanelContent({
                 <span className="inline-flex items-center gap-1 text-[13.5px] font-bold text-theme-text">
                   <span className="truncate">{supplierDisplayName}</span>
                 </span>
+                {entry.directExpense &&
+                  directExpenseConcept &&
+                  directExpenseConcept !== supplierDisplayName && (
+                    <span
+                      className="truncate text-[12px] font-medium text-theme-text"
+                      title={directExpenseConcept}
+                    >
+                      · {directExpenseConcept}
+                    </span>
+                  )}
+                {entry.directExpense && directExpenseBeneficiary && (
+                  <span className="truncate text-[11px] text-theme-text-muted">
+                    Beneficiario: {directExpenseBeneficiary}
+                  </span>
+                )}
                 {entry.issuerRutNormalized && (
                   <span className="font-mono text-[11.5px] font-medium text-theme-text-muted">
                     {formatRut(entry.issuerRutNormalized)}
@@ -1165,7 +1199,7 @@ function BsaleReconciliationDetailPanelContent({
                 {entry.dates.siiEmissionDate && (
                   <span className="inline-flex items-center gap-1 text-[11px] text-theme-text-muted">
                     <CalendarDays className="h-3 w-3 shrink-0" />
-                    Emisión SII:{' '}
+                    {entry.directExpense ? 'Emisión:' : 'Emisión SII:'}{' '}
                     <strong className="font-semibold tabular-nums text-theme-text">
                       {formatCivilDate(entry.dates.siiEmissionDate)}
                     </strong>
@@ -1205,7 +1239,17 @@ function BsaleReconciliationDetailPanelContent({
                 </button>
               )}
 
-              {entry.hasBodegaAttachment && (
+              {entry.hasBodegaAttachment && entry.directExpense && (
+                <span
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-theme-border bg-theme-surface px-2 text-[11px] font-semibold text-theme-text"
+                  title="El gasto directo tiene un comprobante adjunto registrado en Cuentas por Pagar"
+                >
+                  <FileText className="h-3.5 w-3.5 text-theme-accent" />
+                  <span>Comprobante adjunto</span>
+                </span>
+              )}
+
+              {entry.hasBodegaAttachment && !entry.directExpense && (
                 <button
                   type="button"
                   disabled={loadingBodegaDocs}
@@ -1657,6 +1701,7 @@ function BsaleReconciliationDetailPanelContent({
                     invoiceId={effectiveFinancial?.cxpInvoiceId}
                     bsaleDocumentId={entry.bsaleDocumentId}
                     supplierId={entry.supplierId}
+                    requireOriginAccount={Boolean(entry.directExpense)}
                     scheduleItems={sched?.items ?? []}
                     currentBalance={pendingClp}
                     priorPaymentStatus={
@@ -1933,7 +1978,13 @@ function BsaleReconciliationDetailPanelContent({
                       <span>PDF tributario Bsale</span>
                     </button>
                   )}
-                  {entry.hasBodegaAttachment && (
+                  {entry.hasBodegaAttachment && entry.directExpense && (
+                    <span className="inline-flex items-center gap-1.5 rounded border border-theme-border bg-theme-surface px-2.5 py-1 text-[11px] font-semibold text-theme-text">
+                      <FileText className="h-3.5 w-3.5 text-theme-accent" />
+                      <span>Comprobante adjunto registrado en CxP</span>
+                    </span>
+                  )}
+                  {entry.hasBodegaAttachment && !entry.directExpense && (
                     <button
                       type="button"
                       disabled={loadingBodegaDocs}
@@ -2006,7 +2057,50 @@ function BsaleReconciliationDetailPanelContent({
           })()}
 
           {/* SECCIÓN 5: DOCUMENTO TRIBUTARIO Y VENCIMIENTO */}
-          <CollapsibleDetailSection title="Documento tributario" defaultOpen={false}>
+          <CollapsibleDetailSection
+            title={entry.directExpense ? 'Datos del gasto directo' : 'Documento tributario'}
+            defaultOpen={false}
+          >
+            {entry.directExpense ? (
+              <div className="grid grid-cols-2 gap-x-3 gap-y-2 rounded-lg border border-theme-border bg-theme-surface px-3 py-2 sm:grid-cols-4">
+                <CompactMeta
+                  label="Tipo documento"
+                  value={
+                    entry.directExpense.documentType === 'SIN_DOCUMENTO'
+                      ? 'Sin documento tributario'
+                      : entry.directExpense.documentType
+                  }
+                />
+                <CompactMeta
+                  label="Fecha emisión"
+                  value={
+                    entry.dates.siiEmissionDate
+                      ? formatCivilDate(entry.dates.siiEmissionDate)
+                      : '—'
+                  }
+                />
+                <CompactMeta
+                  label="Categoría"
+                  value={entry.directExpense.categoryLabel}
+                />
+                <CompactMeta
+                  label="Beneficiario"
+                  value={entry.directExpense.beneficiaryName ?? 'No informado'}
+                />
+                <CompactMeta
+                  label="ID Bsale / Estado SII"
+                  value="No aplica"
+                />
+                <CompactMeta
+                  label="Recepción Bodega"
+                  value="No aplica"
+                />
+                <CompactMeta
+                  label="Fuente vencimiento"
+                  value={effectiveFinancial?.dueDateInfo.sourceLabel ?? 'Sin vencimiento'}
+                />
+              </div>
+            ) : (
             <div className="grid grid-cols-2 gap-x-3 gap-y-2 rounded-lg border border-theme-border bg-theme-surface px-3 py-2 sm:grid-cols-4">
               <CompactMeta
                 label="Estado monetario"
@@ -2071,6 +2165,7 @@ function BsaleReconciliationDetailPanelContent({
                 value={effectiveFinancial?.dueDateInfo.sourceLabel ?? 'Por confirmar'}
               />
             </div>
+            )}
 
             {financial?.dueDateInfo.canEditDueDate && (
               <div className="flex items-center gap-2 rounded border border-theme-border bg-theme-surface px-3 py-2 text-xs">
@@ -2449,6 +2544,7 @@ export function BsaleReconciliationDetailPanel({
   cacheScope,
   onClose,
   onFinancialUpdated,
+  onDirectExpensePaymentUpdated,
   onScheduleUpdated,
   onDueDateUpdated,
 }: BsaleReconciliationDetailPanelProps & { cacheScope?: string }) {
@@ -2461,6 +2557,7 @@ export function BsaleReconciliationDetailPanel({
       cacheScope={cacheScope}
       onClose={onClose}
       onFinancialUpdated={onFinancialUpdated}
+      onDirectExpensePaymentUpdated={onDirectExpensePaymentUpdated}
       onScheduleUpdated={onScheduleUpdated}
       onDueDateUpdated={onDueDateUpdated}
     />

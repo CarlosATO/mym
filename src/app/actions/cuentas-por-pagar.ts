@@ -1,9 +1,10 @@
 'use server'
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { revalidatePath } from 'next/cache'
 import { createClient as createSupabaseClient } from '@supabase/supabase-js'
 import { getActiveCompanyId } from '@/app/actions/companies'
+import { todayInSantiago } from '@/lib/datetime'
 import { createClient } from '@/lib/supabase/server'
 import { ensureBsaleSyncQueueRuntimeRegistered } from '@/lib/integraciones/bsale-sync-queue-runtime'
 import {
@@ -14,6 +15,8 @@ import {
 import {
   applyDirectExpenseToCounts,
   buildDirectExpenseReconciliationItem,
+  buildDirectExpenseRowFromInvoiceDetail,
+  type DirectExpenseInvoiceDetailContract,
   type DirectExpenseInvoiceRow,
 } from '@/modules/cuentas-por-pagar/direct-expense-utils'
 import type {
@@ -67,6 +70,7 @@ import { inboxDocumentMimeType } from '@/modules/cuentas-por-pagar/document-secu
 import {
   fetchAndReconcileBsaleBodegaForCaylo,
   type BsaleBodegaReconciliationReport,
+  type ReconciledInvoiceEntry,
 } from '@/modules/cuentas-por-pagar/bsale-bodega-reconciliation'
 import {
   buildBsaleBodegaFinancialReconciliationView,
@@ -80,6 +84,10 @@ import {
   type ThirdPartyAdjustmentLinkInput,
 } from '@/modules/cuentas-por-pagar/bsale-financial-balance-resolver'
 import type { InvoicePaymentsHistory } from '@/modules/cuentas-por-pagar/types'
+import {
+  validateDirectExpenseEntryDraft,
+  type DirectExpenseEntryStatus,
+} from '@/modules/cuentas-por-pagar/direct-expense-entry-model'
 
 const CAYLO = 'd1000000-0000-0000-0000-000000000001'
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -757,28 +765,31 @@ export async function createDirectExpense(formData: FormData): Promise<
       ok: true
       data: {
         invoiceId: string
-        dueDate: string
+        status: DirectExpenseEntryStatus
+        dueDate: string | null
         totalAmount: number
+        beneficiaryName: string | null
         balance: InvoicePaymentBalanceSummary
+        payment: Record<string, unknown> | null
+        idempotentReplay: boolean
       }
     }
   | { ok: false; error: string }
 > {
+  const operationId = String(formData.get('operationId') ?? '').trim()
+  const status = String(formData.get('status') ?? 'PENDING').trim()
   const supplierId = String(formData.get('supplierId') ?? '').trim()
+  const beneficiaryName = String(formData.get('beneficiaryName') ?? '').trim()
   const concept = String(formData.get('concept') ?? '').trim()
-  const expenseCategory = String(formData.get('expenseCategory') ?? '')
-    .trim()
-    .toUpperCase()
-  const documentType = String(formData.get('documentType') ?? '')
-    .trim()
-    .toUpperCase()
-  const rawFolio = String(formData.get('documentFolio') ?? '').trim()
+  const expenseCategory = String(formData.get('expenseCategory') ?? '').trim()
   const issueDate = String(formData.get('issueDate') ?? '').trim()
   const dueDate = String(formData.get('dueDate') ?? '').trim()
-  const totalAmount = Number(formData.get('totalAmount'))
+  const totalAmount = String(formData.get('totalAmount') ?? '').trim()
   const notes = String(formData.get('notes') ?? '').trim()
-  const operationId = String(formData.get('operationId') ?? '').trim()
   const confirmUnpaid = String(formData.get('confirmUnpaid') ?? '') === 'true'
+  const paymentDate = String(formData.get('paymentDate') ?? '').trim()
+  const originAccountId = String(formData.get('originAccountId') ?? '').trim()
+  const paymentMethod = String(formData.get('paymentMethod') ?? '').trim()
   const attachmentEntry = formData.get('attachment')
   const attachmentFile =
     attachmentEntry instanceof File && attachmentEntry.size > 0
@@ -791,67 +802,29 @@ export async function createDirectExpense(formData: FormData): Promise<
       error: 'Identificador de operación idempotente inválido.',
     }
   }
-  if (!confirmUnpaid) {
-    return {
-      ok: false,
-      error:
-        'Debe confirmar que el monto ingresado corresponde a una deuda pendiente de pago.',
-    }
-  }
 
-  if (!isUuid(supplierId)) {
-    return {
-      ok: false,
-      error: 'Debe seleccionar un proveedor o beneficiario válido.',
-    }
+  const validation = validateDirectExpenseEntryDraft(
+    {
+      status,
+      issueDate,
+      dueDate,
+      expenseCategory,
+      concept,
+      totalAmount,
+      beneficiaryName,
+      supplierId,
+      notes,
+      confirmUnpaid,
+      paymentDate,
+      originAccountId,
+      paymentMethod,
+    },
+    { todaySantiago: todayInSantiago() },
+  )
+  if (!validation.ok) {
+    return { ok: false, error: validation.error }
   }
-  if (concept.length < 3 || concept.length > 500) {
-    return {
-      ok: false,
-      error: 'El concepto del gasto debe tener entre 3 y 500 caracteres.',
-    }
-  }
-  if (!expenseCategory) {
-    return { ok: false, error: 'Debe seleccionar una categoría de gasto.' }
-  }
-  if (!documentType) {
-    return {
-      ok: false,
-      error: 'Debe seleccionar un tipo de documento de respaldo.',
-    }
-  }
-
-  let normalizedFolio: string | null = null
-  if (documentType !== 'SIN_DOCUMENTO') {
-    normalizedFolio = normalizeNumericFolio(rawFolio)
-    if (!normalizedFolio) {
-      return {
-        ok: false,
-        error: 'El número de documento debe contener solo dígitos numéricos.',
-      }
-    }
-  } else if (rawFolio.length > 0) {
-    return {
-      ok: false,
-      error: 'Un gasto sin documento tributario no debe registrar folio.',
-    }
-  }
-
-  if (!CIVIL_DATE_RE.test(issueDate) || !CIVIL_DATE_RE.test(dueDate)) {
-    return {
-      ok: false,
-      error: 'Las fechas de emisión y vencimiento son obligatorias.',
-    }
-  }
-  if (dueDate < issueDate) {
-    return {
-      ok: false,
-      error: 'La fecha de vencimiento no puede ser anterior a la emisión.',
-    }
-  }
-  if (!Number.isFinite(totalAmount) || Math.round(totalAmount) <= 0) {
-    return { ok: false, error: 'El monto total en CLP debe ser mayor a 0.' }
-  }
+  const validated = validation.data
 
   let uploadedPath: string | null = null
   let attachmentName: string | null = null
@@ -873,7 +846,7 @@ export async function createDirectExpense(formData: FormData): Promise<
       if (!mimeType || !ALLOWED_SERVICE_ATTACHMENT_MIME_TYPES.has(mimeType)) {
         return {
           ok: false,
-          error: 'Formato de respaldo no permitido. Use PDF, JPG, PNG o WEBP.',
+          error: 'Formato de comprobante no permitido. Use PDF, JPG, PNG o WEBP.',
         }
       }
       const ext = MIME_TO_EXTENSION[mimeType]
@@ -883,16 +856,22 @@ export async function createDirectExpense(formData: FormData): Promise<
       const safeName =
         attachmentFile.name.replace(/[^\w.\-\s()]/g, '_').slice(0, 180) ||
         `gasto-directo.${ext}`
-      const objectPath = `${CAYLO}/direct-expenses/${randomUUID()}.${ext}`
       const bytes = new Uint8Array(await attachmentFile.arrayBuffer())
+      const fileHash = createHash('sha256')
+        .update(bytes)
+        .digest('hex')
+        .slice(0, 16)
+      // Ruta determinística por operationId + contenido: un reintento idempotente
+      // del mismo comprobante reutiliza la misma ruta sin duplicar almacenamiento.
+      const objectPath = `${CAYLO}/direct-expenses/${operationId}-${fileHash}.${ext}`
       const admin = storageAdminClient()
       const { error: uploadError } = await admin.storage
         .from(SERVICE_DOCUMENT_BUCKET)
-        .upload(objectPath, bytes, { contentType: mimeType, upsert: false })
+        .upload(objectPath, bytes, { contentType: mimeType, upsert: true })
       if (uploadError) {
         return {
           ok: false,
-          error: 'No se pudo subir el archivo de respaldo al almacenamiento privado.',
+          error: 'No se pudo subir el comprobante al almacenamiento privado.',
         }
       }
       uploadedPath = objectPath
@@ -901,61 +880,80 @@ export async function createDirectExpense(formData: FormData): Promise<
     }
 
     const { data, error } = await db.rpc('cxp_create_direct_expense', {
-      p_supplier_id: supplierId,
-      p_concept: concept,
-      p_expense_category: expenseCategory,
-      p_document_type: documentType,
-      p_document_folio: normalizedFolio,
-      p_issue_date: issueDate,
-      p_due_date: dueDate,
-      p_total_amount: Math.round(totalAmount),
-      p_notes: notes || null,
+      p_supplier_id: validated.supplierId,
+      p_concept: validated.concept,
+      p_expense_category: validated.expenseCategory,
+      p_document_type: 'SIN_DOCUMENTO',
+      p_document_folio: null,
+      p_issue_date: validated.issueDate,
+      p_due_date: validated.dueDate,
+      p_total_amount: validated.totalAmount,
+      p_notes: validated.notes,
       p_attachment_storage_path: uploadedPath,
       p_attachment_file_name: attachmentName,
       p_attachment_mime_type: attachmentMime,
       p_operation_id: operationId,
-      p_confirm_unpaid: confirmUnpaid,
+      p_confirm_unpaid: validated.status === 'PENDING',
+      p_beneficiary_name: validated.beneficiaryName,
+      p_status: validated.status,
+      p_payment_date: validated.paymentDate,
+      p_origin_account_id: validated.originAccountId,
+      p_payment_method: validated.paymentMethod,
+      p_payment_operation_id:
+        validated.status === 'PAID' ? operationId : null,
+      p_payment_reference: null,
+      p_payment_bank_reference: null,
+      p_payment_voucher_storage_path: null,
+      p_payment_voucher_file_name: null,
+      p_payment_voucher_mime_type: null,
     })
 
     if (error || !data || typeof data !== 'object') {
-      if (uploadedPath) {
+      const errorMessage = extractSafeRpcError(
+        error ?? {},
+        'No se pudo registrar el gasto directo.',
+      )
+      if (
+        uploadedPath &&
+        !errorMessage.toLowerCase().includes('identificador de operación')
+      ) {
         await storageAdminClient()
           .storage.from(SERVICE_DOCUMENT_BUCKET)
           .remove([uploadedPath])
           .catch(() => undefined)
       }
-      return {
-        ok: false,
-        error: extractSafeRpcError(
-          error ?? {},
-          'No se pudo registrar el gasto directo.',
-        ),
-      }
+      return { ok: false, error: errorMessage }
     }
 
     const payload = data as {
       invoice_id: string
-      due_date: string
+      status?: string
+      due_date?: string | null
       total_amount: number
+      beneficiary_name?: string | null
       balance: InvoicePaymentBalanceSummary
+      payment?: Record<string, unknown> | null
+      idempotent_replay?: boolean
     }
     revalidatePath('/dashboard/cuentas-por-pagar')
     return {
       ok: true,
       data: {
         invoiceId: payload.invoice_id,
-        dueDate: payload.due_date,
+        status: payload.status === 'PAID' ? 'PAID' : 'PENDING',
+        dueDate: payload.due_date ?? null,
         totalAmount: Number(payload.total_amount),
+        beneficiaryName:
+          payload.beneficiary_name ?? validated.beneficiaryName ?? null,
         balance: payload.balance,
+        payment:
+          payload.payment && typeof payload.payment === 'object'
+            ? payload.payment
+            : null,
+        idempotentReplay: Boolean(payload.idempotent_replay),
       },
     }
   } catch (error) {
-    if (uploadedPath) {
-      await storageAdminClient()
-        .storage.from(SERVICE_DOCUMENT_BUCKET)
-        .remove([uploadedPath])
-        .catch(() => undefined)
-    }
     return {
       ok: false,
       error:
@@ -2087,6 +2085,87 @@ async function verifyCxpCayloUserAccess() {
 }
 
 /**
+ * Contrato de lectura focalizado para refrescar un gasto directo afectado:
+ * consulta solo `cxp_invoice_detail`, `cxp_invoice_payments` y programaciones de la
+ * obligación indicada, y reutiliza el constructor financiero existente.
+ */
+export async function getCxpDirectExpenseInboxEntry(invoiceId: string): Promise<
+  | {
+      ok: true
+      data: {
+        entry: ReconciledInvoiceEntry
+        overlay: InvoiceFinancialStatusOverlay
+      }
+    }
+  | { ok: false; error: string }
+> {
+  if (!isUuid(invoiceId)) {
+    return { ok: false, error: 'Identificador de gasto directo inválido.' }
+  }
+  try {
+    const db = await authorizedClient()
+    const { data: detailData, error: detailError } = await db.rpc(
+      'cxp_invoice_detail',
+      { p_invoice_id: invoiceId },
+    )
+    if (detailError || !detailData || typeof detailData !== 'object') {
+      return {
+        ok: false,
+        error: extractSafeRpcError(
+          detailError ?? {},
+          'No se pudo leer el gasto directo o no tiene acceso.',
+        ),
+      }
+    }
+    const built = buildDirectExpenseRowFromInvoiceDetail(
+      detailData as unknown as DirectExpenseInvoiceDetailContract,
+    )
+    if (!built) {
+      return {
+        ok: false,
+        error: 'La obligación indicada no corresponde a un gasto directo.',
+      }
+    }
+    const paymentsResult = await fetchInvoicePayments(db, invoiceId)
+    if (!paymentsResult.ok) {
+      return { ok: false, error: paymentsResult.error }
+    }
+
+    let paymentSchedules: PaymentScheduleInput[] = []
+    try {
+      const { data: scheduleRows, error: scheduleError } = await db.rpc(
+        'cxp_payment_schedules',
+      )
+      if (!scheduleError && Array.isArray(scheduleRows)) {
+        paymentSchedules = (scheduleRows as PaymentScheduleInput[]).filter(
+          schedule =>
+            schedule.company_id === CAYLO &&
+            schedule.invoice_id === invoiceId,
+        )
+      }
+    } catch {
+      paymentSchedules = []
+    }
+
+    const { entry, overlay } = buildDirectExpenseReconciliationItem({
+      row: built.row,
+      supplierName: built.supplierName,
+      paymentsHistory: paymentsResult.data,
+      paymentSchedules,
+    })
+    return { ok: true, data: { entry, overlay } }
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'No se pudo leer el gasto directo.',
+    }
+  }
+}
+
+/**
  * Obtiene el resultado del motor de conciliación de lectura entre el espejo Bsale
  * (`integraciones.bsale_third_party_documents`) y las recepciones de Bodega de Caylo,
  * enriquecido con vencimientos disponibles, saldos acreditados y bloqueos de pago
@@ -2165,6 +2244,7 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
 
     const cxpPaymentsByInvoiceId: Record<string, InvoicePaymentsHistory> = {}
     const enrichedSummaries = [...cxpSummaries]
+    const directExpenseRows: DirectExpenseInvoiceRow[] = []
 
     if (incorporatedInvoiceIds.length > 0) {
       const [paymentResults, detailResults] = await Promise.all([
@@ -2199,6 +2279,12 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
             document_type: item.res.data.invoice.document_type,
             document_folio: item.res.data.invoice.document_folio,
           })
+          const directExpense = buildDirectExpenseRowFromInvoiceDetail(
+            item.res.data as unknown as DirectExpenseInvoiceDetailContract,
+          )
+          if (directExpense) {
+            directExpenseRows.push(directExpense.row)
+          }
         }
       }
 
@@ -2231,18 +2317,9 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
       suppliers: (suppliersRes.data ?? []) as SupplierCreditTermsInput[],
     })
 
-    // Incorporar gastos directos registrados sin documento Bsale ni recepción de Bodega.
-    const { data: directExpenseRows, error: directExpenseError } = await admin
-      .schema('cuentas_por_pagar')
-      .from('invoices')
-      .select(
-        'id, company_id, supplier_id, issuer_rut, document_type, document_folio, issue_date, due_date, total_amount, validation_status, service_description, expense_category, expense_notes, attachment_storage_path, validated_at',
-      )
-      .eq('company_id', CAYLO)
-      .eq('is_direct_expense', true)
-      .order('issue_date', { ascending: false })
-
-    if (!directExpenseError && Array.isArray(directExpenseRows) && directExpenseRows.length > 0) {
+    // Incorporar gastos directos usando el contrato de lectura vigente (cxp_invoice_detail)
+    // ya consultado para las obligaciones no vinculadas a candidatos de recepción.
+    if (directExpenseRows.length > 0) {
       const supplierNameById = new Map<string, string>()
       for (const s of (suppliersRes.data ?? []) as Array<{
         id: string
@@ -2292,7 +2369,9 @@ export async function getCxpBsaleBodegaReconciliation(): Promise<
         }
         const { entry, overlay } = buildDirectExpenseReconciliationItem({
           row: raw,
-          supplierName: supplierNameById.get(raw.supplier_id) ?? null,
+          supplierName: raw.supplier_id
+            ? supplierNameById.get(raw.supplier_id) ?? null
+            : null,
           paymentsHistory: cxpPaymentsByInvoiceId[raw.id],
           paymentSchedules: schedulesByInvoiceId.get(raw.id) ?? [],
         })

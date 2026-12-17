@@ -25,6 +25,7 @@ import {
 } from 'lucide-react'
 import {
   getCxpBsaleSyncStatusAction,
+  getCxpDirectExpenseInboxEntry,
   getCxpWarehouseReceiptDocuments,
   syncCxpBsaleThirdPartyDocumentsAction,
 } from '@/app/actions/cuentas-por-pagar'
@@ -84,7 +85,7 @@ import {
   buildBsaleSupplierFilterOptions,
   calculateOverdueDebtPercentage,
   extractBodegaIncidentsFromReport,
-  extractSiiInvoicesFromReport,
+  extractCombinedInboxEntriesFromReport,
   filterAndPaginateBsaleInvoices,
   filterBodegaIncidents,
   formatChileanPercentage,
@@ -347,6 +348,7 @@ function resolveCompactFinancialState(
 }
 
 function resolveCompactMonetaryLabel(entry: ReconciledInvoiceEntry): string {
+  if (entry.directExpense) return 'No aplica'
   if (entry.monetary.status === 'EXACT_MATCH') return 'Exacta'
   if (entry.monetary.status === 'AMOUNT_DIFFERENCE') return 'Diferencia'
   if (entry.category === 'BSALE_INVOICE_WITHOUT_RECEIPT_HISTORICAL') {
@@ -359,6 +361,7 @@ function resolveCompactMonetaryLabel(entry: ReconciledInvoiceEntry): string {
 }
 
 function resolveCompactReceptionLabel(entry: ReconciledInvoiceEntry): string {
+  if (entry.directExpense) return 'No aplica'
   if (entry.receptionStatus === 'COMPLETE') return 'Completa'
   if (entry.receptionStatus === 'PARTIAL') return 'Parcial'
   if (entry.receptionStatus === 'PENDING_DOCUMENT_LINK') return 'Vínculo pend.'
@@ -408,6 +411,12 @@ export function InvoiceInbox({
   const [isTriggeringSync, setIsTriggeringSync] = useState(false)
   const [syncActionError, setSyncActionError] = useState<string | null>(null)
   const [directExpenseOpen, setDirectExpenseOpen] = useState(false)
+  const [directEntryOverrides, setDirectEntryOverrides] = useState<
+    Record<string, ReconciledInvoiceEntry>
+  >({})
+  const [directOverlayOverrides, setDirectOverlayOverrides] = useState<
+    Record<string, InvoiceFinancialStatusOverlay>
+  >({})
 
   const [activeTab, setActiveTab] = useState<InboxTabValue>(
     (initialUiState?.activeTab as InboxTabValue) ?? 'TO_PAY',
@@ -515,9 +524,34 @@ export function InvoiceInbox({
     reset: resetWidths,
   } = useOperationalTableWidths(TABLE_PREFS_KEY, CXP_BSALE_COLUMNS)
 
-  const siiInvoices = useMemo(
-    () => extractSiiInvoicesFromReport(report),
-    [report],
+  useEffect(() => {
+    setDirectEntryOverrides({})
+    setDirectOverlayOverrides({})
+  }, [report, financialByKey])
+
+  const effectiveReport = useMemo(() => {
+    const overrideEntries = Object.values(directEntryOverrides)
+    if (overrideEntries.length === 0) return report
+    const byKey = new Map(
+      report.entries.map(entry => [entry.reconciliationKey, entry]),
+    )
+    for (const entry of overrideEntries) {
+      byKey.set(entry.reconciliationKey, entry)
+    }
+    return { ...report, entries: Array.from(byKey.values()) }
+  }, [report, directEntryOverrides])
+
+  const combinedFinancialByKey = useMemo(() => {
+    if (Object.keys(directOverlayOverrides).length === 0) return financialByKey
+    return {
+      ...(financialByKey ?? {}),
+      ...directOverlayOverrides,
+    }
+  }, [financialByKey, directOverlayOverrides])
+
+  const inboxEntries = useMemo(
+    () => extractCombinedInboxEntriesFromReport(effectiveReport),
+    [effectiveReport],
   )
 
   const bodegaIncidents = useMemo(
@@ -526,19 +560,19 @@ export function InvoiceInbox({
   )
 
   const supplierOptions = useMemo(
-    () => buildBsaleSupplierFilterOptions(siiInvoices),
-    [siiInvoices],
+    () => buildBsaleSupplierFilterOptions(inboxEntries),
+    [inboxEntries],
   )
 
   const effectiveFinancialByKey = useMemo(() => {
-    if (!financialByKey) return undefined
+    if (!combinedFinancialByKey) return undefined
     const scheduleKeys = Object.keys(scheduleOverrides)
     const dueDateKeys = Object.keys(dueDateOverrides)
     if (scheduleKeys.length === 0 && dueDateKeys.length === 0) {
-      return financialByKey
+      return combinedFinancialByKey
     }
     const merged: Record<string, InvoiceFinancialStatusOverlay> = {}
-    for (const [key, overlay] of Object.entries(financialByKey)) {
+    for (const [key, overlay] of Object.entries(combinedFinancialByKey)) {
       const schedOv = scheduleOverrides[key]
       const dueOv = dueDateOverrides[key]
       if (schedOv || dueOv) {
@@ -557,11 +591,11 @@ export function InvoiceInbox({
       }
     }
     return merged
-  }, [financialByKey, scheduleOverrides, dueDateOverrides])
+  }, [combinedFinancialByKey, scheduleOverrides, dueDateOverrides])
 
   const financialSummary = useMemo(
-    () => summarizeFinancialInboxGroups(siiInvoices, effectiveFinancialByKey),
-    [siiInvoices, effectiveFinancialByKey],
+    () => summarizeFinancialInboxGroups(inboxEntries, effectiveFinancialByKey),
+    [inboxEntries, effectiveFinancialByKey],
   )
 
   const financialPrimaryFilter: FinancialPrimaryFilterValue = activeTab
@@ -569,7 +603,7 @@ export function InvoiceInbox({
 
   const paginated = useMemo(
     () =>
-      filterAndPaginateBsaleInvoices(siiInvoices, {
+      filterAndPaginateBsaleInvoices(inboxEntries, {
         searchQuery,
         supplierRut,
         folioQuery,
@@ -586,7 +620,7 @@ export function InvoiceInbox({
         financialByKey: effectiveFinancialByKey,
       }),
     [
-      siiInvoices,
+      inboxEntries,
       searchQuery,
       supplierRut,
       folioQuery,
@@ -632,14 +666,14 @@ export function InvoiceInbox({
 
   const eligibleKeySet = useMemo(() => {
     const keys = new Set<string>()
-    for (const entry of siiInvoices) {
+    for (const entry of inboxEntries) {
       const overlay = effectiveFinancialByKey?.[entry.reconciliationKey]
       if (resolveEffectiveOperableBalanceClp(overlay) > 0) {
         keys.add(entry.reconciliationKey)
       }
     }
     return keys
-  }, [siiInvoices, effectiveFinancialByKey])
+  }, [inboxEntries, effectiveFinancialByKey])
 
   const selectedKeys = useMemo(
     () => rawSelectedKeys.filter(key => eligibleKeySet.has(key)),
@@ -678,7 +712,7 @@ export function InvoiceInbox({
 
   const bulkScheduleCandidates = useMemo<BulkScheduleCandidate[]>(() => {
     if (selectedKeys.length === 0) return []
-    const entryByKey = new Map(siiInvoices.map(e => [e.reconciliationKey, e]))
+    const entryByKey = new Map(inboxEntries.map(e => [e.reconciliationKey, e]))
     const list: BulkScheduleCandidate[] = []
     for (const key of selectedKeys) {
       const entry = entryByKey.get(key)
@@ -706,11 +740,11 @@ export function InvoiceInbox({
       })
     }
     return list
-  }, [selectedKeys, siiInvoices, effectiveFinancialByKey])
+  }, [selectedKeys, inboxEntries, effectiveFinancialByKey])
 
   const selectedRecognizableTargets = useMemo<RecognizeDebtTarget[]>(() => {
     if (selectedKeys.length === 0) return []
-    const entryByKey = new Map(siiInvoices.map(e => [e.reconciliationKey, e]))
+    const entryByKey = new Map(inboxEntries.map(e => [e.reconciliationKey, e]))
     const list: RecognizeDebtTarget[] = []
     for (const key of selectedKeys) {
       const entry = entryByKey.get(key)
@@ -736,7 +770,7 @@ export function InvoiceInbox({
       })
     }
     return list
-  }, [selectedKeys, siiInvoices, effectiveFinancialByKey])
+  }, [selectedKeys, inboxEntries, effectiveFinancialByKey])
 
   const groupedPaymentSelection = useMemo(() => {
     if (selectedKeys.length === 0) {
@@ -746,7 +780,7 @@ export function InvoiceInbox({
         reason: null as string | null,
       }
     }
-    const entryByKey = new Map(siiInvoices.map(e => [e.reconciliationKey, e]))
+    const entryByKey = new Map(inboxEntries.map(e => [e.reconciliationKey, e]))
     const list: GroupedPaymentCandidate[] = []
     const supplierIds = new Set<string>()
     let missingSupplier = false
@@ -808,7 +842,7 @@ export function InvoiceInbox({
       canRegister: list.length > 0,
       reason: null,
     }
-  }, [selectedKeys, siiInvoices, effectiveFinancialByKey])
+  }, [selectedKeys, inboxEntries, effectiveFinancialByKey])
 
   const filteredIncidents = useMemo(
     () =>
@@ -832,9 +866,25 @@ export function InvoiceInbox({
   const activeEntry = useMemo<ReconciledInvoiceEntry | null>(() => {
     if (!activeDetailKey) return null
     return (
-      report.entries.find(e => e.reconciliationKey === activeDetailKey) ?? null
+      effectiveReport.entries.find(e => e.reconciliationKey === activeDetailKey) ??
+      null
     )
-  }, [activeDetailKey, report.entries])
+  }, [activeDetailKey, effectiveReport.entries])
+
+  const refreshDirectExpenseEntry = useCallback(async (invoiceId: string) => {
+    const result = await getCxpDirectExpenseInboxEntry(invoiceId).catch(
+      () => null,
+    )
+    if (!result?.ok) return
+    setDirectEntryOverrides(prev => ({
+      ...prev,
+      [result.data.entry.reconciliationKey]: result.data.entry,
+    }))
+    setDirectOverlayOverrides(prev => ({
+      ...prev,
+      [result.data.overlay.reconciliationKey]: result.data.overlay,
+    }))
+  }, [])
 
   const totalTableWidth = useMemo(
     () =>
@@ -867,7 +917,7 @@ export function InvoiceInbox({
     advancedFilterCount > 0
 
   const filteredTabSummary = useMemo(() => {
-    const filtered = filterAndPaginateBsaleInvoices(siiInvoices, {
+    const filtered = filterAndPaginateBsaleInvoices(inboxEntries, {
       searchQuery,
       supplierRut,
       folioQuery,
@@ -881,7 +931,7 @@ export function InvoiceInbox({
       sortColumn,
       sortDirection,
       page: 1,
-      pageSize: Math.max(1, siiInvoices.length),
+      pageSize: Math.max(1, inboxEntries.length),
       financialByKey: effectiveFinancialByKey,
     })
     return summarizeFinancialInboxGroups(
@@ -889,7 +939,7 @@ export function InvoiceInbox({
       effectiveFinancialByKey,
     )
   }, [
-    siiInvoices,
+    inboxEntries,
     searchQuery,
     supplierRut,
     folioQuery,
@@ -1038,7 +1088,7 @@ export function InvoiceInbox({
             Caylo
           </span>
           <span className="hidden xl:inline text-[11px] text-theme-text-muted">
-            · {financialSummary.totalInvoices} facturas SII 33/34 ·{' '}
+            · {financialSummary.totalInvoices} registros CxP ·{' '}
             {counts.deferredBsaleNotesTotal} notas 61/56 fuera de deuda
           </span>
         </div>
@@ -1163,7 +1213,7 @@ export function InvoiceInbox({
             type="button"
             onClick={() => setDirectExpenseOpen(true)}
             className="inline-flex h-6.5 items-center gap-1.5 rounded bg-sky-600 px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-sky-700"
-            title="Registrar una obligación de gasto directo (con o sin documento tributario)"
+            title="Registrar un gasto directo sin factura (Pendiente o Pagado)"
           >
             <Plus className="h-3 w-3" />
             <span>Nuevo gasto</span>
@@ -1193,7 +1243,7 @@ export function InvoiceInbox({
         {/* Barra de pestañas horizontales y filtros principales */}
         <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-theme-border bg-theme-surface-hover/50 px-3">
           <nav
-            aria-label="Vistas de bandeja de facturas"
+            aria-label="Vistas de bandeja de Cuentas por Pagar"
             className="flex items-center gap-0.5 overflow-x-auto"
           >
             {(
@@ -1356,7 +1406,7 @@ export function InvoiceInbox({
               )}
             >
               <span className="sr-only">
-                Buscar por folio, proveedor, fantasía, RUT u OC
+                Buscar por descripción, beneficiario, folio, proveedor, RUT u OC
               </span>
               <Search className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-theme-text-muted" />
               <input
@@ -1365,7 +1415,7 @@ export function InvoiceInbox({
                   setSearchQuery(e.target.value)
                   setPage(1)
                 }}
-                placeholder="Folio, proveedor, fantasía, RUT, OC…"
+                placeholder="Descripción, beneficiario, folio, proveedor, RUT, OC…"
                 className={cn(
                   erpInputClass,
                   'h-7 w-full rounded pl-7 text-xs',
@@ -1826,7 +1876,7 @@ export function InvoiceInbox({
                       colSpan={CXP_BSALE_COLUMNS.length}
                       className="px-4 py-8 text-center text-xs text-theme-text-muted"
                     >
-                      No se encontraron facturas SII con los filtros seleccionados.
+                      No se encontraron obligaciones de Cuentas por Pagar con los filtros seleccionados.
                     </td>
                   </tr>
                 ) : (
@@ -1844,10 +1894,17 @@ export function InvoiceInbox({
                     const dueDateInfo = financialOverlay?.dueDateInfo
                     const latestReceivedDate =
                       getLatestReceiptReceivedDate(entry)
-                    const supplierName =
-                      entry.bodegaSupplierName ||
-                      entry.bsaleSupplierName ||
-                      'Proveedor sin nombre'
+                    const directExpenseDescription = entry.directExpense
+                      ? (entry.directExpense.concept ?? '').trim() || 'Sin descripción'
+                      : null
+                    const directExpenseBeneficiary = entry.directExpense
+                      ? (entry.directExpense.beneficiaryName ?? '').trim() || null
+                      : null
+                    const supplierName = entry.directExpense
+                      ? 'Gasto directo'
+                      : entry.bodegaSupplierName ||
+                        entry.bsaleSupplierName ||
+                        'Proveedor sin nombre'
                     const linkedAdjustments = financialOverlay?.linkedAdjustments ?? []
                     const linkedCreditNoteAmountClp = linkedAdjustments
                       .filter(adjustment => adjustment.adjustmentCodeSii === '61')
@@ -1978,9 +2035,27 @@ export function InvoiceInbox({
                         {/* 3. Proveedor */}
                         <td
                           className="px-2 py-0.5 font-medium text-theme-text"
-                          title={`${supplierName} · RUT ${formatRut(entry.issuerRutNormalized)}`}
+                          title={
+                            entry.directExpense
+                              ? `${directExpenseDescription}${directExpenseBeneficiary ? ` · Beneficiario: ${directExpenseBeneficiary}` : ''}`
+                              : `${supplierName} · RUT ${formatRut(entry.issuerRutNormalized)}`
+                          }
                         >
-                          <div className="min-w-0 truncate">{supplierName}</div>
+                          {entry.directExpense ? (
+                            <div className="min-w-0 leading-tight">
+                              <div className="truncate font-semibold text-theme-text">
+                                Gasto directo
+                              </div>
+                              <div
+                                className="truncate text-[10.5px] font-normal text-theme-text-muted"
+                                title={directExpenseDescription ?? undefined}
+                              >
+                                {directExpenseDescription}
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="min-w-0 truncate">{supplierName}</div>
+                          )}
                           {hasAdjustments && (
                             <div className="mt-0.5">
                               <button
@@ -2070,17 +2145,27 @@ export function InvoiceInbox({
                         <td
                           className="truncate px-2 py-0.5 whitespace-nowrap font-mono tabular-nums text-theme-text"
                           title={
-                            entry.codeSii === '34'
-                              ? `Factura Exenta Electrónica (SII 34) · Folio ${entry.documentFolio}`
-                              : `Factura Electrónica Afecta (SII 33) · Folio ${entry.documentFolio}`
+                            entry.directExpense
+                              ? entry.documentFolio
+                                ? `Documento ${entry.documentFolio}`
+                                : 'Gasto directo sin folio'
+                              : entry.codeSii === '34'
+                                ? `Factura Exenta Electrónica (SII 34) · Folio ${entry.documentFolio}`
+                                : `Factura Electrónica Afecta (SII 33) · Folio ${entry.documentFolio}`
                           }
                         >
                           <div className="inline-flex items-center gap-1.5">
-                            <span>
-                              {entry.codeSii === '34'
-                                ? `FE ${entry.documentFolio}`
-                                : `FA ${entry.documentFolio}`}
-                            </span>
+                            {entry.directExpense ? (
+                              <span className="font-sans text-[11px] font-medium text-theme-text-muted">
+                                {entry.documentFolio ?? 'Sin folio'}
+                              </span>
+                            ) : (
+                              <span>
+                                {entry.codeSii === '34'
+                                  ? `FE ${entry.documentFolio}`
+                                  : `FA ${entry.documentFolio}`}
+                              </span>
+                            )}
                             {(entry.bsaleDocumentId !== null || entry.receipts.length > 0) && (
                               <button
                                 type="button"
@@ -2121,7 +2206,7 @@ export function InvoiceInbox({
                         <td className="truncate px-2 py-0.5 whitespace-nowrap tabular-nums">
                           <div className="inline-flex items-center gap-1 max-w-full">
                             <span className="truncate">
-                              {financialGroup === 'PAID' ? (
+                              {financialGroup === 'PAID' && !entry.directExpense ? (
                                 <span className="text-emerald-700 dark:text-emerald-400">
                                   Sin obligación
                                 </span>
@@ -2455,7 +2540,7 @@ export function InvoiceInbox({
                     <strong className="font-semibold tabular-nums text-theme-text">
                       {paginated.totalItems}
                     </strong>{' '}
-                    facturas SII
+                    registros CxP
                   </>
                 )}
               </span>
@@ -2469,7 +2554,7 @@ export function InvoiceInbox({
                 <strong className="font-semibold tabular-nums text-theme-text">
                   {paginated.totalItems}
                 </strong>{' '}
-                facturas SII
+                registros CxP
               </span>
             )}
             <span className="hidden md:inline text-theme-border">|</span>
@@ -2536,6 +2621,9 @@ export function InvoiceInbox({
             : null
         }
         onClose={() => setActiveDetailKey(null)}
+        onDirectExpensePaymentUpdated={invoiceId => {
+          void refreshDirectExpenseEntry(invoiceId)
+        }}
         onFinancialUpdated={() => {
           if (activeEntry) {
             invalidateCxpReceiptDocsCache(activeEntry.receipts.map(r => r.receiptId))
@@ -2582,7 +2670,9 @@ export function InvoiceInbox({
       <DirectExpenseModal
         open={directExpenseOpen}
         onClose={() => setDirectExpenseOpen(false)}
-        onCreated={() => router.refresh()}
+        onCreated={data => {
+          void refreshDirectExpenseEntry(data.invoiceId)
+        }}
       />
 
       {isBulkScheduleModalOpen && bulkScheduleCandidates.length > 0 && (
