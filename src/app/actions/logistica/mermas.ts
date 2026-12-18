@@ -1014,12 +1014,25 @@ export async function reverseInternalSale(
       p_sale_id: saleId,
       p_reason: cleanReason,
     });
-    if (error) throw error;
+    if (error) {
+      return {
+        success: false,
+        error: error.message || "No se pudo revertir la venta interna.",
+      };
+    }
     return { success: true, data: (data ?? {}) as { sale_id: string; sale_number: string; employee_id: string; employee_name: string; total_amount: number; status: "REVERSED"; reversed_at: string; reversal_reason: string; reversal_group_id: string; charge_id: string; returned_quantity: number } };
   } catch (error) {
     return {
       success: false,
-      error: error instanceof Error ? error.message : "No se pudo revertir la venta interna.",
+      error:
+        error instanceof Error
+          ? error.message
+          : error &&
+              typeof error === "object" &&
+              "message" in error &&
+              typeof (error as { message?: unknown }).message === "string"
+            ? (error as { message: string }).message
+            : "No se pudo revertir la venta interna.",
     };
   }
 }
