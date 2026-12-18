@@ -1234,8 +1234,12 @@ function compareEntries(
       return (ncA - ncB) * factor
     }
     case 'paidAmount': {
-      const pA = getDisplayPaidAmountClp(financialByKey?.[a.reconciliationKey])
-      const pB = getDisplayPaidAmountClp(financialByKey?.[b.reconciliationKey])
+      const pA =
+        financialByKey?.[a.reconciliationKey]?.financialBalance
+          .totalPaidAmountClp ?? null
+      const pB =
+        financialByKey?.[b.reconciliationKey]?.financialBalance
+          .totalPaidAmountClp ?? null
       if (pA === null && pB === null) return 0
       if (pA === null) return 1
       if (pB === null) return -1

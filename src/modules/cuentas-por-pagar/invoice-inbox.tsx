@@ -130,8 +130,8 @@ const CXP_BSALE_COLUMNS: OperationalTableColumn[] = [
   },
   {
     id: 'receiptDate',
-    defaultWidth: 96,
-    minWidth: 80,
+    defaultWidth: 104,
+    minWidth: 90,
     maxWidth: 140,
     sortable: true,
     sortKey: 'receiptDate',
@@ -157,8 +157,8 @@ const CXP_BSALE_COLUMNS: OperationalTableColumn[] = [
   },
   {
     id: 'dueDate',
-    defaultWidth: 98,
-    minWidth: 82,
+    defaultWidth: 112,
+    minWidth: 96,
     maxWidth: 145,
     sortable: true,
     sortKey: 'dueDate',
@@ -175,8 +175,8 @@ const CXP_BSALE_COLUMNS: OperationalTableColumn[] = [
   },
   {
     id: 'creditNoteAmount',
-    defaultWidth: 104,
-    minWidth: 86,
+    defaultWidth: 124,
+    minWidth: 100,
     maxWidth: 160,
     sortable: true,
     sortKey: 'creditNoteAmount',
@@ -184,53 +184,62 @@ const CXP_BSALE_COLUMNS: OperationalTableColumn[] = [
   },
   {
     id: 'receivedAmount',
-    defaultWidth: 126,
-    minWidth: 110,
+    defaultWidth: 132,
+    minWidth: 112,
     maxWidth: 180,
     sortable: true,
     sortKey: 'receivedAmount',
     sortType: 'number',
   },
   {
+    id: 'paidAmount',
+    defaultWidth: 118,
+    minWidth: 100,
+    maxWidth: 170,
+    sortable: true,
+    sortKey: 'paidAmount',
+    sortType: 'number',
+  },
+  {
     id: 'difference',
-    defaultWidth: 156,
-    minWidth: 132,
-    maxWidth: 210,
+    defaultWidth: 176,
+    minWidth: 136,
+    maxWidth: 230,
     sortable: true,
     sortKey: 'difference',
     sortType: 'number',
   },
   {
     id: 'pendingBalance',
-    defaultWidth: 112,
-    minWidth: 92,
-    maxWidth: 165,
+    defaultWidth: 140,
+    minWidth: 116,
+    maxWidth: 185,
     sortable: true,
     sortKey: 'pendingBalance',
     sortType: 'number',
   },
   {
     id: 'scheduledPaymentDate',
-    defaultWidth: 132,
-    minWidth: 108,
-    maxWidth: 175,
+    defaultWidth: 156,
+    minWidth: 116,
+    maxWidth: 195,
     sortable: true,
     sortKey: 'scheduledPaymentDate',
     sortType: 'date',
   },
   {
     id: 'effectivePaymentDate',
-    defaultWidth: 126,
-    minWidth: 106,
-    maxWidth: 170,
+    defaultWidth: 144,
+    minWidth: 112,
+    maxWidth: 190,
     sortable: true,
     sortKey: 'effectivePaymentDate',
     sortType: 'date',
   },
   {
     id: 'financialStatus',
-    defaultWidth: 132,
-    minWidth: 106,
+    defaultWidth: 146,
+    minWidth: 116,
     maxWidth: 210,
     sortable: true,
     sortKey: 'financialStatus',
@@ -238,8 +247,8 @@ const CXP_BSALE_COLUMNS: OperationalTableColumn[] = [
   },
   {
     id: 'monetaryStatus',
-    defaultWidth: 124,
-    minWidth: 102,
+    defaultWidth: 132,
+    minWidth: 112,
     maxWidth: 200,
     sortable: true,
     sortKey: 'monetaryStatus',
@@ -247,8 +256,8 @@ const CXP_BSALE_COLUMNS: OperationalTableColumn[] = [
   },
   {
     id: 'receptionStatus',
-    defaultWidth: 132,
-    minWidth: 106,
+    defaultWidth: 144,
+    minWidth: 116,
     maxWidth: 210,
     sortable: true,
     sortKey: 'receptionStatus',
@@ -995,11 +1004,14 @@ export function InvoiceInbox({
     const column = COLUMN_BY_ID[colId]
     const align = options?.align ?? 'left'
     const active = sortColumn === colId
+    const isSectionEnd = colId === 'dueDate' || colId === 'pendingBalance'
     return (
       <th
         style={{ width: `${widths[colId] ?? column.defaultWidth}px` }}
         className={cn(
-          'relative select-none border-r border-theme-border/50 px-2 py-1.5 whitespace-nowrap last:border-r-0',
+          'relative select-none border-r border-theme-border/50 px-2 py-1.5 align-middle last:border-r-0',
+          isSectionEnd &&
+            'border-r-2! border-r-slate-400! dark:border-r-slate-500!',
           align === 'right' && 'text-right',
           align === 'center' && 'text-center',
         )}
@@ -1008,17 +1020,25 @@ export function InvoiceInbox({
           type="button"
           onClick={() => handleSortColumn(colId)}
           className={cn(
-            'group inline-flex max-w-full items-center gap-1 font-semibold uppercase tracking-wide transition-colors hover:text-theme-text',
-            align === 'right' && 'ml-auto justify-end',
+            'group flex w-full min-w-0 items-center gap-1 font-semibold uppercase tracking-wide transition-colors hover:text-theme-text',
+            align === 'right'
+              ? 'justify-end text-right'
+              : align === 'center'
+                ? 'justify-center text-center'
+                : 'text-left',
             active && 'text-theme-accent',
           )}
           title={options?.title ?? `Ordenar por ${label}`}
         >
-          <span className="truncate">{label}</span>
-          <OperationalTableSortIndicator
-            active={active}
-            direction={active ? sortDirection : undefined}
-          />
+          <span className="min-w-0 whitespace-normal break-words leading-tight">
+            {label}
+          </span>
+          <span className="shrink-0">
+            <OperationalTableSortIndicator
+              active={active}
+              direction={active ? sortDirection : undefined}
+            />
+          </span>
         </button>
         <OperationalTableResizeHandle
           column={column}
@@ -1300,14 +1320,21 @@ export function InvoiceInbox({
                   type="button"
                   onClick={() => selectTab(tab.id)}
                   className={cn(
-                    '-mb-px inline-flex cursor-pointer items-center gap-1.5 border-b-2 px-3 py-1.5 text-[12px] whitespace-nowrap transition-colors',
+                    '-mb-px inline-flex cursor-pointer items-center gap-1.5 rounded-t-md border border-b-0 px-3 py-1.5 text-[12px] whitespace-nowrap transition-colors',
                     isActive
-                      ? 'border-theme-accent bg-theme-surface font-semibold text-theme-text'
+                      ? 'border-emerald-300 bg-emerald-50 font-semibold text-emerald-900 shadow-[0_-1px_2px_rgba(16,185,129,0.12)] dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-200'
                       : 'border-transparent font-medium text-theme-text-muted hover:bg-theme-surface/60 hover:text-theme-text',
                   )}
                 >
                   <span>{tab.label}</span>
-                  <span className="tabular-nums text-[11px] text-theme-text-muted">
+                  <span
+                    className={cn(
+                      'tabular-nums text-[11px]',
+                      isActive
+                        ? 'text-emerald-700 dark:text-emerald-300'
+                        : 'text-theme-text-muted',
+                    )}
+                  >
                     ({tab.count})
                   </span>
                   {tab.id === 'PAID' && hasActiveFilters && tab.amount !== undefined && (
@@ -1326,7 +1353,9 @@ export function InvoiceInbox({
                           ? 'text-amber-700 dark:text-amber-400'
                           : tab.amountTone === 'scheduled'
                             ? 'text-sky-700 dark:text-sky-400'
-                            : 'text-theme-text-muted',
+                            : isActive
+                              ? 'text-emerald-700 dark:text-emerald-300'
+                              : 'text-theme-text-muted',
                       )}
                     >
                       · {formatClp(tab.amount)}
@@ -1673,7 +1702,7 @@ export function InvoiceInbox({
           (filteredIncidents.length > 0 || paginated.totalItems === 0) && (
             <div
               className={cn(
-                'overflow-auto',
+                'overflow-auto border-x-2 border-x-emerald-300! dark:border-x-emerald-700/70!',
                 paginated.totalItems > 0
                   ? 'shrink-0 max-h-[32vh] border-b border-theme-border'
                   : 'max-h-[68vh] flex-1 min-h-0 md:max-h-none',
@@ -1796,7 +1825,7 @@ export function InvoiceInbox({
           </div>
           )}
         {(isGlobalSearchActive || activeTab !== 'INCIDENTS' || paginated.totalItems > 0) && (
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden border-x-2 border-emerald-300! dark:border-emerald-700/70!">
             <div className="max-h-[68vh] flex-1 min-h-0 overflow-auto md:max-h-none">
             <table
               style={{ width: `${totalTableWidth}px`, minWidth: '100%' }}
@@ -1810,8 +1839,36 @@ export function InvoiceInbox({
                   />
                 ))}
               </colgroup>
-              <thead className="text-[11px] font-semibold uppercase tracking-wide text-slate-600 dark:text-theme-text-muted [&_th]:sticky [&_th]:top-0 [&_th]:z-10 [&_th]:border-b [&_th]:border-theme-border [&_th]:bg-slate-50 dark:[&_th]:bg-theme-surface">
+              <thead className="text-[11px] font-semibold uppercase tracking-wide text-slate-600 dark:text-theme-text-muted">
                 <tr>
+                  <th
+                    style={{ width: `${widths.select ?? 34}px` }}
+                    aria-hidden="true"
+                    className="sticky top-0 z-20 h-[22px] border-b border-r border-theme-border border-r-theme-border/50 bg-slate-100 px-2 py-0 dark:bg-theme-surface-hover"
+                  />
+                  <th
+                    scope="colgroup"
+                    colSpan={5}
+                    className="sticky top-0 z-20 h-[22px] border-b border-theme-border border-r-2! border-r-slate-400! bg-slate-100 px-2 py-0 text-center text-[10px] font-bold tracking-wider text-slate-700 dark:border-r-slate-500! dark:bg-theme-surface-hover dark:text-theme-text"
+                  >
+                    Detalles de factura
+                  </th>
+                  <th
+                    scope="colgroup"
+                    colSpan={6}
+                    className="sticky top-0 z-20 h-[22px] border-b border-theme-border border-r-2! border-r-slate-400! bg-slate-100 px-2 py-0 text-center text-[10px] font-bold tracking-wider text-slate-700 dark:border-r-slate-500! dark:bg-theme-surface-hover dark:text-theme-text"
+                  >
+                    Montos y saldos
+                  </th>
+                  <th
+                    scope="colgroup"
+                    colSpan={5}
+                    className="sticky top-0 z-20 h-[22px] border-b border-theme-border bg-slate-100 px-2 py-0 text-center text-[10px] font-bold tracking-wider text-slate-700 dark:bg-theme-surface-hover dark:text-theme-text"
+                  >
+                    Estado y seguimiento
+                  </th>
+                </tr>
+                <tr className="[&_th]:sticky [&_th]:top-[22px] [&_th]:z-10 [&_th]:border-b [&_th]:border-theme-border [&_th]:bg-slate-50 dark:[&_th]:bg-theme-surface">
                   <th
                     style={{ width: `${widths.select ?? 34}px` }}
                     className="border-r border-theme-border/50 px-2 py-1.5 text-center"
@@ -1839,13 +1896,16 @@ export function InvoiceInbox({
                   {renderSortableHeader('supplier', 'Proveedor')}
                   {renderSortableHeader('folio', 'Folio')}
                   {renderSortableHeader('dueDate', 'Vencimiento')}
-                    {renderSortableHeader('siiAmount', 'Monto documento', {
+                    {renderSortableHeader('siiAmount', 'Documento', {
                       align: 'right',
                     })}
-                   {renderSortableHeader('creditNoteAmount', 'Monto NC', {
+                   {renderSortableHeader('creditNoteAmount', 'Nota crédito', {
                      align: 'right',
                    })}
-                    {renderSortableHeader('receivedAmount', 'Monto recepción', {
+                    {renderSortableHeader('receivedAmount', 'Recepcionado', {
+                     align: 'right',
+                   })}
+                    {renderSortableHeader('paidAmount', 'Pagado', {
                      align: 'right',
                    })}
                    {renderSortableHeader('difference', 'Dif. Doc. vs Recepción', {
@@ -1887,6 +1947,9 @@ export function InvoiceInbox({
                       resolveFinancialInboxGroup(financialOverlay)
                     const pendingBalanceClp =
                       resolvePendingBalanceClp(financialOverlay)
+                    const paidAmountClp =
+                      financialOverlay?.financialBalance.totalPaidAmountClp ??
+                      null
                     const compactFinancial =
                       resolveCompactFinancialState(financialOverlay)
                     const monetaryBadge = resolveMonetaryReconciliationBadge(entry)
@@ -2203,7 +2266,7 @@ export function InvoiceInbox({
                         </td>
 
                         {/* 5. Vencimiento */}
-                        <td className="truncate px-2 py-0.5 whitespace-nowrap tabular-nums">
+                        <td className="truncate border-r-2! border-r-slate-400! px-2 py-0.5 whitespace-nowrap tabular-nums dark:border-r-slate-500!">
                           <div className="inline-flex items-center gap-1 max-w-full">
                             <span className="truncate">
                               {financialGroup === 'PAID' && !entry.directExpense ? (
@@ -2321,7 +2384,19 @@ export function InvoiceInbox({
                           )}
                         </td>
 
-                        {/* 8. Diferencia */}
+                        {/* 8b. Monto pagado */}
+                        <td
+                          className="px-2 py-0.5 text-right whitespace-nowrap tabular-nums text-theme-text"
+                          title="Total pagado acreditado: pagos históricos previos y pagos registrados en el módulo."
+                        >
+                          {paidAmountClp !== null ? (
+                            formatClp(paidAmountClp)
+                          ) : (
+                            <span className="text-theme-text-muted">—</span>
+                          )}
+                        </td>
+
+                        {/* 9. Diferencia */}
                         <td
                           className="px-2 py-0.5 text-right whitespace-nowrap tabular-nums"
                           title={
@@ -2350,7 +2425,7 @@ export function InvoiceInbox({
 
                         {/* 9. Saldo pendiente */}
                         <td
-                          className="px-2 py-0.5 text-right whitespace-nowrap font-medium tabular-nums"
+                          className="border-r-2! border-r-slate-400! px-2 py-0.5 text-right whitespace-nowrap font-medium tabular-nums dark:border-r-slate-500!"
                           title={compactFinancial.title}
                         >
                           {pendingBalanceClp !== null ? (
@@ -2517,7 +2592,7 @@ export function InvoiceInbox({
         )}
 
         {/* Pie de tabla compacto */}
-        <footer className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-theme-border bg-slate-50/60 px-3 py-1.5 text-[11.5px] text-theme-text-muted dark:bg-slate-900/30">
+        <footer className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-x-2 border-theme-border border-x-emerald-300! bg-slate-50/60 px-3 py-1.5 text-[11.5px] text-theme-text-muted dark:border-x-emerald-700/70! dark:bg-slate-900/30">
           <div className="flex flex-wrap items-center gap-2">
             {!isGlobalSearchActive && activeTab === 'INCIDENTS' ? (
               <span>
