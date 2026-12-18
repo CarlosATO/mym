@@ -37,6 +37,7 @@ import {
   prepareWorkerCreditNoteUpload,
   cleanupWorkerCreditNoteUpload,
   registerManualWorkerCreditNote,
+  reverseInternalSale,
   type WorkerCreditNoteUpload,
   type WorkerRegularizationEmployee,
 } from "@/app/actions/logistica/mermas";
@@ -145,10 +146,11 @@ function MoneyStat({ label, value, strong = false }: { label: string; value: num
 // ─── Panel principal ─────────────────────────────────────────────────────────
 
 export function WorkerAccountPanel() {
-  const { bootstrap } = useMermasModule();
+  const { bootstrap, invalidateWarehouse, invalidateWorkerAccounts } = useMermasModule();
   const canRegisterPayment = bootstrap.canCreate;
   const canAddCreditNote = bootstrap.canAuthorize;
   const canVoidPayment = bootstrap.canAuthorize;
+  const canReverseSale = bootstrap.isSuperUser;
   const [accounts, setAccounts] = useState<WorkerAccountV2[]>([]);
   const [search, setSearch] = useState("");
   const [loaded, setLoaded] = useState(false);
@@ -160,6 +162,7 @@ export function WorkerAccountPanel() {
   const [voidPayment, setVoidPayment] = useState<WorkerAccountDetailV2["payments"][number] | null>(null);
   const [regularizationOpen, setRegularizationOpen] = useState(false);
   const [creditNoteCharge, setCreditNoteCharge] = useState<WorkerAccountChargeV2 | null>(null);
+  const [reversalCharge, setReversalCharge] = useState<WorkerAccountChargeV2 | null>(null);
   const [canRegularize, setCanRegularize] = useState(false);
 
   async function loadAccounts(query: string) {
@@ -331,9 +334,11 @@ export function WorkerAccountPanel() {
           canRegisterPayment={canRegisterPayment}
           canAddCreditNote={canAddCreditNote}
           canVoidPayment={canVoidPayment}
+          canReverseSale={canReverseSale}
           onPayment={() => setPaymentOpen(true)}
           onVoidPayment={setVoidPayment}
           onCreditNote={setCreditNoteCharge}
+          onReverseSale={setReversalCharge}
         />
       )}
       {paymentOpen && detail && (
@@ -366,6 +371,19 @@ export function WorkerAccountPanel() {
           charge={creditNoteCharge}
           onClose={() => setCreditNoteCharge(null)}
           onSubmitted={async () => { setCreditNoteCharge(null); await refreshAfterPayment(); }}
+        />
+      )}
+      {reversalCharge && detail && (
+        <WorkerSaleReversalModal
+          charge={reversalCharge}
+          employeeName={detail.employee.name}
+          onClose={() => setReversalCharge(null)}
+          onCompleted={async () => {
+            setReversalCharge(null);
+            invalidateWorkerAccounts();
+            invalidateWarehouse();
+            await refreshAfterPayment();
+          }}
         />
       )}
     </div>
@@ -583,19 +601,23 @@ function WorkerAccountDetailPanel({
   canRegisterPayment,
   canAddCreditNote,
   canVoidPayment,
+  canReverseSale,
   onClose,
   onPayment,
   onVoidPayment,
   onCreditNote,
+  onReverseSale,
 }: {
   detail: WorkerAccountDetailV2;
   canRegisterPayment: boolean;
   canAddCreditNote: boolean;
   canVoidPayment: boolean;
+  canReverseSale: boolean;
   onClose: () => void;
   onPayment: () => void;
   onVoidPayment: (payment: WorkerAccountDetailV2["payments"][number]) => void;
   onCreditNote: (charge: WorkerAccountChargeV2) => void;
+  onReverseSale: (charge: WorkerAccountChargeV2) => void;
 }) {
   const charges = [...detail.charges].sort((a, b) => {
     const openDiff = Number(b.outstanding_amount > 0) - Number(a.outstanding_amount > 0);
@@ -683,7 +705,14 @@ function WorkerAccountDetailPanel({
             </div>
             <div className="space-y-2">
               {charges.map((charge) => (
-                <ChargeCard key={charge.charge_id} charge={charge} canAddCreditNote={canAddCreditNote} onCreditNote={onCreditNote} />
+                <ChargeCard
+                  key={charge.charge_id}
+                  charge={charge}
+                  canAddCreditNote={canAddCreditNote}
+                  canReverseSale={canReverseSale}
+                  onCreditNote={onCreditNote}
+                  onReverseSale={onReverseSale}
+                />
               ))}
             </div>
           </section>
@@ -698,7 +727,19 @@ function WorkerAccountDetailPanel({
 
 // ─── ChargeCard ──────────────────────────────────────────────────────────────
 
-function ChargeCard({ charge, canAddCreditNote, onCreditNote }: { charge: WorkerAccountChargeV2; canAddCreditNote: boolean; onCreditNote: (charge: WorkerAccountChargeV2) => void }) {
+function ChargeCard({
+  charge,
+  canAddCreditNote,
+  canReverseSale,
+  onCreditNote,
+  onReverseSale,
+}: {
+  charge: WorkerAccountChargeV2;
+  canAddCreditNote: boolean;
+  canReverseSale: boolean;
+  onCreditNote: (charge: WorkerAccountChargeV2) => void;
+  onReverseSale: (charge: WorkerAccountChargeV2) => void;
+}) {
   const [itemsOpen, setItemsOpen] = useState(false);
   const status = chargeStatus(charge);
   const isDimmed = status === "PAGADO" || status === "SALDADO" || status === "SALDADO POR NC" || status === "REVERSADO";
@@ -726,6 +767,24 @@ function ChargeCard({ charge, canAddCreditNote, onCreditNote }: { charge: Worker
                 Agregar nota de crédito
               </button>
             )}
+            {canReverseSale && charge.source_type === "MERMA" && charge.status === "ACTIVE" && charge.approved_paid_amount === 0 && (
+              <button
+                type="button"
+                onClick={() => onReverseSale(charge)}
+                title="Devuelve el stock a la Bodega de Mermas y revierte el cargo de la venta"
+                className="rounded-full border border-red-500/60 px-2 py-0.5 text-[10px] font-bold text-red-700 hover:bg-red-500/10 dark:text-red-300"
+              >
+                Revertir venta
+              </button>
+            )}
+            {canReverseSale && charge.source_type === "MERMA" && charge.status === "ACTIVE" && charge.approved_paid_amount > 0 && (
+              <span
+                title="Anula primero los pagos activos aplicados a esta venta"
+                className="rounded-full border border-theme-border px-2 py-0.5 text-[10px] font-medium text-theme-text-muted"
+              >
+                Anula pagos para revertir
+              </span>
+            )}
           </div>
           <div className="mt-1.5 flex items-center gap-1.5 text-xs font-semibold text-theme-text">
             <FileText className="h-3.5 w-3.5 shrink-0 text-theme-text-muted" />
@@ -734,6 +793,12 @@ function ChargeCard({ charge, canAddCreditNote, onCreditNote }: { charge: Worker
           <p className="mt-0.5 text-[11px] text-theme-text-muted">
             {charge.document_type ?? "Documento"} · {formatDate(charge.document_date)}
           </p>
+          {charge.status === "REVERSED" && (charge.reversal_reason || charge.reversed_at) && (
+            <p className="mt-0.5 text-[11px] text-theme-text-muted">
+              Reversada{charge.reversed_at ? ` ${formatDate(charge.reversed_at)}` : ""}
+              {charge.reversal_reason ? ` · Motivo: ${charge.reversal_reason}` : ""}
+            </p>
+          )}
         </div>
         <div className="grid grid-cols-4 gap-3 text-right text-xs sm:min-w-[360px]">
           <MoneyStat label="Original" value={charge.original_amount} />
@@ -1191,6 +1256,106 @@ function WorkerCreditNoteModal({
           {amount && !validAmount && <p className="rounded-lg bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300">El monto debe ser mayor que cero y no superar el saldo pendiente de esta Boleta.</p>}
           {error && <p className="rounded-lg bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300">{error}</p>}
           <button type="button" onClick={() => void submit()} disabled={busy || !file || !number.trim() || !validAmount} className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-theme-accent px-4 py-3 text-xs font-bold uppercase tracking-wide text-white disabled:cursor-not-allowed disabled:opacity-40">{busy && <Loader2 className="h-4 w-4 animate-spin" />}Registrar nota de crédito</button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function WorkerSaleReversalModal({
+  charge,
+  employeeName,
+  onClose,
+  onCompleted,
+}: {
+  charge: WorkerAccountChargeV2;
+  employeeName: string;
+  onClose: () => void;
+  onCompleted: () => Promise<void>;
+}) {
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function confirm() {
+    const cleanReason = reason.trim();
+    if (!cleanReason) {
+      setError("El motivo de la reversa es obligatorio.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    const response = await reverseInternalSale(charge.source_id, cleanReason);
+    if (!response.success) {
+      setError(response.error ?? "No se pudo revertir la venta interna.");
+      setBusy(false);
+      return;
+    }
+    await onCompleted();
+  }
+
+  return (
+    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/45 p-4" role="dialog" aria-modal="true">
+      <section className="w-full max-w-md rounded-2xl border border-theme-border bg-theme-surface shadow-2xl">
+        <header className="flex items-start justify-between border-b border-theme-border px-5 py-4">
+          <div>
+            <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-red-600">SUPER_USUARIO</p>
+            <h2 className="mt-1 text-base font-semibold text-theme-text">Revertir venta interna</h2>
+            <p className="mt-0.5 text-xs text-theme-text-muted">
+              {employeeName} · {charge.document_number ?? charge.source_id} · {formatMoney(charge.original_amount)}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={busy}
+            aria-label="Cerrar"
+            className="rounded-lg p-1 text-theme-text-muted hover:bg-theme-text/5"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </header>
+        <div className="space-y-4 p-5">
+          {charge.items.length > 0 && (
+            <div className="rounded-xl border border-theme-border bg-theme-bg px-3 py-2 text-xs">
+              <p className="mb-1 text-[10px] font-bold uppercase tracking-wide text-theme-text-muted">Productos a devolver</p>
+              <div className="space-y-1">
+                {charge.items.map((item, index) => (
+                  <div key={`${item.bsale_variant_id ?? item.sku ?? "item"}-${index}`} className="flex items-start justify-between gap-3">
+                    <span className="min-w-0 text-theme-text">
+                      {item.product_name ?? "Producto sin nombre"}
+                      {item.sku ? <span className="ml-1 font-mono text-[10px] text-theme-text-muted">{item.sku}</span> : null}
+                    </span>
+                    <span className="shrink-0 tabular-nums font-semibold text-theme-text">×{item.quantity ?? "—"}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+            Esta acción revierte por completo la venta, devuelve el stock a la Bodega de Mermas (Cuarentena) y elimina el cargo de la cuenta corriente del trabajador. El movimiento original quedará auditado como REVERSADO. No se puede deshacer.
+          </p>
+          <label className="block text-xs font-semibold text-theme-text">
+            Motivo de la reversa *
+            <textarea
+              value={reason}
+              onChange={(event) => setReason(event.target.value)}
+              rows={4}
+              autoFocus
+              placeholder="Indica por qué se revierte esta venta..."
+              className="mt-1 w-full resize-none rounded-xl border border-theme-border bg-theme-bg px-3 py-2 text-sm text-theme-text outline-none focus:border-theme-accent"
+            />
+          </label>
+          {error && <p className="rounded-lg bg-red-500/10 px-3 py-2 text-xs text-red-600">{error}</p>}
+          <button
+            type="button"
+            onClick={() => void confirm()}
+            disabled={busy || !reason.trim()}
+            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-red-600 px-4 py-3 text-xs font-bold uppercase tracking-wide text-white disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+            Confirmar reversa
+          </button>
         </div>
       </section>
     </div>

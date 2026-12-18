@@ -237,6 +237,8 @@ export type WorkerAccountChargeV2 = {
   approved_paid_amount: number;
   outstanding_amount: number;
   status: "ACTIVE" | "REVERSED";
+  reversed_at?: string | null;
+  reversal_reason?: string | null;
   items: WorkerAccountChargeItemV2[];
   allocations: WorkerAccountAllocationV2[];
 };
@@ -974,6 +976,51 @@ export async function voidWorkerPayment(paymentId: string, reason: string): Prom
     return { success: true };
   } catch (error) {
     return { success: false, error: error instanceof Error ? error.message : "No se pudo anular el pago." };
+  }
+}
+
+export async function reverseInternalSale(
+  saleId: string,
+  reason: string,
+): Promise<{
+  success: boolean;
+  data?: {
+    sale_id: string;
+    sale_number: string;
+    employee_id: string;
+    employee_name: string;
+    total_amount: number;
+    status: "REVERSED";
+    reversed_at: string;
+    reversal_reason: string;
+    reversal_group_id: string;
+    charge_id: string;
+    returned_quantity: number;
+  };
+  error?: string;
+}> {
+  try {
+    const authorization = await requireMermasSuperUser();
+    if (!/^[0-9a-f-]{36}$/i.test(saleId)) {
+      return { success: false, error: "Venta interna inválida." };
+    }
+    const cleanReason = reason.trim();
+    if (!cleanReason) {
+      return { success: false, error: "El motivo de la reversa es obligatorio." };
+    }
+    const { data, error } = await db("mermas").rpc("reverse_internal_sale", {
+      p_company_id: authorization.companyId,
+      p_user_id: authorization.user.id,
+      p_sale_id: saleId,
+      p_reason: cleanReason,
+    });
+    if (error) throw error;
+    return { success: true, data: (data ?? {}) as { sale_id: string; sale_number: string; employee_id: string; employee_name: string; total_amount: number; status: "REVERSED"; reversed_at: string; reversal_reason: string; reversal_group_id: string; charge_id: string; returned_quantity: number } };
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : "No se pudo revertir la venta interna.",
+    };
   }
 }
 
@@ -3271,7 +3318,7 @@ async function getMermasWarehouseTraceData(variantId: number): Promise<{
   const { data: movementRows, error: movementError } = await database
     .from("movements")
     .select(
-      "id, movement_type, variant_id, quantity, expiration_date, lot, consumption_id, detail_id, request_id, request_line_id, internal_sale_id, internal_sale_line_id, source, authorization_status, authorized_by, authorized_at, created_at",
+      "id, movement_type, variant_id, quantity, expiration_date, lot, consumption_id, detail_id, request_id, request_line_id, internal_sale_id, internal_sale_line_id, source, authorization_status, authorized_by, authorized_at, created_at, reason, observation",
     )
     .eq("company_id", authorization.companyId)
     .eq("variant_id", variantId)
@@ -3453,7 +3500,10 @@ async function getMermasWarehouseTraceData(variantId: number): Promise<{
             ? "STOCK INICIAL / APERTURA"
             : movement.movement_type === "VENTA_INTERNA"
               ? "Venta interna"
-              : movement.movement_type,
+              : movement.movement_type === "REVERSA" &&
+                  movement.source === "INTERNAL_SALE_REVERSAL"
+                ? "Devolución venta interna"
+                : movement.movement_type,
       quantity,
       balance,
       origin:
@@ -3468,7 +3518,7 @@ async function getMermasWarehouseTraceData(variantId: number): Promise<{
       consumption_id: movement.consumption_id,
       detail_id: movement.detail_id,
       request_code: request?.request_code ?? null,
-      reason: line?.reason ?? null,
+      reason: movement.reason ?? line?.reason ?? null,
       expiration_date: movement.expiration_date,
       lot: movement.lot,
         evidence: [],
