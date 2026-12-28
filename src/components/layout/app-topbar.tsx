@@ -153,6 +153,8 @@ export function AppTopbar({ profile, activeCompany, permissions }: AppTopbarProp
   )
 
   const isAtPortalRoot = pathname === '/dashboard'
+  const isPreparationV2Surface = pathname === '/dashboard/logistica/preparacion-v2'
+    || pathname.startsWith('/dashboard/logistica/preparacion-v2/')
   const isAnalysisCommercialSurface = pathname.startsWith('/dashboard/analisis-comercial')
   const isAdquisicionesSurface = pathname.startsWith('/dashboard/adquisiciones')
   const isProveedoresSurface = pathname.startsWith('/dashboard/proveedores')
@@ -247,11 +249,13 @@ export function AppTopbar({ profile, activeCompany, permissions }: AppTopbarProp
 
         {/* ── Derecha: Sincronizar elegante + Engranaje Popover + Usuario ── */}
         <div className="flex items-center gap-2 shrink-0">
-          <BsaleReplenishmentTopbarControl
-            isSuperUsuario={profile.roles?.name === 'SUPER_USUARIO'}
-            roleName={profile.roles?.name}
-            permissions={permissions}
-          />
+          {!isPreparationV2Surface && (
+            <BsaleReplenishmentTopbarControl
+              isSuperUsuario={profile.roles?.name === 'SUPER_USUARIO'}
+              roleName={profile.roles?.name}
+              permissions={permissions}
+            />
+          )}
 
           {/* Botón de engranaje con Popover estilo Imagen 4 (Operaciones + Mi cuenta y vista) */}
           <div ref={gearRef} className="relative">

@@ -1,12 +1,14 @@
 'use server'
 
+/* eslint-disable @typescript-eslint/no-explicit-any -- payloads JSON dinámicos de Bsale */
+
 import { requireWmsPermission } from './authorization'
 import { createClient } from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { BsaleApiError, bsaleFetchForCompany, bsaleFetchResourceForCompany } from '@/lib/bsale/client'
 import { bsaleWriteForCompany } from '@/lib/bsale/write-client'
 import { buildInvoiceEmissionIdentity, buildInvoiceEmissionPayload, recoverRejectedInvoiceIdentity, sameInvoiceRetryPayloadExceptDates, chileDateToBsaleEpoch, chileToday, formatBsaleRejection, invoiceEmissionEnabled, invoiceAddressResolutionEnabled, fetchAllBsaleClientAddresses, resolveInvoiceEmissionAddress, validateCompleteInvoiceLines, validateInvoiceDocument } from '@/lib/integraciones/invoice-emission-contract'
-import { verifyBsaleInvoiceAddress, type BsaleAdditionalAddressItem } from '@/lib/integraciones/bsale-address-resolution'
+import { verifyBsaleInvoiceAddress } from '@/lib/integraciones/bsale-address-resolution'
 import { evaluateInvoiceCommercialValidation } from '@/lib/integraciones/invoice-commercial-validation'
 import { verifyInvoiceStockDispatch, buildInvoiceStockEvidencePayload, type InvoiceStockVerificationResult } from '@/lib/integraciones/invoice-stock-verification'
 import type { InvoiceCommercialSelection } from '@/modules/logistica/preparacion-pedidos/invoice-commercial'
@@ -14,6 +16,80 @@ import type { InvoiceCommercialSelection } from '@/modules/logistica/preparacion
 const PREPARE_PERMISSION = 'logistica.preparation.manage'
 const STOCK_VERIFICATION_MAX_READS = 2
 const STOCK_VERIFICATION_RETRY_DELAY_MS = 250
+const INVOICE_COMMERCIAL_CATALOG_TTL_MS = 30_000
+const INVOICE_COMMERCIAL_CATALOG_MAX_COMPANIES = 32
+
+type LocalInvoiceCatalogOption = { id: number; name: string }
+type LocalInvoiceCommercialCatalog = {
+  paymentTypes: { items: LocalInvoiceCatalogOption[] }
+  saleConditions: { items: LocalInvoiceCatalogOption[] }
+}
+
+const invoiceCommercialCatalogCache = new Map<string, { expiresAt: number; data: LocalInvoiceCommercialCatalog }>()
+const invoiceCommercialCatalogInFlight = new Map<string, Promise<LocalInvoiceCommercialCatalog>>()
+
+function catalogOptions(rows: unknown): LocalInvoiceCatalogOption[] {
+  if (!Array.isArray(rows)) return []
+  return rows
+    .map(row => ({
+      id: Number((row as { bsale_id?: unknown }).bsale_id),
+      name: String((row as { name?: unknown }).name ?? ''),
+    }))
+    .filter(option => Number.isSafeInteger(option.id) && option.id > 0)
+}
+
+async function getLocalInvoiceCommercialCatalog(companyId: string): Promise<LocalInvoiceCommercialCatalog> {
+  const now = Date.now()
+  const cached = invoiceCommercialCatalogCache.get(companyId)
+  if (cached && cached.expiresAt > now) return cached.data
+  const inFlight = invoiceCommercialCatalogInFlight.get(companyId)
+  if (inFlight) return inFlight
+
+  const stale = cached?.data ?? null
+  const request = (async () => {
+    const admin = createAdminClient()
+    const [{ data: paymentTypes, error: paymentTypesError }, { data: saleConditions, error: saleConditionsError }] = await Promise.all([
+      admin.schema('integraciones').from('bsale_payment_types')
+        .select('bsale_id, name')
+        .eq('company_id', companyId)
+        .eq('is_active', true)
+        .order('name'),
+      admin.schema('integraciones').from('bsale_sale_conditions')
+        .select('bsale_id, name')
+        .eq('company_id', companyId)
+        .eq('state', 0)
+        .order('name'),
+    ])
+    if (paymentTypesError) throw new Error(`No se pudo leer el catálogo local de formas de pago: ${paymentTypesError.message}`)
+    if (saleConditionsError) throw new Error(`No se pudo leer el catálogo local de condiciones de venta: ${saleConditionsError.message}`)
+
+    const data: LocalInvoiceCommercialCatalog = {
+      paymentTypes: { items: catalogOptions(paymentTypes) },
+      saleConditions: { items: catalogOptions(saleConditions) },
+    }
+    const pruneAt = Date.now()
+    for (const [key, entry] of invoiceCommercialCatalogCache) {
+      if (entry.expiresAt <= pruneAt) invoiceCommercialCatalogCache.delete(key)
+    }
+    while (invoiceCommercialCatalogCache.size >= INVOICE_COMMERCIAL_CATALOG_MAX_COMPANIES) {
+      const oldestKey = invoiceCommercialCatalogCache.keys().next().value
+      if (oldestKey === undefined) break
+      invoiceCommercialCatalogCache.delete(oldestKey)
+    }
+    invoiceCommercialCatalogCache.set(companyId, { expiresAt: Date.now() + INVOICE_COMMERCIAL_CATALOG_TTL_MS, data })
+    return data
+  })()
+
+  invoiceCommercialCatalogInFlight.set(companyId, request)
+  try {
+    return await request
+  } catch (error) {
+    if (stale) return stale
+    throw error
+  } finally {
+    invoiceCommercialCatalogInFlight.delete(companyId)
+  }
+}
 
 export async function prevalidateSalesOrderInvoiceAttempt(cardId: string) {
   const auth = await requireWmsPermission(PREPARE_PERMISSION)
@@ -45,8 +121,21 @@ function dateFromBsaleEpoch(value: unknown): string | null {
   return new Date(epoch * 1000).toISOString().slice(0, 10)
 }
 
-async function markAttempt(db: Awaited<ReturnType<typeof createClient>>, name: 'mark_sales_order_invoice_unknown' | 'mark_sales_order_invoice_reconciliation_required', attemptId: string, error: string) {
+async function markAttempt(
+  db: Awaited<ReturnType<typeof createClient>>,
+  name: 'mark_sales_order_invoice_unknown'
+    | 'mark_sales_order_invoice_reconciliation_required'
+    | 'mark_sales_order_invoice_retryable',
+  attemptId: string,
+  error: string,
+) {
   return db.schema('logistica').rpc(name, { p_attempt_id: attemptId, p_error: error })
+}
+
+function isDefinitiveBsaleRejection(error: unknown): boolean {
+  if (!(error instanceof BsaleApiError)) return false
+  const status = Number(error.status)
+  return Number.isFinite(status) && status >= 400 && status < 500 && status !== 408
 }
 
 async function verifyStockWithBoundedReads(input: Parameters<typeof verifyInvoiceStockDispatch>[0]): Promise<InvoiceStockVerificationResult> {
@@ -138,12 +227,12 @@ export async function emitSalesOrderInvoice(cardId: string, selection?: InvoiceC
     return { status: 'PREVALIDATION_FAILED' as const, error: 'La card cambió mientras se validaba la NV.' }
   }
 
-  const [nv, sellers, paymentTypes, saleConditions] = await Promise.all([
+  const [nv, sellers, commercialCatalog] = await Promise.all([
     bsaleFetchResourceForCompany<Record<string, any>>({ companyId: auth.companyId, path: `/documents/${currentNvId}.json`, params: { expand: 'details,payments' } }),
     bsaleFetchForCompany<Record<string, any>>({ companyId: auth.companyId, path: `/documents/${currentNvId}/sellers.json` }),
-    bsaleFetchForCompany<Record<string, any>>({ companyId: auth.companyId, path: '/payment_types.json', params: { state: 0 } }),
-    bsaleFetchForCompany<Record<string, any>>({ companyId: auth.companyId, path: '/sale_conditions.json', params: { state: 0 } }),
+    getLocalInvoiceCommercialCatalog(auth.companyId),
   ])
+  const { paymentTypes, saleConditions } = commercialCatalog
   const details = Array.isArray(nv.details?.items) ? nv.details.items : []
   const sellerItems = sellers.items ?? []
   const clientId = Number(nv.client?.id)
@@ -345,6 +434,16 @@ export async function emitSalesOrderInvoice(cardId: string, selection?: InvoiceC
     const timeout = error instanceof Error && /abort|timeout/i.test(error.message)
     const rejection = timeout ? 'BSALE_TIMEOUT' : describeBsaleRejection(error)
     await markAttempt(db, 'mark_sales_order_invoice_unknown', attemptId, rejection)
+    if (!timeout && isDefinitiveBsaleRejection(error)) {
+      // Un 4xx de Bsale (salvo timeout 408) rechazó la solicitud sin emitir
+      // documento: el intento queda reintentable tras corregir los datos, no
+      // en estado incierto UNKNOWN/RECONCILIATION_REQUIRED.
+      try {
+        await markAttempt(db, 'mark_sales_order_invoice_retryable', attemptId, rejection)
+      } catch (retryableError) {
+        console.error('[emitSalesOrderInvoice] no se pudo marcar el intento como reintentable:', retryableError)
+      }
+    }
     return { status: timeout ? 'UNKNOWN' as const : 'BSALE_REJECTED' as const, attempt_id: attemptId, error: timeout ? null : rejection }
   }
 
@@ -388,6 +487,11 @@ export async function emitSalesOrderInvoice(cardId: string, selection?: InvoiceC
       return { status: 'RECONCILIATION_REQUIRED' as const, attempt_id: attemptId, error: addressVerification.reason }
     }
   }
+  const mirrorOutcomePromise = mirrorConfirmedInvoice(auth.companyId, invoice).then(
+    () => ({ ok: true as const, error: null }),
+    (error: unknown) => ({ ok: false as const, error }),
+  )
+  const invoiceHasDetails = Array.isArray(invoice.details?.items) || Array.isArray(invoice.details)
   const stockVerification = await verifyStockWithBoundedReads({
     companyId: auth.companyId,
     invoiceId,
@@ -399,11 +503,14 @@ export async function emitSalesOrderInvoice(cardId: string, selection?: InvoiceC
       sku: detail.sku ?? undefined,
       quantity: Number(detail.quantity),
     })),
+    ...(invoiceHasDetails ? { invoiceDocument: invoice } : {}),
+  }).catch(async error => {
+    await mirrorOutcomePromise
+    throw error
   })
-  try {
-    await mirrorConfirmedInvoice(auth.companyId, invoice)
-  } catch (error) {
-    await markAttempt(db, 'mark_sales_order_invoice_reconciliation_required', attemptId, error instanceof Error ? error.message : 'MIRROR_FAILED')
+  const mirrorOutcome = await mirrorOutcomePromise
+  if (!mirrorOutcome.ok) {
+    await markAttempt(db, 'mark_sales_order_invoice_reconciliation_required', attemptId, mirrorOutcome.error instanceof Error ? mirrorOutcome.error.message : 'MIRROR_FAILED')
     return { status: 'RECONCILIATION_REQUIRED' as const, attempt_id: attemptId, error: 'No se pudo actualizar el mirror.' }
   }
   if (stockVerification.status !== 'VERIFIED') {

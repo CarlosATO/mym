@@ -111,9 +111,9 @@ test('buildInvoiceStockEvidencePayload genera todos los campos requeridos por la
 test('contrato de orden: POST Bsale -> validar -> verificar despacho -> mirror -> registrar evidencia -> confirmar', () => {
   const postPos = actionSource.indexOf('await bsaleWriteForCompany')
   const validatePos = actionSource.indexOf('validateInvoiceDocument(invoice,', postPos)
-  const verifyPos = actionSource.indexOf('await verifyStockWithBoundedReads(', validatePos)
-  const mirrorPos = actionSource.indexOf('await mirrorConfirmedInvoice(', verifyPos)
-  const guardPos = actionSource.indexOf("if (stockVerification.status !== 'VERIFIED')", mirrorPos)
+  const verifyPos = actionSource.indexOf('verifyStockWithBoundedReads(', validatePos)
+  const mirrorPos = actionSource.indexOf('mirrorConfirmedInvoice(', validatePos)
+  const guardPos = actionSource.indexOf("if (stockVerification.status !== 'VERIFIED')", Math.max(verifyPos, mirrorPos))
   const recordPos = actionSource.indexOf("record_sales_order_invoice_stock_evidence", guardPos)
   const confirmPos = actionSource.indexOf("confirm_sales_order_invoice_attempt", recordPos)
 
@@ -127,8 +127,8 @@ test('contrato de orden: POST Bsale -> validar -> verificar despacho -> mirror -
 
   assert.ok(postPos < validatePos, 'POST debe ocurrir antes de validar')
   assert.ok(validatePos < verifyPos, 'Validación debe ocurrir antes de verificar stock')
-  assert.ok(verifyPos < mirrorPos, 'Verificación debe ocurrir antes de espejar')
-  assert.ok(mirrorPos < guardPos, 'Mirror debe ocurrir antes del guard')
+  assert.ok(validatePos < mirrorPos, 'Validación debe ocurrir antes de espejar')
+  assert.ok(Math.max(verifyPos, mirrorPos) < guardPos, 'Verificación y mirror deben ocurrir antes del guard')
   assert.ok(guardPos < recordPos, 'Guard debe proteger antes de registrar evidencia')
   assert.ok(recordPos < confirmPos, 'Evidencia debe registrarse antes de confirmar')
 })

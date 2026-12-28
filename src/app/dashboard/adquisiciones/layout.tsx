@@ -1,6 +1,7 @@
 import { redirect } from 'next/navigation'
 import { createClient } from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
+import { getActiveCompany } from '@/app/actions/companies'
 import { AccessDenied } from '@/components/access-denied'
 import { AdquisicionesLayoutClient } from './adquisiciones-layout-client'
 
@@ -26,8 +27,10 @@ export default async function Layout({ children }: { children: React.ReactNode }
     ? { ...profile, roles: { name: (profile.roles as { name?: string } | null)?.name ?? '' } }
     : { nombre: '', apellido: '', email: '', roles: { name: '' } }
 
+  const activeCompany = await getActiveCompany()
+
   return (
-    <AdquisicionesLayoutClient profile={profileWithRole} permissions={permissionCodes}>
+    <AdquisicionesLayoutClient profile={profileWithRole} permissions={permissionCodes} activeCompany={activeCompany}>
       {children}
     </AdquisicionesLayoutClient>
   )

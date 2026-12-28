@@ -11,6 +11,8 @@ export type InvoiceStockVerificationInput = {
   salesId?: string
   officeId: number
   details: InvoiceStockVerificationDetail[]
+  /** Invoice document already read from Bsale (e.g. the POST response lookup) to avoid a duplicate GET. */
+  invoiceDocument?: Record<string, unknown>
 }
 
 export type InvoiceStockVerificationStatus = 'VERIFIED' | 'PENDING' | 'UNABLE_TO_VERIFY'
@@ -121,7 +123,9 @@ export async function verifyInvoiceStockDispatch(
   }
 
   try {
-    const document = await transport.getResource<BsaleDocument>(`/documents/${input.invoiceId}.json`, { expand: 'details' })
+    const document = input.invoiceDocument
+      ? input.invoiceDocument as unknown as BsaleDocument
+      : await transport.getResource<BsaleDocument>(`/documents/${input.invoiceId}.json`, { expand: 'details' })
     const documentId = numeric(document.id)
     const documentTypeId = numeric(document.document_type?.id ?? document.documentTypeId)
     const documentOfficeId = numeric(document.office?.id ?? document.officeId)

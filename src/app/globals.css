@@ -252,8 +252,62 @@ input[type="number"] {
   animation: cobranzaLocatePulse 1.2s ease-in-out 3;
 }
 
+@keyframes preparationSkeletonShimmer {
+  0% { transform: translateX(-110%); opacity: 0.45; }
+  50% { opacity: 0.85; }
+  100% { transform: translateX(110%); opacity: 0.45; }
+}
+
+.preparation-skeleton {
+  position: relative;
+  overflow: hidden;
+  background-color: rgba(209, 199, 189, 0.32);
+}
+
+.preparation-skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.58), transparent);
+  transform: translateX(-110%);
+  animation: preparationSkeletonShimmer 1.7s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes preparationProgressSlide {
+  0% { transform: translateX(-120%); opacity: 0.55; }
+  50% { opacity: 1; }
+  100% { transform: translateX(320%); opacity: 0.55; }
+}
+
+.preparation-progress-bar {
+  width: 34%;
+  transform: translateX(-120%);
+  animation: preparationProgressSlide 1.15s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.preparation-drag-backdrop {
+  animation: preparationBackdropFadeIn 140ms ease-out both;
+}
+
+@keyframes preparationBackdropFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cobranza-locate {
+    animation: none;
+  }
+  .preparation-skeleton::after {
+    animation: none;
+    opacity: 0;
+  }
+  .preparation-progress-bar {
+    animation-duration: 2.4s;
+  }
+  .preparation-drag-backdrop {
     animation: none;
   }
 }

@@ -104,6 +104,7 @@ export function LogisticaLayoutClient({ children, profile, permissions, canAcces
   const isReceiptRoute = pathname.startsWith('/dashboard/logistica/recepciones/')
   const isRouteGuidesRoute = pathname === '/dashboard/logistica/guias-ruta'
   const isMermasRoute = pathname.startsWith('/dashboard/logistica/mermas')
+  const isPreparationV2Route = pathname === '/dashboard/logistica/preparacion-v2' || pathname.startsWith('/dashboard/logistica/preparacion-v2/')
 
   const defaultLanding = (canAccessPreparation || permissions.includes('system.admin') || permissions.includes('logistica.preparation.manage'))
     ? { tab: 'preparacion_pedidos', action: 'preparacion_pedidos' }
@@ -240,11 +241,11 @@ export function LogisticaLayoutClient({ children, profile, permissions, canAcces
     )
   }
 
-  if (isReceiptRoute || isRouteGuidesRoute || isMermasRoute) {
+  if (isReceiptRoute || isRouteGuidesRoute || isMermasRoute || isPreparationV2Route) {
     return (
       <WmsShell
-        pageTitle={isReceiptRoute ? 'Recepción' : isRouteGuidesRoute ? 'Guías de Ruta' : 'Mermas'}
-        breadcrumb={isReceiptRoute ? ['WMS', 'Movimientos', 'Recepciones'] : isRouteGuidesRoute ? ['WMS', 'Movimientos', 'Guías de Ruta'] : ['WMS', 'Movimientos', 'Mermas']}
+        pageTitle={isPreparationV2Route ? 'Preparación de Pedidos V2' : isReceiptRoute ? 'Recepción' : isRouteGuidesRoute ? 'Guías de Ruta' : 'Mermas'}
+        breadcrumb={isPreparationV2Route ? ['WMS', 'Preparación de Pedidos V2'] : isReceiptRoute ? ['WMS', 'Movimientos', 'Recepciones'] : isRouteGuidesRoute ? ['WMS', 'Movimientos', 'Guías de Ruta'] : ['WMS', 'Movimientos', 'Mermas']}
         profile={profile}
         permissions={permissions}
         canAccessPreparation={canAccessPreparation}

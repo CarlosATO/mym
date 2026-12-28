@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- documento JSON dinámico de Bsale */
 import { createHash } from 'node:crypto'
 import {
   resolveBsaleClientAddress,
@@ -157,14 +158,18 @@ export function buildInvoiceEmissionIdentity(snapshot: InvoiceEmissionSnapshot):
   return { fingerprint, salesId: invoiceAttemptSalesId(snapshot.company_id, snapshot.canonical_bsale_token, fingerprint) }
 }
 
-/** Only the explicit Bsale client-blocked rejection can reuse identity across dates. */
+/** Explicit Bsale 400 client/contract rejections can reuse identity across dates. */
 export function recoverRejectedInvoiceIdentity(
   snapshot: InvoiceEmissionSnapshot,
   attempt: { status: string; sales_id: string; fingerprint: string; payload_snapshot: unknown; last_error: string | null; bsale_invoice_id: number | null; bsale_invoice_number: string | null },
 ): { fingerprint: string; salesId: string } | null {
+  const lastError = attempt.last_error ?? ''
+  const explicitRejection = /"error"\s*:\s*"client blocked"/i.test(lastError)
+    || /"errorCode"\s*:\s*"cli_\d+"/i.test(lastError)
+    || /client attributes required/i.test(lastError)
   if (attempt.status !== 'FAILED_RETRYABLE' || attempt.bsale_invoice_id != null || attempt.bsale_invoice_number != null
-      || !/^BSALE_REJECTED\|http_status=400\|/.test(attempt.last_error ?? '')
-      || !/"error"\s*:\s*"client blocked"/i.test(attempt.last_error ?? '')) return null
+      || !/^BSALE_REJECTED\|http_status=400\|/.test(lastError)
+      || !explicitRejection) return null
   if (!attempt.payload_snapshot || typeof attempt.payload_snapshot !== 'object' || Array.isArray(attempt.payload_snapshot)) return null
   const payload = attempt.payload_snapshot as Record<string, unknown>
   if (payload.salesId !== attempt.sales_id) return null
