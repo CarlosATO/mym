@@ -8,7 +8,7 @@ import {
   type CommercialCustomerStats,
   type Customer,
 } from '@/app/actions/comercial/customers'
-import { forceSyncBsaleClients, getBsaleSalesSyncHealth, getSyncStatus, type BsaleSalesSyncHealth } from '@/app/actions/integraciones/sync'
+import { canForceBsaleManualSync, forceSyncBsaleClients, getBsaleSalesSyncHealth, getSyncStatus, type BsaleSalesSyncHealth } from '@/app/actions/integraciones/sync'
 import { Client360Drawer } from './client-360-drawer'
 import { ClientsExcelExportButton } from './clients-excel-export'
 import {
@@ -234,6 +234,7 @@ export function CustomersPanel() {
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null)
   const [salesSyncHealth, setSalesSyncHealth] = useState<BsaleSalesSyncHealth | null>(null)
   const [isSyncing, setIsSyncing] = useState(false)
+  const [canForceSync, setCanForceSync] = useState(false)
   const [syncError, setSyncError] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const [debouncedSearch, setDebouncedSearch] = useState('')
@@ -290,6 +291,14 @@ export function CustomersPanel() {
     return () => clearTimeout(handle)
   }, [loadSyncStatus])
 
+  useEffect(() => {
+    let active = true
+    canForceBsaleManualSync()
+      .then((allowed) => { if (active) setCanForceSync(allowed) })
+      .catch(() => { if (active) setCanForceSync(false) })
+    return () => { active = false }
+  }, [])
+
   const sellers = useMemo(() => Array.from(new Set(customers.map(c => c.main_seller_name).filter(Boolean) as string[])).sort(), [customers])
   const communes = useMemo(() => Array.from(new Set(customers.map(c => c.commune || c.city).filter(Boolean) as string[])).sort(), [customers])
 
@@ -316,6 +325,10 @@ export function CustomersPanel() {
 
   const handleForceSync = async () => {
     if (isSyncing || syncStatus?.isLocked) return
+    if (!canForceSync) {
+      setSyncError('Solo SUPER_USUARIO puede ejecutar sincronización manual.')
+      return
+    }
     setIsSyncing(true)
     setSyncError(null)
     try {
@@ -436,10 +449,12 @@ export function CustomersPanel() {
               {salesSyncHealth && !salesSyncHealth.hasScheduledEvidence ? ' · sin SCHEDULED' : ''}
             </span>
             <span title="Las ventas, estados y alertas se calculan desde la capa comercial.">Datos comerciales calculados</span>
-            <button onClick={handleForceSync} disabled={isSyncing || syncStatus?.isLocked} title="Sincroniza clientes desde Bsale. Las métricas comerciales se actualizan con el proceso analítico." className="h-7 px-2 flex items-center gap-1.5 rounded-md border border-theme-border/60 bg-theme-surface hover:bg-theme-text/5 text-theme-text hover:border-theme-border transition-colors disabled:opacity-50 disabled:cursor-not-allowed font-medium">
-              <RefreshCw className={cn("w-3 h-3 text-theme-text-muted", (isSyncing || syncStatus?.isLocked) && "animate-spin")} />
-              Forzar sync Bsale
-            </button>
+            {canForceSync && (
+              <button onClick={handleForceSync} disabled={isSyncing || syncStatus?.isLocked} title="Sincroniza clientes desde Bsale. Las métricas comerciales se actualizan con el proceso analítico." className="h-7 px-2 flex items-center gap-1.5 rounded-md border border-theme-border/60 bg-theme-surface hover:bg-theme-text/5 text-theme-text hover:border-theme-border transition-colors disabled:opacity-50 disabled:cursor-not-allowed font-medium">
+                <RefreshCw className={cn("w-3 h-3 text-theme-text-muted", (isSyncing || syncStatus?.isLocked) && "animate-spin")} />
+                Forzar sync Bsale
+              </button>
+            )}
             {syncError && <span className="text-red-400 font-medium" title={syncError}><AlertCircle className="w-3.5 h-3.5" /></span>}
           </div>
         </div>

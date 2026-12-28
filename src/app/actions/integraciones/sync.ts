@@ -95,16 +95,12 @@ function daysBetween(from: string, to: string) {
 }
 
 export async function forceSyncBsaleClients() {
-  const context = await getAuthenticatedCompanyContext()
-  if (!context) throw new Error('No autorizado')
-
-  const { data: allowed, error } = await context.supabase.rpc('has_permission', {
-    p_permission_code: 'module.comercial.view',
-  })
-  if (error || allowed !== true) throw new Error('Permisos insuficientes para sincronizar clientes.')
+  await requireSuperUsuario()
+  const companyId = await getActiveCompanyId()
+  if (!companyId) throw new Error('Empresa no activa')
 
   const result = await syncBsaleClients({
-    companyId: context.companyId,
+    companyId,
     triggerType: 'MANUAL',
     isDryRun: false,
     recordDryRun: true
