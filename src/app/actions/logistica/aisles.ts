@@ -1,8 +1,7 @@
 'use server'
 
-import { createClient } from '@/lib/supabase/server'
 import { createClient as createSupabaseClient } from '@supabase/supabase-js'
-import { getActiveCompanyId } from '@/app/actions/companies'
+import { requireWmsPermission } from './authorization'
 
 const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!
 
@@ -19,11 +18,8 @@ function adqDb() {
 }
 
 export async function getAisleSummary(warehouseId: string, aisle: string) {
-  const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) return { error: 'No autorizado' }
-
-  const companyId = await getActiveCompanyId()
+  const authorization = await requireWmsPermission('logistica.locations.view')
+  const companyId = authorization.companyId
   if (!companyId) return { error: 'Empresa inactiva' }
 
   const db = logDb()
@@ -72,18 +68,15 @@ export async function getAisleSummary(warehouseId: string, aisle: string) {
 }
 
 export async function deactivateAisle(warehouseId: string, aisle: string) {
-  const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) return { error: 'No autorizado' }
-
-  const companyId = await getActiveCompanyId()
+  const authorization = await requireWmsPermission('logistica.locations.deactivate')
+  const companyId = authorization.companyId
   if (!companyId) return { error: 'Empresa inactiva' }
 
   const { data, error } = await logDb().rpc('deactivate_locations_by_aisle', {
     p_company_id: companyId,
     p_warehouse_id: warehouseId,
     p_aisle: aisle,
-    p_user_id: user.id,
+    p_user_id: authorization.user.id,
   })
   if (error) return { error: error.message }
   const result = data as { success?: boolean; error?: string }
@@ -92,11 +85,8 @@ export async function deactivateAisle(warehouseId: string, aisle: string) {
 }
 
 export async function renameAisleIfSafe(warehouseId: string, oldAisle: string, newAisle: string) {
-  const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) return { error: 'No autorizado' }
-
-  const companyId = await getActiveCompanyId()
+  const authorization = await requireWmsPermission('logistica.locations.update')
+  const companyId = authorization.companyId
   if (!companyId) return { error: 'Empresa inactiva' }
 
   const newAisleTrimmed = newAisle.trim().toUpperCase()
@@ -107,7 +97,7 @@ export async function renameAisleIfSafe(warehouseId: string, oldAisle: string, n
     p_warehouse_id: warehouseId,
     p_old_aisle: oldAisle,
     p_new_aisle: newAisleTrimmed,
-    p_user_id: user.id,
+    p_user_id: authorization.user.id,
   })
   if (error) return { error: error.message }
   const result = data as { success?: boolean; error?: string }
@@ -185,11 +175,8 @@ async function bulkInsertValidLocations(db: any, companyId: string, warehouseId:
 }
 
 export async function addRacksToAisle(warehouseId: string, aisle: string, quantity: number) {
-  const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) return { error: 'No autorizado' }
-
-  const companyId = await getActiveCompanyId()
+  const authorization = await requireWmsPermission('logistica.locations.create_bulk')
+  const companyId = authorization.companyId
   if (!companyId) return { error: 'Empresa inactiva' }
 
   const db = logDb()
@@ -221,15 +208,12 @@ export async function addRacksToAisle(warehouseId: string, aisle: string, quanti
     }
   }
 
-  return bulkInsertValidLocations(db, companyId, warehouseId, user.id, toInsert)
+  return bulkInsertValidLocations(db, companyId, warehouseId, authorization.user.id, toInsert)
 }
 
 export async function addLevelsToAisle(warehouseId: string, aisle: string, quantity: number) {
-  const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) return { error: 'No autorizado' }
-
-  const companyId = await getActiveCompanyId()
+  const authorization = await requireWmsPermission('logistica.locations.create_bulk')
+  const companyId = authorization.companyId
   if (!companyId) return { error: 'Empresa inactiva' }
 
   const db = logDb()
@@ -261,15 +245,12 @@ export async function addLevelsToAisle(warehouseId: string, aisle: string, quant
     }
   }
 
-  return bulkInsertValidLocations(db, companyId, warehouseId, user.id, toInsert)
+  return bulkInsertValidLocations(db, companyId, warehouseId, authorization.user.id, toInsert)
 }
 
 export async function addPositionsToAisle(warehouseId: string, aisle: string, quantity: number) {
-  const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) return { error: 'No autorizado' }
-
-  const companyId = await getActiveCompanyId()
+  const authorization = await requireWmsPermission('logistica.locations.create_bulk')
+  const companyId = authorization.companyId
   if (!companyId) return { error: 'Empresa inactiva' }
 
   const db = logDb()
@@ -301,5 +282,5 @@ export async function addPositionsToAisle(warehouseId: string, aisle: string, qu
     }
   }
 
-  return bulkInsertValidLocations(db, companyId, warehouseId, user.id, toInsert)
+  return bulkInsertValidLocations(db, companyId, warehouseId, authorization.user.id, toInsert)
 }

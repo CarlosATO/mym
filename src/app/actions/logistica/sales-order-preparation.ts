@@ -225,6 +225,8 @@ export async function getCardClientCommercialStatusesBatch(
   cardIds: string[]
 ): Promise<PreparationClientCommercialStatusMap> {
   const result = new Map<string, PreparationClientCommercialStatusInfo>()
+  const authorization = await requireWmsPermission('module.logistica.view')
+  if (authorization.companyId !== companyId) return result
   if (cardIds.length === 0) return result
 
   const db = createAdminClient()

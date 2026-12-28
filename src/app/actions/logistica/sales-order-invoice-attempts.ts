@@ -122,14 +122,13 @@ function dateFromBsaleEpoch(value: unknown): string | null {
 }
 
 async function markAttempt(
-  db: Awaited<ReturnType<typeof createClient>>,
   name: 'mark_sales_order_invoice_unknown'
     | 'mark_sales_order_invoice_reconciliation_required'
     | 'mark_sales_order_invoice_retryable',
   attemptId: string,
   error: string,
 ) {
-  return db.schema('logistica').rpc(name, { p_attempt_id: attemptId, p_error: error })
+  return createAdminClient().schema('logistica').rpc(name, { p_attempt_id: attemptId, p_error: error })
 }
 
 function isDefinitiveBsaleRejection(error: unknown): boolean {
@@ -433,13 +432,13 @@ export async function emitSalesOrderInvoice(cardId: string, selection?: InvoiceC
   } catch (error) {
     const timeout = error instanceof Error && /abort|timeout/i.test(error.message)
     const rejection = timeout ? 'BSALE_TIMEOUT' : describeBsaleRejection(error)
-    await markAttempt(db, 'mark_sales_order_invoice_unknown', attemptId, rejection)
+    await markAttempt('mark_sales_order_invoice_unknown', attemptId, rejection)
     if (!timeout && isDefinitiveBsaleRejection(error)) {
       // Un 4xx de Bsale (salvo timeout 408) rechazó la solicitud sin emitir
       // documento: el intento queda reintentable tras corregir los datos, no
       // en estado incierto UNKNOWN/RECONCILIATION_REQUIRED.
       try {
-        await markAttempt(db, 'mark_sales_order_invoice_retryable', attemptId, rejection)
+        await markAttempt('mark_sales_order_invoice_retryable', attemptId, rejection)
       } catch (retryableError) {
         console.error('[emitSalesOrderInvoice] no se pudo marcar el intento como reintentable:', retryableError)
       }
@@ -468,7 +467,7 @@ export async function emitSalesOrderInvoice(cardId: string, selection?: InvoiceC
     })),
   })
   if (!validation.ok) {
-    await markAttempt(db, 'mark_sales_order_invoice_reconciliation_required', attemptId, validation.reason)
+    await markAttempt('mark_sales_order_invoice_reconciliation_required', attemptId, validation.reason)
     return { status: 'RECONCILIATION_REQUIRED' as const, attempt_id: attemptId, error: validation.reason }
   }
   if (invoiceAddressResolutionEnabled()) {
@@ -483,7 +482,7 @@ export async function emitSalesOrderInvoice(cardId: string, selection?: InvoiceC
       } catch {
         // No bloquear registro de conciliación si el mirror falla
       }
-      await markAttempt(db, 'mark_sales_order_invoice_reconciliation_required', attemptId, addressVerification.reason)
+      await markAttempt('mark_sales_order_invoice_reconciliation_required', attemptId, addressVerification.reason)
       return { status: 'RECONCILIATION_REQUIRED' as const, attempt_id: attemptId, error: addressVerification.reason }
     }
   }
@@ -510,12 +509,12 @@ export async function emitSalesOrderInvoice(cardId: string, selection?: InvoiceC
   })
   const mirrorOutcome = await mirrorOutcomePromise
   if (!mirrorOutcome.ok) {
-    await markAttempt(db, 'mark_sales_order_invoice_reconciliation_required', attemptId, mirrorOutcome.error instanceof Error ? mirrorOutcome.error.message : 'MIRROR_FAILED')
+    await markAttempt('mark_sales_order_invoice_reconciliation_required', attemptId, mirrorOutcome.error instanceof Error ? mirrorOutcome.error.message : 'MIRROR_FAILED')
     return { status: 'RECONCILIATION_REQUIRED' as const, attempt_id: attemptId, error: 'No se pudo actualizar el mirror.' }
   }
   if (stockVerification.status !== 'VERIFIED') {
     const reason = `STOCK_${stockVerification.status}:${stockVerification.reasons.join(',')}`
-    await markAttempt(db, 'mark_sales_order_invoice_reconciliation_required', attemptId, reason)
+    await markAttempt('mark_sales_order_invoice_reconciliation_required', attemptId, reason)
     return {
       status: 'RECONCILIATION_REQUIRED' as const,
       attempt_id: attemptId,
@@ -548,7 +547,7 @@ export async function emitSalesOrderInvoice(cardId: string, selection?: InvoiceC
   )
   if (evidenceError || evidenceResult?.status !== 'VERIFIED') {
     const errorDetail = evidenceError?.message ?? 'EVIDENCE_RECORD_FAILED'
-    await markAttempt(db, 'mark_sales_order_invoice_reconciliation_required', attemptId, `STOCK_EVIDENCE_FAILED:${errorDetail}`)
+    await markAttempt('mark_sales_order_invoice_reconciliation_required', attemptId, `STOCK_EVIDENCE_FAILED:${errorDetail}`)
     return {
       status: 'RECONCILIATION_REQUIRED' as const,
       attempt_id: attemptId,
@@ -670,7 +669,7 @@ async function findUniqueCandidateInvoice(
 }
 
 export async function reconcileSalesOrderInvoiceAttempt(attemptId: string) {
-  const auth = await requireWmsPermission('module.logistica.view')
+  const auth = await requireWmsPermission(PREPARE_PERMISSION)
   if (auth.isOperatorBodega) throw new Error('No autorizado para facturación')
   const db = await createClient()
 
@@ -697,7 +696,7 @@ export async function reconcileSalesOrderInvoiceAttempt(attemptId: string) {
   }
 
   if (!attempt.sales_id || !attempt.nv_snapshot || !Array.isArray(attempt.detail_snapshots) || attempt.detail_snapshots.length === 0) {
-    await markAttempt(db, 'mark_sales_order_invoice_reconciliation_required', attemptId, 'SNAPSHOT_MISSING')
+    await markAttempt('mark_sales_order_invoice_reconciliation_required', attemptId, 'SNAPSHOT_MISSING')
     return {
       data: { status: 'RECONCILIATION_REQUIRED', reason: 'SNAPSHOT_MISSING', attempt_id: attemptId },
       error: 'El intento no contiene los snapshots requeridos para conciliar.',
@@ -717,7 +716,7 @@ export async function reconcileSalesOrderInvoiceAttempt(attemptId: string) {
   )
 
   if (!candidate.ok) {
-    await markAttempt(db, 'mark_sales_order_invoice_reconciliation_required', attemptId, candidate.reason)
+    await markAttempt('mark_sales_order_invoice_reconciliation_required', attemptId, candidate.reason)
     return {
       data: { status: 'RECONCILIATION_REQUIRED', reason: candidate.reason, attempt_id: attemptId },
       error: candidate.reason,
@@ -735,7 +734,7 @@ export async function reconcileSalesOrderInvoiceAttempt(attemptId: string) {
     })
   } catch (error) {
     const message = describeBsaleRejection(error)
-    await markAttempt(db, 'mark_sales_order_invoice_reconciliation_required', attemptId, `BSALE_GET_FAILED:${message}`)
+    await markAttempt('mark_sales_order_invoice_reconciliation_required', attemptId, `BSALE_GET_FAILED:${message}`)
     return {
       data: { status: 'RECONCILIATION_REQUIRED', reason: `BSALE_GET_FAILED:${message}`, attempt_id: attemptId },
       error: `Error al consultar Bsale: ${message}`,
@@ -754,7 +753,7 @@ export async function reconcileSalesOrderInvoiceAttempt(attemptId: string) {
   })
 
   if (!validation.ok) {
-    await markAttempt(db, 'mark_sales_order_invoice_reconciliation_required', attemptId, validation.reason)
+    await markAttempt('mark_sales_order_invoice_reconciliation_required', attemptId, validation.reason)
     return {
       data: { status: 'RECONCILIATION_REQUIRED', reason: validation.reason, attempt_id: attemptId, invoice_id: invoiceId },
       error: validation.reason,
@@ -765,7 +764,7 @@ export async function reconcileSalesOrderInvoiceAttempt(attemptId: string) {
     await mirrorConfirmedInvoice(auth.companyId, invoice)
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'MIRROR_FAILED'
-    await markAttempt(db, 'mark_sales_order_invoice_reconciliation_required', attemptId, reason)
+    await markAttempt('mark_sales_order_invoice_reconciliation_required', attemptId, reason)
     return {
       data: { status: 'RECONCILIATION_REQUIRED', reason, attempt_id: attemptId, invoice_id: invoiceId },
       error: 'No se pudo actualizar el mirror.',
@@ -788,7 +787,7 @@ export async function reconcileSalesOrderInvoiceAttempt(attemptId: string) {
     })
   } catch (error) {
     const message = describeBsaleRejection(error)
-    await markAttempt(db, 'mark_sales_order_invoice_reconciliation_required', attemptId, `BSALE_GET_FAILED:${message}`)
+    await markAttempt('mark_sales_order_invoice_reconciliation_required', attemptId, `BSALE_GET_FAILED:${message}`)
     return {
       data: { status: 'RECONCILIATION_REQUIRED', reason: `BSALE_GET_FAILED:${message}`, attempt_id: attemptId, invoice_id: invoiceId },
       error: `Error al consultar despachos en Bsale: ${message}`,
@@ -797,7 +796,7 @@ export async function reconcileSalesOrderInvoiceAttempt(attemptId: string) {
 
   if (stockVerification.status !== 'VERIFIED') {
     const reason = `STOCK_${stockVerification.status}:${stockVerification.reasons.join(',')}`
-    await markAttempt(db, 'mark_sales_order_invoice_reconciliation_required', attemptId, reason)
+    await markAttempt('mark_sales_order_invoice_reconciliation_required', attemptId, reason)
     return {
       data: { status: 'RECONCILIATION_REQUIRED', reason, attempt_id: attemptId, invoice_id: invoiceId },
       error: stockVerification.status === 'PENDING'
@@ -830,7 +829,7 @@ export async function reconcileSalesOrderInvoiceAttempt(attemptId: string) {
 
   if (evidenceError || evidenceResult?.status !== 'VERIFIED') {
     const errorDetail = evidenceError?.message ?? 'EVIDENCE_RECORD_FAILED'
-    await markAttempt(db, 'mark_sales_order_invoice_reconciliation_required', attemptId, `STOCK_EVIDENCE_FAILED:${errorDetail}`)
+    await markAttempt('mark_sales_order_invoice_reconciliation_required', attemptId, `STOCK_EVIDENCE_FAILED:${errorDetail}`)
     return {
       data: { status: 'RECONCILIATION_REQUIRED', reason: `STOCK_EVIDENCE_FAILED:${errorDetail}`, attempt_id: attemptId, invoice_id: invoiceId },
       error: 'La factura fue verificada, pero ocurrió un error al registrar la evidencia de inventario.',

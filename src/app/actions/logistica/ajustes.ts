@@ -2,7 +2,7 @@
 
 import { createClient } from '@/lib/supabase/server'
 import { createClient as createSupabaseClient } from '@supabase/supabase-js'
-import { getActiveCompanyId } from '@/app/actions/companies'
+import { requireWmsPermission } from './authorization'
 
 const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!
 
@@ -71,6 +71,7 @@ export interface StockAdjustmentItem {
 // ─────────────────────────────────────────────────────────────────────────────
 export async function getStockAdjustments(): Promise<StockAdjustment[]> {
   if (process.env.NODE_ENV === 'development') console.time('getStockAdjustments')
+  const authorization = await requireWmsPermission('system.admin')
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) {
@@ -78,7 +79,7 @@ export async function getStockAdjustments(): Promise<StockAdjustment[]> {
     return []
   }
 
-  const companyId = await getActiveCompanyId()
+  const companyId = authorization.companyId
   if (!companyId) {
     if (process.env.NODE_ENV === 'development') console.timeEnd('getStockAdjustments')
     return []
@@ -192,6 +193,7 @@ export async function getStockAdjustments(): Promise<StockAdjustment[]> {
 // ─── getStockAdjustmentDetails ────────────────────────────────────────────────
 export async function getStockAdjustmentDetails(id: string): Promise<{ adjustment: StockAdjustment | null, items: StockAdjustmentItem[] }> {
   if (process.env.NODE_ENV === 'development') console.time('getAdjustmentDetails')
+  const authorization = await requireWmsPermission('system.admin')
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) {
@@ -199,7 +201,7 @@ export async function getStockAdjustmentDetails(id: string): Promise<{ adjustmen
     return { adjustment: null, items: [] }
   }
 
-  const companyId = await getActiveCompanyId()
+  const companyId = authorization.companyId
   if (!companyId) {
     if (process.env.NODE_ENV === 'development') console.timeEnd('getAdjustmentDetails')
     return { adjustment: null, items: [] }
@@ -321,11 +323,12 @@ export async function createStockAdjustment(data: {
     notes?: string
   }>
 }) {
+  const authorization = await requireWmsPermission('system.admin')
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return { success: false, error: 'Usuario no autenticado' }
 
-  const companyId = await getActiveCompanyId()
+  const companyId = authorization.companyId
   if (!companyId) return { success: false, error: 'Empresa no seleccionada' }
 
   const db = logDb()
