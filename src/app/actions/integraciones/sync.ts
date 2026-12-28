@@ -95,11 +95,16 @@ function daysBetween(from: string, to: string) {
 }
 
 export async function forceSyncBsaleClients() {
-  const companyId = await getActiveCompanyId()
-  if (!companyId) throw new Error('Empresa no activa')
+  const context = await getAuthenticatedCompanyContext()
+  if (!context) throw new Error('No autorizado')
+
+  const { data: allowed, error } = await context.supabase.rpc('has_permission', {
+    p_permission_code: 'module.comercial.view',
+  })
+  if (error || allowed !== true) throw new Error('Permisos insuficientes para sincronizar clientes.')
 
   const result = await syncBsaleClients({
-    companyId,
+    companyId: context.companyId,
     triggerType: 'MANUAL',
     isDryRun: false,
     recordDryRun: true
@@ -210,8 +215,9 @@ export async function getSyncStatus(provider: string, entity: string) {
 }
 
 export async function getRecentSyncRuns(provider: string, entity: string, limit: number = 5) {
-  const companyId = await getActiveCompanyId()
-  if (!companyId) return []
+  const context = await getAuthenticatedCompanyContext()
+  if (!context) return []
+  const { companyId } = context
 
   const admin = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -256,8 +262,8 @@ export type BsaleSalesSyncHealth = {
 }
 
 export async function getBsaleSalesSyncHealth(): Promise<BsaleSalesSyncHealth> {
-  const companyId = await getActiveCompanyId()
-  if (!companyId) {
+  const context = await getAuthenticatedCompanyContext()
+  if (!context) {
     return {
       latestRun: null,
       latestSuccessfulRun: null,
@@ -270,6 +276,7 @@ export async function getBsaleSalesSyncHealth(): Promise<BsaleSalesSyncHealth> {
       hasScheduledEvidence: false,
     }
   }
+  const { companyId } = context
 
   const admin = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -317,10 +324,11 @@ export type WarehousePreparationSyncHealth = {
 }
 
 export async function getWarehousePreparationSyncHealth(): Promise<WarehousePreparationSyncHealth> {
-  const companyId = await getActiveCompanyId()
-  if (!companyId) {
+  const context = await getAuthenticatedCompanyContext()
+  if (!context) {
     return { latestRun: null, latestSuccessfulRun: null, lastSuccessAgeMinutes: null, isFresh: false }
   }
+  const { companyId } = context
 
   const admin = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -402,8 +410,9 @@ export async function forceFullWarehouseBsaleRefresh(params?: { confirm?: boolea
 }
 
 export async function getWarehouseFullSyncHealth(): Promise<WarehousePreparationSyncHealth> {
-  const companyId = await getActiveCompanyId()
-  if (!companyId) return { latestRun: null, latestSuccessfulRun: null, lastSuccessAgeMinutes: null, isFresh: false }
+  const context = await getAuthenticatedCompanyContext()
+  if (!context) return { latestRun: null, latestSuccessfulRun: null, lastSuccessAgeMinutes: null, isFresh: false }
+  const { companyId } = context
 
   const admin = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,

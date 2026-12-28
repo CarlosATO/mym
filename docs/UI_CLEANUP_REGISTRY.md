@@ -30,20 +30,23 @@
 
 ### Corregido en código (local) — pendiente de aplicar migración SQL en Supabase remoto
 
-- **`src/app/actions/integraciones/sync.ts:111,126` — `forceSyncBsaleProductTypes` / `forceSyncBsaleProducts`**
+- **`src/app/actions/integraciones/sync.ts:116,131` — `forceSyncBsaleProductTypes` / `forceSyncBsaleProducts`**
   - **Corregido en código (local):** ambas mutaciones exigen `requireSuperUsuario()` (rol `SUPER_USUARIO`, mismo estándar que `forceSyncBsaleReplenishment`) antes de resolver la empresa activa.
   - UI asociada: `src/components/integraciones/bsale-sync-status.tsx` consulta `canForceBsaleManualSync()` y oculta el botón `Forzar sync` a usuarios sin rol `SUPER_USUARIO`.
-- **`src/app/actions/integraciones/sync.ts:204` — `getSyncStatus`**
+- **`src/app/actions/integraciones/sync.ts:97` — `forceSyncBsaleClients`**
+  - **Corregido en código (local) con excepción documentada:** exige `getAuthenticatedCompanyContext()` (sesión + membresía activa + empresa activa) y permiso `module.comercial.view` (o `system.admin` vía `portal.has_permission`). **No se aplicó `requireSuperUsuario()`** porque `CustomersPanel` muestra el botón `Forzar sync Bsale` a todos los usuarios con `module.comercial.view` (incluye `GERENCIA`, `FINANZAS` y `VENDEDOR` según `20260821010000_comisiones_v2_read_access.sql`) y no estaba permitido modificar `CustomersPanel` en esta tanda; decisión pendiente de Carlos si se restringe a `SUPER_USUARIO` (requeriría ocultar/ajustar ese botón).
+- **`src/app/actions/integraciones/sync.ts:209` — `getSyncStatus`**
   - **Corregido en código (local):** exige sesión autenticada, pertenencia activa a la empresa activa y empresa activa verificada; además valida permiso mínimo por entidad: `products` → `adquisiciones.products.view` o `module.adquisiciones.view`; `product_types` → `adquisiciones.suppliers.view` o `module.adquisiciones.view`; `clients` → `module.comercial.view` (`system.admin` incluido vía `portal.has_permission`). Devuelve `null` si falla.
-- **`src/app/actions/integraciones/sync.ts:363` — `getLatestBsaleSyncRun`**
+- **Lecturas de salud en `src/app/actions/integraciones/sync.ts`:** `getRecentSyncRuns` (`:217`), `getBsaleSalesSyncHealth` (`:264`), `getWarehousePreparationSyncHealth` (`:326`), `getWarehouseFullSyncHealth` (`:412`)
+  - **Corregido en código (local):** las cuatro exigen `getAuthenticatedCompanyContext()` (sesión + membresía activa en `core.user_company_access` + empresa activa) y devuelven fallback seguro (`[]` o estructura vacía) si falla. No exigen `SUPER_USUARIO` porque alimentan vistas autenticadas (`CustomersPanel`, Preparación de Pedidos) o quedan sin caller actual; no se agregó permiso adicional.
+- **`src/app/actions/integraciones/sync.ts:371` — `getLatestBsaleSyncRun`**
   - **Corregido en código (local):** exige sesión autenticada, pertenencia activa a la empresa activa y empresa activa verificada antes de consultar `integraciones.bsale_sync_runs`; no exige `SUPER_USUARIO` porque el Topbar lo consume para usuarios autenticados. Devuelve `null` si falla.
 - **`src/app/actions/logistica/traspasos.ts` — todas las server actions exportadas** (`getTransferStockOptions`, `getTransferWarehouses`, `getTransferDestinations`, `createStockTransfer`, `getStockTransfers`, `getStockTransferDetail`)
   - **Corregido en código (local):** todas exigen `requireWmsPermission('system.admin')`, que valida sesión, empresa activa, pertenencia/rol efectivo y permiso `system.admin`; cubre tanto `Traspasos` como los selectores reutilizados por `Ajustes`, ambos restringidos a `system.admin`. Las lecturas devuelven `[]`/`null` y la escritura `{ error }` si falla.
 - **`logistica.create_stock_transfer` — migración creada — PENDIENTE aplicar en Supabase remoto**
   - Archivo local: `supabase/migrations/20261228120000_secure_stock_transfer_rpc.sql`.
-  - Endurece la RPC existente (misma firma `(jsonb)`) con `auth.uid()`, `core.has_company_access(v_user_id, v_company_id)` y `portal.has_permission('system.admin')`, `SET search_path = public, logistica`, `REVOKE EXECUTE ... FROM PUBLIC, anon` y `GRANT EXECUTE ... TO authenticated, service_role`.
-  - **No aplicar en Supabase remoto/Railway hasta autorización explícita de Carlos.**
-- **Residual fuera de esta tanda:** `forceSyncBsaleClients` (`sync.ts`) y lecturas de salud (`getRecentSyncRuns`, `getBsaleSalesSyncHealth`, `getWarehousePreparationSyncHealth`, `getWarehouseFullSyncHealth`) conservan su comportamiento previo; revisar en una tanda separada si se requiere endurecerlas.
+  - Endurece la RPC existente (misma firma `(jsonb)`) con `auth.uid()`, `core.has_company_access(v_user_id, v_company_id)`, `core.companies.is_active = true`, `portal.has_permission('system.admin')`, `SET search_path = pg_catalog, pg_temp`, `REVOKE EXECUTE ... FROM PUBLIC, anon` y `GRANT EXECUTE ... TO authenticated, service_role`.
+  - **PENDIENTE aplicar en Supabase remoto; NO ejecutar `npx supabase db push` global por desfase de `20261210100000` (`STABLEnio`) y `20261216170000`/`20261216201029` — aplicar únicamente este archivo tras revisión de Carlos.**
 
 ## Deudas detectadas (sin modificar en esta tanda)
 
@@ -55,4 +58,4 @@
 - Redundancia `Compras / Análisis y Compras`: etiqueta principal renombrada a `Compras`, mientras el subgrupo del sidebar conserva `Análisis y Compras`.
 - Falta de `error.tsx` bajo `src/app/dashboard/**`: cualquier error de render cae en pantalla genérica de Next.js.
 - 3 enlaces 404 en `ComercialSubmenu` sin uso (`/dashboard/comercial/transacciones`, `/dashboard/comercial/consultas`, `/dashboard/comercial/reportes`).
-- **Pendiente P2 (Proveedores):** verificar `PROVEEDORES_GROWTH_SQL=1` en Railway/local y evaluar RPC especializadas para `Ventas zonificadas` y `Continuidad` solo si persiste lentitud en producción. No se ejecutó SQL/migraciones ni se modificó `src/app/actions/integraciones/sync.ts` en esta tanda.
+- **Pendiente P2 (Proveedores):** verificar `PROVEEDORES_GROWTH_SQL=1` en Railway/local y evaluar RPC especializadas para `Ventas zonificadas` y `Continuidad` solo si persiste lentitud en producción. No se ejecutó SQL/migraciones en esta tanda.

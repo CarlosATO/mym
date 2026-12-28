@@ -18,7 +18,7 @@ CREATE OR REPLACE FUNCTION logistica.create_stock_transfer(p_payload jsonb)
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public, logistica
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     v_user_id uuid := auth.uid();
@@ -54,6 +54,13 @@ BEGIN
 
     IF NOT core.has_company_access(v_user_id, v_company_id) THEN
         RETURN jsonb_build_object('success', false, 'error', 'No tiene acceso a la empresa activa');
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM core.companies c
+        WHERE c.id = v_company_id AND c.is_active = true
+    ) THEN
+        RETURN jsonb_build_object('success', false, 'error', 'La empresa activa no está disponible');
     END IF;
 
     IF NOT portal.has_permission('system.admin') THEN
