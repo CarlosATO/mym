@@ -12,6 +12,8 @@ import {
 import type { BreadcrumbValue, ModuleIdentity, ModuleNavigation } from '@/components/layout/module-shell-types'
 
 export const PROVEEDORES_BASE_PATH = '/dashboard/proveedores'
+const PROVEEDORES_GESTION_PATH = `${PROVEEDORES_BASE_PATH}/gestion`
+const PROVEEDORES_CATALOGO_PATH = `${PROVEEDORES_BASE_PATH}/catalogo`
 
 export type ProveedorSectionId =
   | 'inteligencia-comercial'
@@ -35,9 +37,9 @@ export interface ProveedorSectionMeta {
 export const PROVEEDORES_SECTIONS: ProveedorSectionMeta[] = [
   {
     id: 'inteligencia-comercial',
-    label: 'Inteligencia comercial',
+    label: 'Comercial',
     group: 'analisis',
-    description: 'Crecimiento comercial, compras, ventas y comportamiento de stock del proveedor.',
+    description: 'Distribución, compras, ventas y comportamiento de stock del proveedor.',
     icon: Sparkles,
     visibleInSidebar: true,
   },
@@ -78,7 +80,7 @@ export const PROVEEDORES_SECTIONS: ProveedorSectionMeta[] = [
   },
   {
     id: 'oportunidades-comerciales',
-    label: 'Crecimiento comercial',
+    label: 'Distribución',
     group: 'planificacion',
     description: 'Brechas de cobertura, surtido potencial y oportunidades de crecimiento.',
     icon: Sparkles,
@@ -98,43 +100,123 @@ export function resolveProveedorSection(value: string | null | undefined): Prove
   return PROVEEDORES_SECTIONS.find((section) => section.id === value) ?? PROVEEDORES_SECTIONS[0]
 }
 
-function buildSectionItem(section: ProveedorSectionMeta, isDefault: boolean) {
-  return {
-    id: section.id,
-    label: section.label,
-    icon: section.icon,
-    target: {
-      pathname: PROVEEDORES_BASE_PATH,
-      query: { seccion: section.id },
-      preserveQuery: ['proveedor', 'periodo'],
-    },
-    active: ({ pathname, searchParams }: { pathname: string; searchParams: Pick<URLSearchParams, 'get'> }) => {
-      if (pathname !== PROVEEDORES_BASE_PATH) return false
-      const current = searchParams.get('seccion')
-      return isDefault
-        ? current === null || current === section.id || current === 'oportunidades-comerciales'
-        : current === section.id
-    },
-  }
+function isCommercialIntelligenceSection(value: string | null) {
+  return value === null || value === 'inteligencia-comercial' || value === 'oportunidades-comerciales'
+}
+
+function isCommercialIntelligenceActive(pathname: string, searchParams: Pick<URLSearchParams, 'get'>) {
+  return pathname === PROVEEDORES_BASE_PATH && isCommercialIntelligenceSection(searchParams.get('seccion'))
+}
+
+function isComercialModuleSection(value: string | null) {
+  return isCommercialIntelligenceSection(value) || value === 'ventas-zonificadas' || value === 'inventario-quiebres'
 }
 
 export const proveedoresNavigation: ModuleNavigation = {
   groups: [
     {
-      id: 'analisis',
-      label: 'Inteligencia comercial',
-      items: PROVEEDORES_SECTIONS.filter((s) => s.visibleInSidebar).map((s) =>
-        buildSectionItem(s, s.id === DEFAULT_PROVEEDOR_SECTION)
-      ),
+      id: 'proveedores',
+      label: 'Proveedores',
+      items: [
+        {
+          id: 'comercial',
+          label: 'Comercial',
+          icon: Sparkles,
+          target: {
+            pathname: PROVEEDORES_BASE_PATH,
+            query: { seccion: 'inteligencia-comercial' },
+            preserveQuery: ['proveedor', 'periodo'],
+          },
+          active: ({ pathname, searchParams }) =>
+            pathname === PROVEEDORES_BASE_PATH && isComercialModuleSection(searchParams.get('seccion')),
+          subPanelTitle: 'Comercial',
+          subItems: [
+            {
+              id: 'comercial-distribucion',
+              label: 'Distribución',
+              target: {
+                pathname: PROVEEDORES_BASE_PATH,
+                query: { seccion: 'inteligencia-comercial' },
+                preserveQuery: ['proveedor', 'periodo'],
+              },
+              active: ({ pathname, searchParams }) =>
+                isCommercialIntelligenceActive(pathname, searchParams) &&
+                searchParams.get('tab') !== 'compras-stock',
+            },
+            {
+              id: 'comercial-compra-stock',
+              label: 'Compra y stock',
+              target: {
+                pathname: PROVEEDORES_BASE_PATH,
+                query: { seccion: 'inteligencia-comercial', tab: 'compras-stock' },
+                preserveQuery: ['proveedor', 'periodo'],
+              },
+              active: ({ pathname, searchParams }) =>
+                isCommercialIntelligenceActive(pathname, searchParams) &&
+                searchParams.get('tab') === 'compras-stock',
+            },
+            {
+              id: 'comercial-ventas-zonificadas',
+              label: 'Ventas zonificadas',
+              target: {
+                pathname: PROVEEDORES_BASE_PATH,
+                query: { seccion: 'ventas-zonificadas' },
+                preserveQuery: ['proveedor', 'periodo'],
+              },
+              active: ({ pathname, searchParams }) =>
+                pathname === PROVEEDORES_BASE_PATH &&
+                searchParams.get('seccion') === 'ventas-zonificadas',
+            },
+            {
+              id: 'comercial-inventario-quiebres',
+              label: 'Inventario y quiebres',
+              target: {
+                pathname: PROVEEDORES_BASE_PATH,
+                query: { seccion: 'inventario-quiebres' },
+                preserveQuery: ['proveedor', 'periodo'],
+              },
+              active: ({ pathname, searchParams }) =>
+                pathname === PROVEEDORES_BASE_PATH &&
+                searchParams.get('seccion') === 'inventario-quiebres',
+            },
+          ],
+        },
+        {
+          id: 'proveedores-gestion',
+          label: 'Proveedores',
+          icon: Truck,
+          target: { href: PROVEEDORES_GESTION_PATH },
+          active: ({ pathname }) =>
+            pathname === PROVEEDORES_GESTION_PATH || pathname.startsWith(`${PROVEEDORES_GESTION_PATH}/`),
+        },
+        {
+          id: 'proveedores-catalogo',
+          label: 'Catálogo',
+          icon: Package,
+          target: { href: PROVEEDORES_CATALOGO_PATH },
+          active: ({ pathname }) =>
+            pathname === PROVEEDORES_CATALOGO_PATH || pathname.startsWith(`${PROVEEDORES_CATALOGO_PATH}/`),
+          visibility: { anyOf: ['adquisiciones.products.view', 'system.admin'] },
+        },
+      ],
     },
   ],
 }
 
-export const getProveedoresBreadcrumb: BreadcrumbValue = ({ searchParams }) => {
+export const getProveedoresBreadcrumb: BreadcrumbValue = ({ pathname, searchParams }) => {
+  if (pathname === PROVEEDORES_GESTION_PATH || pathname.startsWith(`${PROVEEDORES_GESTION_PATH}/`)) {
+    return ['Proveedores', 'Maestro de proveedores']
+  }
+  if (pathname === PROVEEDORES_CATALOGO_PATH || pathname.startsWith(`${PROVEEDORES_CATALOGO_PATH}/`)) {
+    return ['Proveedores', 'Catálogo']
+  }
   const section = resolveProveedorSection(searchParams.get('seccion'))
   if (section.id === 'inteligencia-comercial' || section.id === 'oportunidades-comerciales') {
-    const activeTab = searchParams.get('tab') === 'compras-stock' ? 'Compras y stock' : 'Crecimiento comercial'
-    return ['Proveedores', 'Inteligencia comercial', activeTab]
+    const activeTab = searchParams.get('tab') === 'compras-stock' ? 'Compra y stock' : 'Distribución'
+    return ['Proveedores', 'Comercial', activeTab]
+  }
+  if (section.id === 'ventas-zonificadas' || section.id === 'inventario-quiebres') {
+    return ['Proveedores', 'Comercial', section.label]
   }
   return ['Proveedores', section.label]
 }

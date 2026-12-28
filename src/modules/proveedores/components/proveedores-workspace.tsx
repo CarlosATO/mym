@@ -103,7 +103,7 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
     purchasesPrefetcher.cancelPending()
   }, [selectedSupplierId, appliedCutoff, purchasesPrefetcher])
 
-  // Precarga selectiva consolidada desde el selector maestro cuando Compras y stock está en segundo plano
+  // Precarga selectiva consolidada desde el selector maestro cuando Compra y stock está en segundo plano
   useEffect(() => {
     if (!isCommercialIntelligence || !canViewSales || !selectedSupplierId || !appliedCutoff) return
     if (activeTab === 'compras-stock') return
@@ -185,22 +185,6 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
     updateQuery({ periodo: mode })
   }
 
-  function handleTabChange(nextTab: CommercialIntelligenceTab) {
-    if (nextTab === activeTab) return
-    setActiveTab(nextTab)
-    // Actualizar URL y breadcrumb sin disparar una navegación RSC al servidor (cambio instantáneo)
-    if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search)
-      if (nextTab === 'crecimiento-comercial') {
-        params.delete('tab')
-      } else {
-        params.set('tab', nextTab)
-      }
-      const query = params.toString()
-      window.history.replaceState(null, '', query ? `${pathname}?${query}` : pathname)
-    }
-  }
-
   function handleCutoffSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!cutoffInput) return
@@ -211,14 +195,14 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
 
   return (
     <div className="flex min-h-[calc(100vh-6.25rem)] w-full flex-col gap-3">
-      {/* Tarjeta superior unificada para Inteligencia comercial o encabezado de otras secciones */}
+      {/* Tarjeta superior unificada para Comercial o encabezado de otras secciones */}
       {isCommercialIntelligence ? (
         <div className="flex flex-col gap-2.5 rounded-xl border border-theme-border bg-theme-surface/75 px-3.5 py-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2.5">
               <div className="flex items-center gap-2">
                 <h1 className="text-sm font-bold tracking-tight text-theme-text">
-                  Inteligencia comercial
+                  Comercial
                 </h1>
                 {selectedSupplier && (
                   <span
@@ -233,38 +217,6 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
                     {selectedSupplier.is_active ? 'Activo' : 'Inactivo'}
                   </span>
                 )}
-              </div>
-
-              <div
-                role="tablist"
-                aria-label="Vistas de Inteligencia comercial"
-                className="inline-flex rounded-lg border border-theme-border bg-theme-bg/60 p-0.5"
-              >
-                {(
-                  [
-                    { id: 'crecimiento-comercial', label: 'Crecimiento comercial' },
-                    { id: 'compras-stock', label: 'Compras y stock' },
-                  ] as const
-                ).map((tab) => {
-                  const isActive = activeTab === tab.id
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={isActive}
-                      onClick={() => handleTabChange(tab.id)}
-                      className={cn(
-                        'rounded-md px-3 py-1 text-xs font-semibold transition-colors',
-                        isActive
-                          ? 'bg-theme-accent text-white'
-                          : 'text-theme-text-muted hover:text-theme-text'
-                      )}
-                    >
-                      {tab.label}
-                    </button>
-                  )
-                })}
               </div>
             </div>
 

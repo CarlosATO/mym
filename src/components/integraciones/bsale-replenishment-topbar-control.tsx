@@ -123,13 +123,13 @@ function BsaleReplenishmentTopbarControlInner({ isSuperUsuario, roleName, permis
           disabled={Boolean(isRunning)}
           title={`Sincronización Bsale · Última: ${formattedDate} (${statusLabel(status)}) — Clic para sincronizar`}
           aria-label={isRunning ? 'Sincronización Bsale en curso' : 'Sincronizar Bsale ahora'}
-          className="group relative flex h-8 items-center gap-1.5 rounded-full border border-theme-border/60 bg-theme-surface/60 px-2.5 text-[11px] font-medium text-theme-text-muted transition-all duration-200 hover:border-sky-500/40 hover:bg-sky-500/8 hover:text-theme-text disabled:cursor-not-allowed disabled:opacity-60"
+          className="group relative flex h-8 items-center gap-1.5 rounded-lg border border-transparent px-2 text-[12px] font-medium text-theme-text-muted transition-colors duration-150 hover:border-theme-border/70 hover:bg-theme-text/5 hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/40 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          <span className="relative flex h-2 w-2 shrink-0">
+          <span className="relative flex h-1.5 w-1.5 shrink-0">
             {isRunning && (
               <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400 opacity-75" />
             )}
-            <span className={`relative inline-flex h-2 w-2 rounded-full ${dotColor}`} />
+            <span className={`relative inline-flex h-1.5 w-1.5 rounded-full ${dotColor}`} />
           </span>
           <RefreshCw
             className={`h-3.5 w-3.5 shrink-0 text-theme-text-muted transition-transform duration-300 group-hover:rotate-90 group-hover:text-sky-600 dark:group-hover:text-sky-400 ${isRunning ? 'animate-spin text-sky-500' : ''}`}
@@ -141,11 +141,11 @@ function BsaleReplenishmentTopbarControlInner({ isSuperUsuario, roleName, permis
         </button>
       ) : (
         <div
-          className="flex h-8 items-center gap-1.5 rounded-full border border-theme-border/50 bg-theme-surface/40 px-2.5 text-[11px] text-theme-text-muted"
+          className="flex h-8 items-center gap-1.5 rounded-lg border border-transparent px-2 text-[12px] font-medium text-theme-text-muted"
           title={`Última sincronización Bsale: ${formattedDate} (${statusLabel(status)})`}
         >
-          <span className={`inline-flex h-2 w-2 rounded-full ${dotColor}`} />
-          <span className="hidden lg:inline whitespace-nowrap text-[10px]">Sync {formattedDate}</span>
+          <span className={`inline-flex h-1.5 w-1.5 rounded-full ${dotColor}`} />
+          <span className="hidden lg:inline whitespace-nowrap text-[11px]">Sync {formattedDate}</span>
         </div>
       )}
     </div>

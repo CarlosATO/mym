@@ -1,13 +1,24 @@
 'use client'
 
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
+import Link from 'next/link'
 import { Menu } from 'lucide-react'
 import { getActiveCompany, type Company } from '@/app/actions/companies'
 import { cn } from '@/lib/utils'
 import { ModuleSidebar } from './module-sidebar'
 import { resolveSidebarState, type ViewportMode } from './module-sidebar-state'
 import { financialThemeStyle } from './theme-variants'
-import type { BreadcrumbValue, ModuleIdentity, ModuleNavigation, NavigationLocation, SurfaceMode } from './module-shell-types'
+import {
+  buildNavHref,
+  isVisible,
+  matchesActive,
+  type BreadcrumbValue,
+  type ModuleIdentity,
+  type ModuleNavigation,
+  type ModuleNavItem,
+  type NavigationLocation,
+  type SurfaceMode,
+} from './module-shell-types'
 import { usePathname, useSearchParams } from 'next/navigation'
 
 type ModuleShellProps = {
@@ -60,6 +71,7 @@ export function ModuleShell({
   const [temporaryExpanded, setTemporaryExpanded] = useState(false)
   const [mobileOpen, setMobileOpen] = useState(false)
   const [railOpen, setRailOpen] = useState(true)
+  const [openSubPanelId, setOpenSubPanelId] = useState<string | null>(null)
   const isWideViewport = useViewportQuery(WIDE_VIEWPORT_QUERY)
   const isMobileViewport = useViewportQuery(MOBILE_VIEWPORT_QUERY)
   const viewport: ViewportMode = isMobileViewport ? 'mobile' : isWideViewport ? 'wide' : 'medium'
@@ -91,6 +103,7 @@ export function ModuleShell({
       if (viewport === 'mobile') {
         setMobileOpen(value => !value)
       } else {
+        setOpenSubPanelId(null)
         setRailOpen(value => !value)
       }
     }
@@ -99,19 +112,24 @@ export function ModuleShell({
   }, [viewport])
 
   useEffect(() => {
-    if (!temporaryExpanded && !mobileOpen) return
+    if (!temporaryExpanded && !mobileOpen && !openSubPanelId) return
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key !== 'Escape') return
       setTemporaryExpanded(false)
       setMobileOpen(false)
+      setOpenSubPanelId(null)
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [temporaryExpanded, mobileOpen])
+  }, [temporaryExpanded, mobileOpen, openSubPanelId])
 
   const location: NavigationLocation = { pathname, searchParams }
   const resolvedBreadcrumb = typeof breadcrumb === 'function' ? breadcrumb(location) : breadcrumb
   const activeCompany = providedActiveCompany === undefined ? loadedActiveCompany : providedActiveCompany
+  const openSubPanelItem = findVisibleSubPanelItem(navigation, openSubPanelId, permissions)
+  const visibleSubPanelItems = openSubPanelItem ? getVisibleSubItems(openSubPanelItem, permissions) : []
+  const subPanelTitle = openSubPanelItem?.subPanelTitle ?? openSubPanelItem?.label ?? ''
+  const showSubPanel = Boolean(openSubPanelItem) && !hideSidebar && railOpen && viewport !== 'mobile'
 
   // Notifica al AppTopbar persistente (en DashboardLayoutClient) el estado del sidebar.
   useEffect(() => {
@@ -131,7 +149,16 @@ export function ModuleShell({
     setMobileOpen(false)
   }
 
+  function handleSidebarItemClick(item: ModuleNavItem) {
+    if (getVisibleSubItems(item, permissions).length === 0) {
+      setOpenSubPanelId(null)
+      return
+    }
+    setOpenSubPanelId(current => current === item.id ? null : item.id)
+  }
+
   function toggleSidebar() {
+    setOpenSubPanelId(null)
     setRailOpen(value => !value)
     if (viewport === 'wide') {
       window.localStorage.setItem(STORAGE_KEY, String(!collapsed))
@@ -148,6 +175,26 @@ export function ModuleShell({
   }
 
   if (!activeCompany) return <div className="min-h-screen bg-theme-bg" />
+
+  const mainContent = (
+    <main
+      onPointerDownCapture={openSubPanelId ? () => setOpenSubPanelId(null) : undefined}
+      className={cn(
+        'min-w-0 px-4 py-4 md:px-6 md:py-5 transition-all',
+        !hideSidebar && railOpen && 'md:min-h-[calc(100vh-3rem)] md:rounded-tl-2xl md:border-l md:border-t md:border-theme-border/70 md:bg-theme-surface/50'
+      )}
+    >
+      <div className="mb-3 flex min-w-0 items-center gap-2 px-1 text-[11px] text-theme-text-muted">
+        {resolvedBreadcrumb.map((part, index) => <span key={`${part}-${index}`} className={cn(breadcrumbAccessoryId && 'shrink-0 whitespace-nowrap', index === resolvedBreadcrumb.length - 1 ? 'font-semibold text-theme-text' : 'text-theme-text-muted/70')}>{index > 0 && <span className="mr-2 text-theme-border">/</span>}{part}</span>)}
+        {breadcrumbAccessoryId && <div id={breadcrumbAccessoryId} className="ml-auto min-w-0 flex-1" />}
+      </div>
+      {surfaceMode === 'none' ? children : (
+        <section className={cn('overflow-hidden rounded-[18px] border border-theme-border bg-theme-surface shadow-sm', surfaceMode === 'standard' ? 'min-h-[calc(100vh-7.5rem)]' : 'min-h-0')}>
+          {children}
+        </section>
+      )}
+    </main>
+  )
 
   return (
     <div
@@ -170,7 +217,45 @@ export function ModuleShell({
         variant={sidebarVariant}
         onToggle={toggleSidebar}
         onNavigate={closeOverlays}
+        onItemClick={handleSidebarItemClick}
       />}
+
+      {showSubPanel && (
+        <aside
+          id="module-subpanel"
+          aria-label={subPanelTitle ? `Opciones de ${subPanelTitle}` : 'Submenú'}
+          className="hidden md:fixed md:left-[92px] md:top-12 md:z-30 md:flex md:h-[calc(100vh-3rem)] md:w-[216px] md:flex-col md:overflow-hidden md:rounded-2xl md:border md:border-theme-border/70 md:bg-theme-surface md:shadow-md motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-left-1 motion-safe:duration-150"
+        >
+          <div className="shrink-0 px-4 pb-1 pt-4">
+            <p className="truncate text-[13px] font-semibold text-theme-text">
+              {subPanelTitle}
+            </p>
+          </div>
+          <nav aria-label={subPanelTitle || 'Submenú'} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-1">
+            <div className="space-y-0.5">
+              {visibleSubPanelItems.map(subItem => {
+                const subHref = buildNavHref(subItem.target, searchParams)
+                const subActive = matchesActive(location, subItem.active, subItem.target)
+                return (
+                  <Link
+                    key={subItem.id}
+                    href={subHref}
+                    onClick={() => setOpenSubPanelId(null)}
+                    className={cn(
+                      'block rounded-lg px-3 py-2 text-[12px] leading-snug transition-colors',
+                      subActive
+                        ? 'bg-sky-500/12 font-semibold text-sky-700 dark:bg-sky-400/15 dark:text-sky-300'
+                        : 'font-medium text-theme-text-muted hover:bg-theme-text/5 hover:text-theme-text'
+                    )}
+                  >
+                    {subItem.label}
+                  </Link>
+                )
+              })}
+            </div>
+          </nav>
+        </aside>
+      )}
 
       <div className={cn('pt-12 transition-[padding] duration-200', hideSidebar || !railOpen ? 'md:pl-0' : 'md:pl-[92px]')}>
         {!hideSidebar && <div className="flex h-11 items-center gap-3 border-b border-theme-border/70 bg-theme-surface/70 px-4 md:hidden">
@@ -185,20 +270,7 @@ export function ModuleShell({
           </button>
           <span className="text-sm font-semibold text-theme-text">{pageTitle}</span>
         </div>}
-        <main className={cn(
-          'min-w-0 px-4 py-4 md:px-6 md:py-5 transition-all',
-          !hideSidebar && railOpen && 'md:min-h-[calc(100vh-3rem)] md:rounded-tl-2xl md:border-l md:border-t md:border-theme-border/70 md:bg-theme-surface/50'
-        )}>
-          <div className="mb-3 flex min-w-0 items-center gap-2 px-1 text-[11px] text-theme-text-muted">
-            {resolvedBreadcrumb.map((part, index) => <span key={`${part}-${index}`} className={cn(breadcrumbAccessoryId && 'shrink-0 whitespace-nowrap', index === resolvedBreadcrumb.length - 1 ? 'font-semibold text-theme-text' : 'text-theme-text-muted/70')}>{index > 0 && <span className="mr-2 text-theme-border">/</span>}{part}</span>)}
-            {breadcrumbAccessoryId && <div id={breadcrumbAccessoryId} className="ml-auto min-w-0 flex-1" />}
-          </div>
-          {surfaceMode === 'none' ? children : (
-            <section className={cn('overflow-hidden rounded-[18px] border border-theme-border bg-theme-surface shadow-sm', surfaceMode === 'standard' ? 'min-h-[calc(100vh-7.5rem)]' : 'min-h-0')}>
-              {children}
-            </section>
-          )}
-        </main>
+        {mainContent}
       </div>
     </div>
   )
@@ -247,4 +319,20 @@ function readCollapsedPreference(legacyStorageKey = LEGACY_STORAGE_KEY) {
   if (globalValue !== null) return globalValue === 'true' || globalValue === '1'
   const legacyValue = window.localStorage.getItem(legacyStorageKey)
   return legacyValue === 'true' || legacyValue === '1'
+}
+
+function getVisibleSubItems(item: ModuleNavItem, permissions: string[]) {
+  return (item.subItems ?? []).filter(subItem => isVisible(subItem, permissions))
+}
+
+function findVisibleSubPanelItem(navigation: ModuleNavigation, itemId: string | null, permissions: string[]) {
+  if (!itemId) return null
+  const candidates = [
+    ...(navigation.home ? [navigation.home] : []),
+    ...(navigation.primaryAction ? [navigation.primaryAction] : []),
+    ...navigation.groups.flatMap(group => group.items),
+  ]
+  const item = candidates.find(candidate => candidate.id === itemId)
+  if (!item || !isVisible(item, permissions) || getVisibleSubItems(item, permissions).length === 0) return null
+  return item
 }

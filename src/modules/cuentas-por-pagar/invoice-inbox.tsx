@@ -781,8 +781,8 @@ export function InvoiceInbox({
         candidates: list,
         canRegister: false,
         reason: ambiguousSupplier
-          ? 'Una o más obligaciones seleccionadas tienen coincidencia ambigua de RUT en el maestro de proveedores. Revise y unifique el proveedor en Adquisiciones → Proveedores antes de registrar el pago.'
-          : 'Una o más obligaciones seleccionadas no tienen proveedor vinculado en el maestro. Cree o active el proveedor con el mismo RUT en Adquisiciones → Proveedores antes de registrar el pago.',
+          ? 'Una o más obligaciones seleccionadas tienen coincidencia ambigua de RUT en el maestro de proveedores. Revise y unifique el proveedor en Compras → Proveedores antes de registrar el pago.'
+          : 'Una o más obligaciones seleccionadas no tienen proveedor vinculado en el maestro. Cree o active el proveedor con el mismo RUT en Compras → Proveedores antes de registrar el pago.',
       }
     }
     if (supplierIds.size > 1) {

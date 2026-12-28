@@ -36,71 +36,54 @@ function prefix(pathname: string) {
 export const adquisicionesNavigation: ModuleNavigation = {
   groups: [
     {
-      id: 'catalogos',
-      label: 'Catálogos',
-      items: [
-        { id: 'proveedores', label: 'Proveedores', icon: icons.suppliers, target: { href: routes.suppliers }, active: prefix(routes.suppliers) },
-        { id: 'catalogo', label: 'Catálogo', icon: icons.catalog, target: { href: routes.catalog }, active: prefix(routes.catalog) },
-        { id: 'bodegas', label: 'Bodegas', icon: icons.warehouses, target: { href: routes.warehouses }, active: prefix(routes.warehouses) },
-      ],
-    },
-    {
-      id: 'analisis-compras',
-      label: 'Análisis y Compras',
-      items: [
-        { id: 'reposicion', label: 'Análisis de reposición', icon: icons.replenishment, target: { href: routes.replenishment }, active: prefix(routes.replenishment) },
-        { id: 'ordenes-compra', label: 'Órdenes de compra', icon: icons.purchaseOrders, target: { href: routes.purchaseOrders }, active: prefix(routes.purchaseOrders) },
-        { id: 'unidades-compra', label: 'Unidades de compra', icon: icons.purchaseUnits, target: { href: routes.purchaseUnits }, active: prefix(routes.purchaseUnits), visibility: { anyOf: ['adquisiciones.products.view', 'system.admin'] } },
-      ],
-    },
-    {
-      id: 'operacion',
-      label: 'Operación',
+      id: 'compras',
+      label: 'Compras',
       items: [
         {
-          id: 'rendicion-rutas',
-          label: 'Rendición de rutas',
-          icon: icons.routeSettlements,
-          target: { href: routes.routeSettlements },
-          active: prefix(routes.routeSettlements),
-          visibility: { anyOf: ['adquisiciones.route_settlements.view', 'system.admin'] },
-          children: [
+          id: 'ordenes-compra',
+          label: 'Orden de compra',
+          icon: icons.purchaseOrders,
+          target: { href: routes.purchaseOrders },
+          active: prefix(routes.purchaseOrders),
+          subPanelTitle: 'Orden de compra',
+          subItems: [
             {
-              id: 'rendicion-rutas-bandeja',
-              label: 'Bandeja de Rendiciones',
-              target: { pathname: routes.routeSettlements, query: { tab: 'tray' } },
-              active: ({ pathname, searchParams }) => pathname === routes.routeSettlements && (searchParams.get('tab') === null || searchParams.get('tab') === 'tray'),
-              visibility: { anyOf: ['adquisiciones.route_settlements.view', 'system.admin'] },
+              id: 'ordenes-compra-vista-general',
+              label: 'Vista general',
+              target: { href: routes.purchaseOrders },
+              active: ({ pathname, searchParams }) =>
+                pathname === routes.purchaseOrders && !searchParams.get('action'),
             },
             {
-              id: 'rendicion-rutas-cobros-posteriores',
-              label: 'Cobros posteriores',
-              target: { pathname: routes.routeSettlements, query: { tab: 'post-collections' } },
-              active: { pathname: { exact: routes.routeSettlements }, query: { tab: 'post-collections' } },
-              visibility: { anyOf: ['adquisiciones.route_settlements.view', 'system.admin'] },
+              id: 'ordenes-compra-nueva',
+              label: 'Nueva orden de compra',
+              target: { pathname: routes.purchaseOrders, query: { action: 'nueva' } },
+              active: ({ pathname, searchParams }) =>
+                pathname === routes.purchaseOrders && searchParams.get('action') === 'nueva',
             },
-             {
-               id: 'rendicion-rutas-cierre-fondos',
-              label: 'Cierre de Fondos',
-              target: { pathname: routes.routeSettlements, query: { tab: 'fund-closures' } },
-              active: { pathname: { exact: routes.routeSettlements }, query: { tab: 'fund-closures' } },
-               visibility: { anyOf: ['adquisiciones.route_settlements.view', 'system.admin'] },
-             },
-             {
-                id: 'rendicion-rutas-depositos',
-                label: 'Depósitos',
-                target: { pathname: routes.routeSettlements, query: { tab: 'deposits' } },
-                active: { pathname: { exact: routes.routeSettlements }, query: { tab: 'deposits' } },
-                visibility: { anyOf: ['adquisiciones.route_settlements.view', 'system.admin'] },
-              },
-              {
-                id: 'rendicion-rutas-cheques',
-               label: 'Cheques',
-               target: { pathname: routes.routeSettlements, query: { tab: 'checks' } },
-               active: { pathname: { exact: routes.routeSettlements }, query: { tab: 'checks' } },
-               visibility: { anyOf: ['adquisiciones.route_settlements.view', 'system.admin'] },
-             },
-           ],
+            {
+              id: 'ordenes-compra-desde-archivo',
+              label: 'Crear desde Archivo',
+              target: { pathname: routes.purchaseOrders, query: { action: 'desde_archivo' } },
+              active: ({ pathname, searchParams }) =>
+                pathname === routes.purchaseOrders && searchParams.get('action') === 'desde_archivo',
+            },
+          ],
+        },
+        {
+          id: 'reposicion',
+          label: 'Análisis de reposición',
+          icon: icons.replenishment,
+          target: { href: routes.replenishment },
+          active: prefix(routes.replenishment),
+        },
+        {
+          id: 'unidades-compra',
+          label: 'Unidad de compra',
+          icon: icons.purchaseUnits,
+          target: { href: routes.purchaseUnits },
+          active: prefix(routes.purchaseUnits),
+          visibility: { anyOf: ['adquisiciones.products.view', 'system.admin'] },
         },
       ],
     },
@@ -108,13 +91,13 @@ export const adquisicionesNavigation: ModuleNavigation = {
 }
 
 export function getAdquisicionesBreadcrumb({ pathname }: NavigationLocation) {
-  if (pathname === routes.home) return ['Adquisiciones']
-  if (pathname.startsWith(routes.suppliers)) return ['Adquisiciones', 'Catálogos', 'Proveedores']
-  if (pathname.startsWith(routes.catalog)) return ['Adquisiciones', 'Catálogos', 'Catálogo']
-  if (pathname.startsWith(routes.warehouses)) return ['Adquisiciones', 'Catálogos', 'Bodegas']
-  if (pathname.startsWith(routes.replenishment)) return ['Adquisiciones', 'Análisis y Compras', 'Análisis de reposición']
-  if (pathname.startsWith(routes.purchaseOrders)) return ['Adquisiciones', 'Análisis y Compras', 'Órdenes de compra']
-  if (pathname.startsWith(routes.purchaseUnits)) return ['Adquisiciones', 'Análisis y Compras', 'Unidades de compra']
-  if (pathname.startsWith(routes.routeSettlements)) return ['Adquisiciones', 'Operación', 'Rendición de rutas']
-  return ['Adquisiciones']
+  if (pathname === routes.home) return ['Compras']
+  if (pathname.startsWith(routes.suppliers)) return ['Compras', 'Catálogos', 'Proveedores']
+  if (pathname.startsWith(routes.catalog)) return ['Compras', 'Catálogos', 'Catálogo']
+  if (pathname.startsWith(routes.warehouses)) return ['Compras', 'Catálogos', 'Bodegas']
+  if (pathname.startsWith(routes.replenishment)) return ['Compras', 'Análisis y Compras', 'Análisis de reposición']
+  if (pathname.startsWith(routes.purchaseOrders)) return ['Compras', 'Análisis y Compras', 'Órdenes de compra']
+  if (pathname.startsWith(routes.purchaseUnits)) return ['Compras', 'Análisis y Compras', 'Unidades de compra']
+  if (pathname.startsWith(routes.routeSettlements)) return ['Compras', 'Operación', 'Rendición de rutas']
+  return ['Compras']
 }

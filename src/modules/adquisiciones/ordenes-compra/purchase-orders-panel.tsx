@@ -1,7 +1,8 @@
 'use client'
 
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { ArrowLeft, Search, Plus, Filter, X, Eye, Edit, Download, FileSpreadsheet, FileDown, Ban, PackageOpen, XCircle, CheckCircle2, BarChart3, RefreshCw, Loader2, ClipboardCheck, Send, Lock, Settings2 } from 'lucide-react'
+import { useRouter } from 'next/navigation'
+import { ArrowLeft, Search, Plus, Filter, X, Eye, Edit, Download, FileSpreadsheet, FileDown, Ban, PackageOpen, XCircle, CheckCircle2, RefreshCw, Loader2, ClipboardCheck, Send, Lock, Settings2 } from 'lucide-react'
 import { AuthorizedPersonnelCombobox } from '@/components/ui/authorized-personnel-combobox'
 import {
   getPurchaseOrders, getPurchaseOrderIndicators, getPurchaseOrderDetail, createPurchaseOrder, updateDraftPurchaseOrder,
@@ -199,7 +200,18 @@ const inputClass = "w-full h-8.5 rounded-lg border border-[#D1C7BD] bg-white px-
 const selectClass = "w-full h-8.5 rounded-lg border border-[#D1C7BD] bg-white px-3 text-xs text-[#322D29] focus:outline-none focus:ring-2 focus:ring-[#72383D]/20 focus:border-[#72383D] shadow-xs appearance-none transition-colors"
 const textareaClass = "w-full rounded-lg border border-[#D1C7BD] bg-white px-3 py-2 text-xs text-[#322D29] placeholder:text-[#AC9C8D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/20 focus:border-[#72383D] shadow-xs resize-none transition-colors"
 
-export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, prepareReplenishment = false }: { initialOpenPoId?: string | null, onInitialOpenConsumed?: () => void, prepareReplenishment?: boolean }) {
+export function PurchaseOrdersPanel({
+  initialOpenPoId,
+  onInitialOpenConsumed,
+  prepareReplenishment = false,
+  initialAction = null,
+}: {
+  initialOpenPoId?: string | null
+  onInitialOpenConsumed?: () => void
+  prepareReplenishment?: boolean
+  initialAction?: 'nueva' | 'desde_archivo' | null
+}) {
+  const router = useRouter()
   const handleSelectInputContent = (e: React.FocusEvent<HTMLInputElement> | React.MouseEvent<HTMLInputElement>) => {
     e.currentTarget.select()
   }
@@ -918,6 +930,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
   }, [selectedPo?.id, editId, data.length, load]);
 
   const consumedOpenPoIdRef = useRef<string | null>(null);
+  const consumedInitialActionRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (initialOpenPoId && initialOpenPoId !== consumedOpenPoIdRef.current && initialOpenPoId !== editId) {
@@ -927,6 +940,27 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
       });
     }
   }, [initialOpenPoId, editId, openPOById, onInitialOpenConsumed]);
+
+  /* eslint-disable react-hooks/set-state-in-effect -- query action navigation maps URL to existing panel view */
+  useEffect(() => {
+    if (!initialAction) {
+      consumedInitialActionRef.current = null
+      return
+    }
+    if (consumedInitialActionRef.current === initialAction) return
+    consumedInitialActionRef.current = initialAction
+
+    if (initialAction === 'nueva') {
+      resetForm()
+      setView('form')
+    } else {
+      setView('list')
+      window.setTimeout(() => excelImportInputRef.current?.click(), 0)
+    }
+
+    router.replace('/dashboard/adquisiciones/ordenes-compra', { scroll: false })
+  }, [initialAction, resetForm, router]);
+  /* eslint-enable react-hooks/set-state-in-effect */
 
   useEffect(() => {
     Promise.all([
@@ -1339,6 +1373,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
     isSubmitting
   ])
 
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- resetForm is stable in behavior; consumed-action ref guards re-execution
   function resetForm() {
     setManualOrderMode('commercial')
     setIsExcelPreparation(false)
@@ -2724,7 +2759,7 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
                   <ArrowLeft className="w-5 h-5" />
                 </button>
                 <div className="min-w-0">
-                  <p className="text-[9px] font-semibold uppercase tracking-[0.18em] text-[#AC9C8D]">Adquisiciones</p>
+                  <p className="text-[9px] font-semibold uppercase tracking-[0.18em] text-[#AC9C8D]">Compras</p>
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <h2 className="truncate text-base font-bold uppercase tracking-wide text-[#EFE9E1]">
                       {editId ? (editingPoCorrelative ? `Editar orden de compra · ${editingPoCorrelative}` : 'Editar orden de compra') : 'Nueva orden de compra'}
@@ -3626,19 +3661,6 @@ export function PurchaseOrdersPanel({ initialOpenPoId, onInitialOpenConsumed, pr
                 </button>
                 <button type="button" onClick={resetWidths} className="hidden h-8 rounded-md border border-[#D1C7BD] bg-[#EFE9E1] px-2.5 text-[11px] font-semibold text-[#6D625B] transition-all hover:bg-[#D1C7BD]/40 hover:text-[#322D29] lg:inline-flex lg:items-center">
                   Restablecer anchos
-                </button>
-
-                <button onClick={() => setView('analysis')} className="flex h-8 items-center justify-center gap-1.5 rounded-md border border-[#72383D]/35 px-2.5 text-xs font-semibold text-[#72383D] transition-all hover:bg-[#72383D]/10">
-                  <BarChart3 className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Análisis de reposición</span>
-                </button>
-                <button type="button" onClick={() => excelImportInputRef.current?.click()} className="flex h-8 items-center justify-center gap-1.5 rounded-md border border-[#72383D]/35 px-2.5 text-xs font-semibold text-[#72383D] transition-all hover:bg-[#72383D]/10">
-                  <FileSpreadsheet className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Crear OC desde archivo</span>
-                </button>
-                <button onClick={() => { resetForm(); setView('form') }} className="ml-auto flex h-8 items-center justify-center gap-1.5 rounded-md bg-[#72383D] px-3 text-xs font-bold text-[#EFE9E1] transition-all hover:bg-[#5D2E32] md:ml-0">
-                  <Plus className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Crear OC</span>
                 </button>
               </div>
             </div>

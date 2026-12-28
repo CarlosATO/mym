@@ -133,7 +133,7 @@ const MODULE_META: Record<
   }
 > = {
   adquisiciones: {
-    title: 'Adquisiciones',
+    title: 'Compras',
     description: 'Órdenes de compra, análisis de reposición, proveedores y rendición de rutas',
     iconName: 'ShoppingCart',
     accent: 'amber',
@@ -298,10 +298,13 @@ export function PortalHomeClient({
     const baseModuleShortcuts: PortalShortcutItem[] = operationalModules
       .map((mod) => {
         const meta = MODULE_META[mod.code]
-        const route =
+        const rawRoute =
           typeof mod.route === 'string' && mod.route.trim().length > 0
             ? mod.route.trim()
             : ''
+        const route = mod.code === 'comercial' && rawRoute === '/dashboard/comercial'
+          ? '/dashboard/comercial/clientes'
+          : rawRoute
         return {
           id: `module:${mod.code}`,
           title: meta?.title ?? mod.name,
@@ -323,7 +326,7 @@ export function PortalHomeClient({
         id: 'module:proveedores',
         title: 'Proveedores',
         description:
-          'Inteligencia comercial, crecimiento territorial, compras, stock y ranking por producto',
+          'Gestión comercial, crecimiento territorial, compras, stock y ranking por producto',
         href: '/dashboard/proveedores',
         category: 'modulo' as const,
         moduleCode: 'proveedores',

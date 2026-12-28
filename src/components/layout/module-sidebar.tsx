@@ -1,7 +1,8 @@
 'use client'
 
+import { useState } from 'react'
 import Link from 'next/link'
-import { PanelLeftClose, PanelLeftOpen } from 'lucide-react'
+import { ChevronDown, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
 import { usePathname, useSearchParams } from 'next/navigation'
 import { cn } from '@/lib/utils'
 import {
@@ -24,6 +25,7 @@ type ModuleSidebarProps = {
   variant: 'default' | 'financial'
   onToggle: () => void
   onNavigate: () => void
+  onItemClick?: (item: ModuleNavItem) => void
 }
 
 function cleanShortLabel(label: string): string {
@@ -42,6 +44,7 @@ export function ModuleSidebar({
   variant,
   onToggle,
   onNavigate,
+  onItemClick,
 }: ModuleSidebarProps) {
   const pathname = usePathname()
   const searchParams = useSearchParams()
@@ -103,6 +106,7 @@ export function ModuleSidebar({
             permissions={permissions}
             variant={variant}
             onNavigate={onNavigate}
+            onItemClick={onItemClick}
           />
         )}
 
@@ -124,6 +128,7 @@ export function ModuleSidebar({
                 permissions={permissions}
                 variant={variant}
                 onNavigate={onNavigate}
+                onItemClick={onItemClick}
               />
             ))}
           </div>
@@ -156,6 +161,7 @@ function SidebarItem({
   permissions,
   variant,
   onNavigate,
+  onItemClick,
   depth = 0,
 }: {
   item: ModuleNavItem
@@ -165,8 +171,12 @@ function SidebarItem({
   permissions: string[]
   variant: 'default' | 'financial'
   onNavigate: () => void
+  onItemClick?: (item: ModuleNavItem) => void
   depth?: number
 }) {
+  const [mobileSubItemsOpen, setMobileSubItemsOpen] = useState(false)
+  const visibleSubItems = (item.subItems ?? []).filter(subItem => isVisible(subItem, permissions))
+  const hasSubItems = visibleSubItems.length > 0
   const children = (item.children ?? []).filter(child => isVisible(child, permissions))
   const childBranchActive = children.some(child => isBranchActive(child, location))
   // A parent remains visible as context, but only the selected child receives
@@ -217,6 +227,15 @@ function SidebarItem({
       >
         {displayLabel}
       </span>
+      {hasSubItems && (
+        <ChevronDown
+          className={cn(
+            'ml-auto h-3.5 w-3.5 shrink-0 transition-transform duration-150 motion-reduce:transition-none',
+            mobileSubItemsOpen && 'rotate-180'
+          )}
+          aria-hidden="true"
+        />
+      )}
     </div>
   ) : (
     <div className="flex w-full flex-col items-center justify-center py-1 text-center">
@@ -255,6 +274,48 @@ function SidebarItem({
     item.disabled && 'cursor-not-allowed opacity-45'
   )
 
+  if (mobileOpen && hasSubItems && depth === 0) {
+    return (
+      <div className="space-y-1">
+        <button
+          type="button"
+          onClick={() => setMobileSubItemsOpen(value => !value)}
+          aria-expanded={mobileSubItemsOpen}
+          aria-controls={`mobile-subitems-${item.id}`}
+          className={className}
+        >
+          {itemContent}
+        </button>
+        {mobileSubItemsOpen && (
+          <div
+            id={`mobile-subitems-${item.id}`}
+            className="ml-4 space-y-0.5 border-l border-theme-border/60 pb-1 pl-2"
+          >
+            {visibleSubItems.map(subItem => {
+              const subHref = buildNavHref(subItem.target, location.searchParams)
+              const subActive = matchesActive(location, subItem.active, subItem.target)
+              return (
+                <Link
+                  key={subItem.id}
+                  href={subHref}
+                  onClick={onNavigate}
+                  className={cn(
+                    'block rounded-lg px-2 py-1.5 text-[11px] transition-colors',
+                    subActive
+                      ? 'bg-sky-500/15 font-bold text-sky-700 dark:text-sky-300'
+                      : 'font-medium text-theme-text-muted hover:bg-theme-text/6 hover:text-theme-text'
+                  )}
+                >
+                  {subItem.label}
+                </Link>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    )
+  }
+
   if (item.disabled) {
     return (
       <div
@@ -273,7 +334,10 @@ function SidebarItem({
         href={href}
         title={collapsed ? item.label : undefined}
         aria-label={collapsed ? item.label : undefined}
-        onClick={onNavigate}
+        onClick={() => {
+          onNavigate()
+          if (!mobileOpen) onItemClick?.(item)
+        }}
         className={className}
       >
         {itemContent}

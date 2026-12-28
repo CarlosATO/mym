@@ -41,6 +41,8 @@ export type ModuleNavItem = {
   visibility?: VisibilityRule
   disabled?: boolean
   children?: ModuleNavItem[]
+  subItems?: ModuleNavItem[]
+  subPanelTitle?: string
 }
 
 export type ModuleNavGroup = {

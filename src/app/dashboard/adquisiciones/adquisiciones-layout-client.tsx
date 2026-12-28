@@ -17,12 +17,12 @@ export function AdquisicionesLayoutClient({ children, profile, permissions, acti
   return (
     <Suspense fallback={null}>
       <ModuleShell
-        identity={{ id: 'adquisiciones', label: 'Adquisiciones', subtitle: 'Compras y Abastecimiento', icon: ShoppingCart }}
+        identity={{ id: 'adquisiciones', label: 'Compras', subtitle: 'Compras y Abastecimiento', icon: ShoppingCart }}
         navigation={adquisicionesNavigation}
         profile={profile}
         activeCompany={activeCompany}
         permissions={permissions}
-        pageTitle="Adquisiciones"
+        pageTitle="Compras"
         breadcrumb={getAdquisicionesBreadcrumb}
         surfaceMode="none"
         showPortalLink

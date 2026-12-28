@@ -57,7 +57,7 @@ export const ROUTE_NAMES: { prefix: string; name: string }[] = [
 export const TOPBAR_MODULES: TopbarNavModule[] = [
   {
     id: 'adquisiciones',
-    label: 'Adquisiciones',
+    label: 'Compras',
     href: '/dashboard/adquisiciones/ordenes-compra',
     permission: 'module.adquisiciones.view',
     matchPrefixes: ['/dashboard/adquisiciones'],
@@ -72,7 +72,7 @@ export const TOPBAR_MODULES: TopbarNavModule[] = [
   {
     id: 'comercial',
     label: 'Clientes / Ventas',
-    href: '/dashboard/comercial',
+    href: '/dashboard/comercial/clientes',
     permission: 'module.comercial.view',
     matchPrefixes: ['/dashboard/comercial'],
   },

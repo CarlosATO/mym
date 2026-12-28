@@ -414,7 +414,7 @@ export function PurchasesStockPanel({
   const statusText = !canViewSales
     ? 'Se requieren permisos comerciales para consultar compras y ventas.'
     : !supplierId
-      ? 'Seleccione un proveedor en el selector maestro.'
+      ? null
       : isLoading
         ? 'Cargando evolución de compras, ventas y quiebres…'
         : activeError
