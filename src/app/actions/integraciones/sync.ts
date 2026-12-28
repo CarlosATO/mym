@@ -32,6 +32,58 @@ async function requireSuperUsuario() {
   return { userId: user.id }
 }
 
+async function getAuthenticatedCompanyContext() {
+  const supabase = await createServerClient()
+  const { data: { user }, error: authError } = await supabase.auth.getUser()
+  if (authError || !user) return null
+
+  const companyId = await getActiveCompanyId(user)
+  if (!companyId) return null
+
+  const admin = createAdminClient()
+  const [{ data: access, error: accessError }, { data: company, error: companyError }] = await Promise.all([
+    admin
+      .schema('core')
+      .from('user_company_access')
+      .select('id')
+      .eq('user_id', user.id)
+      .eq('company_id', companyId)
+      .eq('is_active', true)
+      .maybeSingle(),
+    admin
+      .schema('core')
+      .from('companies')
+      .select('id')
+      .eq('id', companyId)
+      .eq('is_active', true)
+      .maybeSingle(),
+  ])
+  if (accessError || companyError || !access || !company) return null
+
+  return { userId: user.id, companyId, supabase }
+}
+
+const SYNC_STATUS_ENTITY_PERMISSIONS: Record<string, string[]> = {
+  'BSALE:products': ['adquisiciones.products.view', 'module.adquisiciones.view'],
+  'BSALE:product_types': ['adquisiciones.suppliers.view', 'module.adquisiciones.view'],
+  'BSALE:clients': ['module.comercial.view'],
+}
+
+async function canReadSyncStatus(
+  supabase: Awaited<ReturnType<typeof createServerClient>>,
+  provider: string,
+  entity: string,
+) {
+  const allowedPermissions = SYNC_STATUS_ENTITY_PERMISSIONS[`${provider.toUpperCase()}:${entity.toLowerCase()}`]
+  if (!allowedPermissions) return false
+
+  for (const permission of allowedPermissions) {
+    const { data, error } = await supabase.rpc('has_permission', { p_permission_code: permission })
+    if (!error && data === true) return true
+  }
+  return false
+}
+
 function isoDate(value: Date) {
   return `${value.getUTCFullYear()}-${String(value.getUTCMonth() + 1).padStart(2, '0')}-${String(value.getUTCDate()).padStart(2, '0')}`
 }
@@ -57,6 +109,7 @@ export async function forceSyncBsaleClients() {
 }
 
 export async function forceSyncBsaleProductTypes() {
+  await requireSuperUsuario()
   const companyId = await getActiveCompanyId()
   if (!companyId) throw new Error('Empresa no activa')
 
@@ -71,6 +124,7 @@ export async function forceSyncBsaleProductTypes() {
 }
 
 export async function forceSyncBsaleProducts() {
+  await requireSuperUsuario()
   const companyId = await getActiveCompanyId()
   if (!companyId) throw new Error('Empresa no activa')
 
@@ -82,6 +136,15 @@ export async function forceSyncBsaleProducts() {
   })
 
   return result
+}
+
+export async function canForceBsaleManualSync(): Promise<boolean> {
+  try {
+    await requireSuperUsuario()
+    return true
+  } catch {
+    return false
+  }
 }
 
 export async function forceSyncBsaleReceptions(params?: { dateFrom?: string; dateTo?: string; allowLargeBackfill?: boolean }) {
@@ -139,9 +202,11 @@ export async function forceSyncBsaleStockKardex(params?: { dateFrom?: string; da
 }
 
 export async function getSyncStatus(provider: string, entity: string) {
-  const companyId = await getActiveCompanyId()
-  if (!companyId) return null
-  return getStatus(companyId, provider, entity)
+  const context = await getAuthenticatedCompanyContext()
+  if (!context) return null
+  const allowed = await canReadSyncStatus(context.supabase, provider, entity)
+  if (!allowed) return null
+  return getStatus(context.companyId, provider, entity)
 }
 
 export async function getRecentSyncRuns(provider: string, entity: string, limit: number = 5) {
@@ -296,8 +361,9 @@ export type LatestBsaleSyncRun = {
 }
 
 export async function getLatestBsaleSyncRun(): Promise<LatestBsaleSyncRun | null> {
-  const companyId = await getActiveCompanyId()
-  if (!companyId) return null
+  const context = await getAuthenticatedCompanyContext()
+  if (!context) return null
+  const { companyId } = context
 
   const admin = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,

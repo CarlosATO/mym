@@ -2,7 +2,7 @@
 
 import { createClient } from '@/lib/supabase/server'
 import { createClient as createSupabaseClient } from '@supabase/supabase-js'
-import { getActiveCompanyId } from '@/app/actions/companies'
+import { requireWmsPermission } from './authorization'
 
 const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!
 
@@ -98,15 +98,13 @@ type StockGroup = {
   cost_balance: number
 }
 
-async function getUserAndCompany() {
-  const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-  if (!user) return { error: 'No autorizado' as const }
-
-  const companyId = await getActiveCompanyId(user)
-  if (!companyId) return { error: 'No se ha seleccionado una empresa activa' as const }
-
-  return { user, companyId, supabase }
+async function getAuthorizedCompany() {
+  try {
+    const authorization = await requireWmsPermission('system.admin')
+    return { companyId: authorization.companyId }
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : 'No autorizado' }
+  }
 }
 
 async function getAvailableStockGroups(companyId: string): Promise<StockGroup[]> {
@@ -148,7 +146,7 @@ async function getAvailableStockGroups(companyId: string): Promise<StockGroup[]>
 }
 
 export async function getTransferStockOptions(): Promise<TransferStockOption[]> {
-  const auth = await getUserAndCompany()
+  const auth = await getAuthorizedCompany()
   if ('error' in auth) return []
 
   const stockGroups = await getAvailableStockGroups(auth.companyId)
@@ -190,7 +188,7 @@ export async function getTransferStockOptions(): Promise<TransferStockOption[]> 
 }
 
 export async function getTransferWarehouses(): Promise<TransferWarehouse[]> {
-  const auth = await getUserAndCompany()
+  const auth = await getAuthorizedCompany()
   if ('error' in auth) return []
 
   const { data } = await adqDb()
@@ -205,7 +203,7 @@ export async function getTransferWarehouses(): Promise<TransferWarehouse[]> {
 }
 
 export async function getTransferDestinations(warehouseId?: string): Promise<TransferDestinationLocation[]> {
-  const auth = await getUserAndCompany()
+  const auth = await getAuthorizedCompany()
   if ('error' in auth) return []
 
   const adq = adqDb()
@@ -261,17 +259,19 @@ export async function createStockTransfer(input: {
   notes?: string | null
   items: CreateStockTransferLineInput[]
 }) {
-  const auth = await getUserAndCompany()
+  const auth = await getAuthorizedCompany()
   if ('error' in auth) return { error: auth.error }
 
   if (!input.from_warehouse_id || !input.to_warehouse_id || !input.to_location_id) return { error: 'Debe seleccionar bodega origen, bodega destino y ubicación destino' }
   if (input.from_warehouse_id === input.to_warehouse_id) return { error: 'El traspaso entre bodegas requiere una bodega destino distinta a la bodega origen' }
   if (!input.items || input.items.length === 0) return { error: 'Debe agregar al menos una línea al traspaso' }
 
-  const { data: { session } } = await auth.supabase.auth.getSession()
+  const supabase = await createClient()
+  const { data: { session } } = await supabase.auth.getSession()
+  if (!session?.access_token) return { error: 'No autorizado' }
   const rpcDb = createSupabaseClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!, {
     db: { schema: 'logistica' },
-    global: { headers: { Authorization: `Bearer ${session?.access_token}` } },
+    global: { headers: { Authorization: `Bearer ${session.access_token}` } },
   })
 
   const payload = {
@@ -303,7 +303,7 @@ export async function createStockTransfer(input: {
 
 export async function getStockTransfers(): Promise<StockTransferSummary[]> {
   if (process.env.NODE_ENV === 'development') console.time('getStockTransfers')
-  const auth = await getUserAndCompany()
+  const auth = await getAuthorizedCompany()
   if ('error' in auth) {
     if (process.env.NODE_ENV === 'development') console.timeEnd('getStockTransfers')
     return []
@@ -362,7 +362,7 @@ export async function getStockTransfers(): Promise<StockTransferSummary[]> {
 
 export async function getStockTransferDetail(transferId: string): Promise<StockTransferDetail | null> {
   if (process.env.NODE_ENV === 'development') console.time('getStockTransferDetail')
-  const auth = await getUserAndCompany()
+  const auth = await getAuthorizedCompany()
   if ('error' in auth || !transferId) {
     if (process.env.NODE_ENV === 'development') console.timeEnd('getStockTransferDetail')
     return null

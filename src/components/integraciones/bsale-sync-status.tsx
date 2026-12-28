@@ -1,13 +1,28 @@
 'use client'
 
 import { useState, useEffect } from 'react'
-import { forceSyncBsaleProducts, forceSyncBsaleProductTypes, getSyncStatus } from '@/app/actions/integraciones/sync'
+import { canForceBsaleManualSync, forceSyncBsaleProducts, forceSyncBsaleProductTypes, getSyncStatus } from '@/app/actions/integraciones/sync'
 import { RefreshCw, CheckCircle2, AlertCircle, Clock } from 'lucide-react'
+
+function useCanForceManualSync() {
+  const [canForceSync, setCanForceSync] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    canForceBsaleManualSync()
+      .then((allowed) => { if (active) setCanForceSync(allowed) })
+      .catch(() => { if (active) setCanForceSync(false) })
+    return () => { active = false }
+  }, [])
+
+  return canForceSync
+}
 
 export function CatalogBsaleSyncStatus() {
   const [status, setStatus] = useState<any>(null)
   const [loading, setLoading] = useState(true)
   const [syncing, setSyncing] = useState(false)
+  const canForceSync = useCanForceManualSync()
 
   const loadStatus = async () => {
     const res = await getSyncStatus('BSALE', 'products')
@@ -74,14 +89,16 @@ export function CatalogBsaleSyncStatus() {
         <span className="text-xs text-theme-text">Cada {status?.config?.frequency_minutes || 60} min</span>
       </div>
 
-      <button 
-        onClick={handleForceSync}
-        disabled={isRunning}
-        className="ml-auto px-3 py-1.5 bg-theme-text/5 hover:bg-theme-text/10 border border-theme-border rounded-lg text-xs font-semibold text-theme-text transition-colors disabled:opacity-50 flex items-center gap-1.5"
-      >
-        <RefreshCw className={`w-3 h-3 ${isRunning ? 'animate-spin' : ''}`} />
-        <span className="hidden sm:inline">Forzar sync</span>
-      </button>
+      {canForceSync && (
+        <button
+          onClick={handleForceSync}
+          disabled={isRunning}
+          className="ml-auto px-3 py-1.5 bg-theme-text/5 hover:bg-theme-text/10 border border-theme-border rounded-lg text-xs font-semibold text-theme-text transition-colors disabled:opacity-50 flex items-center gap-1.5"
+        >
+          <RefreshCw className={`w-3 h-3 ${isRunning ? 'animate-spin' : ''}`} />
+          <span className="hidden sm:inline">Forzar sync</span>
+        </button>
+      )}
     </div>
   )
 }
@@ -90,6 +107,7 @@ export function PseudoSupplierBsaleSyncStatus() {
   const [status, setStatus] = useState<any>(null)
   const [loading, setLoading] = useState(true)
   const [syncing, setSyncing] = useState(false)
+  const canForceSync = useCanForceManualSync()
 
   const loadStatus = async () => {
     const res = await getSyncStatus('BSALE', 'product_types')
@@ -155,14 +173,16 @@ export function PseudoSupplierBsaleSyncStatus() {
         <span className="text-xs text-theme-text">Cada {status?.config?.frequency_minutes ? Math.round(status.config.frequency_minutes / 60) : 12} horas</span>
       </div>
 
-      <button 
-        onClick={handleForceSync}
-        disabled={isRunning}
-        className="ml-auto px-3 py-1.5 bg-theme-text/5 hover:bg-theme-text/10 border border-theme-border rounded-lg text-xs font-semibold text-theme-text transition-colors disabled:opacity-50 flex items-center gap-1.5"
-      >
-        <RefreshCw className={`w-3 h-3 ${isRunning ? 'animate-spin' : ''}`} />
-        <span className="hidden sm:inline">Forzar sync</span>
-      </button>
+      {canForceSync && (
+        <button
+          onClick={handleForceSync}
+          disabled={isRunning}
+          className="ml-auto px-3 py-1.5 bg-theme-text/5 hover:bg-theme-text/10 border border-theme-border rounded-lg text-xs font-semibold text-theme-text transition-colors disabled:opacity-50 flex items-center gap-1.5"
+        >
+          <RefreshCw className={`w-3 h-3 ${isRunning ? 'animate-spin' : ''}`} />
+          <span className="hidden sm:inline">Forzar sync</span>
+        </button>
+      )}
     </div>
   )
 }
