@@ -1,6 +1,6 @@
 'use server'
 
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { revalidatePath } from 'next/cache'
 import { createClient as createSupabaseClient } from '@supabase/supabase-js'
 import { getActiveCompanyId } from '@/app/actions/companies'
@@ -20,7 +20,6 @@ import {
   type DirectExpenseInvoiceRow,
 } from '@/modules/cuentas-por-pagar/direct-expense-utils'
 import type {
-  CreateServiceInvoiceResult,
   GetInvoicePaymentsResult,
   InvoiceDetail,
   InvoiceInboxSummary,
@@ -37,18 +36,14 @@ import type {
   ReverseInvoicePaymentResult,
   SaveInvoiceValidationInput,
   SaveInvoiceValidationResult,
-  ServiceDeliveryStatus,
-  ServiceInvoiceRow,
   ServiceSupplierOption,
 } from '@/modules/cuentas-por-pagar/types'
 import {
   classifyThrownPaymentError,
-  executeEnableHistoricalPreBodegaInvoice,
   executeRegisterInvoicePayment,
   executeReopenInvoiceValidation,
   executeReverseInvoicePayment,
   fetchInvoicePayments,
-  type EnableHistoricalPreBodegaResult,
 } from '@/modules/cuentas-por-pagar/payment-service'
 import {
   executeConfirmInvoiceFromPanel,
@@ -63,7 +58,6 @@ import {
 import {
   ALLOWED_SERVICE_ATTACHMENT_MIME_TYPES,
   MAX_SERVICE_ATTACHMENT_BYTES,
-  normalizeNumericFolio,
   validateQuickSupplierDraft,
 } from '@/modules/cuentas-por-pagar/service-rules'
 import { inboxDocumentMimeType } from '@/modules/cuentas-por-pagar/document-security'
@@ -94,7 +88,6 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const CIVIL_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 const RECEIPT_DOCUMENT_BUCKET = 'recepciones'
 const SERVICE_DOCUMENT_BUCKET = 'cuentas-por-pagar'
-const ALLOWED_DOCUMENT_BUCKETS = new Set([RECEIPT_DOCUMENT_BUCKET, SERVICE_DOCUMENT_BUCKET])
 const ALLOWED_MIME_TYPES = new Set(['application/pdf', 'image/jpeg', 'image/png', 'image/webp'])
 const MIME_TO_EXTENSION: Record<string, string> = {
   'application/pdf': 'pdf',
@@ -303,37 +296,6 @@ export async function incorporateReceiptInvoices(ids: string[]): Promise<{ count
   return { count: Number(data) }
 }
 
-export async function enableHistoricalPreBodegaInvoice(
-  bsaleDocumentId: number,
-): Promise<EnableHistoricalPreBodegaResult> {
-  if (!Number.isInteger(bsaleDocumentId) || bsaleDocumentId <= 0) {
-    return {
-      ok: false,
-      code: 'VALIDATION_ERROR',
-      error: 'Identificador de documento Bsale inválido.',
-    }
-  }
-
-  try {
-    const db = await authorizedClient()
-    const result = await executeEnableHistoricalPreBodegaInvoice(db, bsaleDocumentId)
-    if (result.ok) {
-      revalidatePath('/dashboard/cuentas-por-pagar')
-    }
-    return result
-  } catch (error) {
-    const classified = classifyThrownPaymentError(
-      error,
-      'No se pudo habilitar la factura histórica pre-Bodega.',
-    )
-    return {
-      ok: false,
-      code: classified.code,
-      error: classified.error,
-    }
-  }
-}
-
 export async function getInvoiceValidationDetail(
   invoiceId: string,
 ): Promise<{ ok: true; data: InvoiceDetail } | { ok: false; error: string }> {
@@ -416,152 +378,6 @@ export async function saveInvoiceValidation(
   }
 }
 
-export async function getCxpReceiptDocumentSignedUrl(
-  invoiceId: string,
-  documentId: string,
-): Promise<ReceiptDocumentSignedLink | { error: string }> {
-  if (!isUuid(invoiceId) || !isUuid(documentId)) {
-    return { error: 'Identificador de factura o documento inválido.' }
-  }
-
-  try {
-    const db = await authorizedClient()
-    const { data, error } = await db.rpc('cxp_receipt_document_for_invoice', {
-      p_invoice_id: invoiceId,
-      p_document_id: documentId,
-    })
-
-    if (error) {
-      return { error: extractSafeRpcError(error, 'No se pudo validar el respaldo adjunto.') }
-    }
-
-    const doc = (Array.isArray(data) ? data[0] : data) as {
-      id: string
-      document_number: string | null
-      storage_bucket: string | null
-      storage_path: string | null
-      file_name: string | null
-      mime_type: string | null
-    } | undefined
-
-    if (!doc) return { error: 'Documento no encontrado o no vinculado a esta factura.' }
-    if (!doc.storage_path) return { error: 'Este respaldo no tiene un archivo adjunto disponible.' }
-    const bucket = doc.storage_bucket || RECEIPT_DOCUMENT_BUCKET
-    if (!ALLOWED_DOCUMENT_BUCKETS.has(bucket)) {
-      return { error: 'El respaldo no pertenece al almacenamiento autorizado.' }
-    }
-
-    const expectedPrefix = `${CAYLO}/`
-    if (
-      !doc.storage_path.startsWith(expectedPrefix) ||
-      doc.storage_path.includes('..') ||
-      doc.storage_path.includes('//')
-    ) {
-      return { error: 'Ruta de almacenamiento inválida.' }
-    }
-
-    const mimeType = doc.mime_type || inferMimeType(doc.file_name, doc.storage_path)
-    if (!mimeType || !ALLOWED_MIME_TYPES.has(mimeType)) {
-      return { error: 'Tipo de archivo no permitido para previsualización.' }
-    }
-
-    const storage = storageAdminClient().storage.from(bucket)
-    const expiresIn = 300
-    const [{ data: signedData, error: signedError }, { data: downloadData, error: downloadError }] = await Promise.all([
-      storage.createSignedUrl(doc.storage_path, expiresIn),
-      storage.createSignedUrl(doc.storage_path, expiresIn, { download: doc.file_name || true }),
-    ])
-
-    if (signedError || downloadError || !signedData?.signedUrl || !downloadData?.signedUrl) {
-      return { error: 'No se pudo generar el enlace temporal del documento.' }
-    }
-
-    return {
-      signedUrl: signedData.signedUrl,
-      downloadUrl: downloadData.signedUrl,
-      fileName: doc.file_name || `factura-${doc.id}`,
-      mimeType,
-      expiresIn,
-    }
-  } catch (error) {
-    return {
-      error: error instanceof Error ? error.message : 'No se pudo obtener el enlace temporal del documento.',
-    }
-  }
-}
-
-type InboxDocumentRecord = {
-  id: string
-  file_name: string | null
-  mime_type: string | null
-  storage_bucket: string
-  storage_path: string
-}
-
-/** The bulk query returns only one availability flag per invoice. */
-export async function getCxpInboxDocumentStatus(): Promise<Record<string, boolean>> {
-  const db = await authorizedClient()
-  const documents: Record<string, boolean> = {}
-  const pageSize = 1000
-  for (let offset = 0; ; offset += pageSize) {
-    const { data, error } = await db.rpc('cxp_inbox_document_status').range(offset, offset + pageSize - 1)
-    if (error) throw new Error('No se pudieron consultar los respaldos de la bandeja.')
-    const page = (data ?? []) as { candidate_key: string; has_file: boolean }[]
-    for (const doc of page) documents[doc.candidate_key] = doc.has_file
-    if (page.length < pageSize) return documents
-  }
-}
-
-function inboxDocumentTarget(candidateKey: unknown) {
-  if (typeof candidateKey !== 'string') return null
-  const isService = candidateKey.startsWith('service:')
-  const id = isService ? candidateKey.slice('service:'.length) : candidateKey
-  return isUuid(id) ? { p_candidate_id: isService ? null : id, p_service_invoice_id: isService ? id : null } : null
-}
-
-export async function getCxpInboxDocuments(candidateKey: string): Promise<{ documents: InboxDocument[] } | { error: string }> {
-  const target = inboxDocumentTarget(candidateKey)
-  if (!target) return { error: 'Identificador de factura inválido.' }
-  try {
-    const db = await authorizedClient()
-    const { data, error } = await db.rpc('cxp_inbox_documents', target)
-    if (error) return { error: extractSafeRpcError(error, 'No se pudieron consultar los respaldos.') }
-    return { documents: (data ?? []) as InboxDocument[] }
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : 'No se pudieron consultar los respaldos.' }
-  }
-}
-
-export async function getCxpInboxDocumentSignedUrl(
-  candidateKey: string,
-  documentId: string,
-): Promise<ReceiptDocumentSignedLink | { error: string }> {
-  const target = inboxDocumentTarget(candidateKey)
-  if (!target || !isUuid(documentId)) return { error: 'Identificador de respaldo inválido.' }
-
-  try {
-    const db = await authorizedClient()
-    const { data, error } = await db.rpc('cxp_inbox_document_storage', { ...target, p_document_id: documentId })
-    if (error) return { error: extractSafeRpcError(error, 'No se pudo validar el respaldo.') }
-    const doc = ((data ?? []) as InboxDocumentRecord[]).find(item => item.id === documentId)
-    if (!doc) return { error: 'Documento no disponible o no vinculado a esta factura.' }
-    const mimeType = inboxDocumentMimeType(doc, CAYLO)
-    if (!mimeType) return { error: 'Tipo de archivo no permitido.' }
-    const storage = storageAdminClient().storage.from(doc.storage_bucket)
-    const expiresIn = 300
-    const [{ data: preview, error: previewError }, { data: download, error: downloadError }] = await Promise.all([
-      storage.createSignedUrl(doc.storage_path, expiresIn),
-      storage.createSignedUrl(doc.storage_path, expiresIn, { download: doc.file_name || true }),
-    ])
-    if (previewError || downloadError || !preview?.signedUrl || !download?.signedUrl) {
-      return { error: 'No se pudo generar el enlace temporal del documento.' }
-    }
-    return { signedUrl: preview.signedUrl, downloadUrl: download.signedUrl, fileName: doc.file_name || `factura-${doc.id}`, mimeType, expiresIn }
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : 'No se pudo obtener el respaldo.' }
-  }
-}
-
 export async function getServiceSuppliers(): Promise<ServiceSupplierOption[]> {
   const db = await authorizedClient()
   const { data, error } = await db.rpc('cxp_service_suppliers')
@@ -625,137 +441,6 @@ export async function createQuickServiceSupplier(input: {
     return {
       ok: false,
       error: error instanceof Error ? error.message : 'No se pudo crear el proveedor.',
-    }
-  }
-}
-
-export async function getServiceInvoices(): Promise<ServiceInvoiceRow[]> {
-  const db = await authorizedClient()
-  const rows: ServiceInvoiceRow[] = []
-  const pageSize = 1000
-  for (let offset = 0; ; offset += pageSize) {
-    const { data, error } = await db.rpc('cxp_service_invoices').range(offset, offset + pageSize - 1)
-    if (error) throw new Error('No se pudieron cargar las facturas de servicios.')
-    const page = (data ?? []) as ServiceInvoiceRow[]
-    rows.push(...page)
-    if (page.length < pageSize) return rows
-  }
-}
-
-export async function createServiceInvoice(
-  formData: FormData,
-): Promise<{ ok: true; data: CreateServiceInvoiceResult } | { ok: false; error: string }> {
-  const supplierId = String(formData.get('supplierId') ?? '').trim()
-  const rawFolio = String(formData.get('folio') ?? '').trim()
-  const serviceDescription = String(formData.get('serviceDescription') ?? '').trim()
-  const issueDate = String(formData.get('issueDate') ?? '').trim()
-  const dueDate = String(formData.get('dueDate') ?? '').trim()
-  const netAmount = Number(formData.get('netAmount'))
-  const taxAmount = Number(formData.get('taxAmount'))
-  const totalAmount = Number(formData.get('totalAmount'))
-  const serviceDeliveryStatus = String(formData.get('serviceDeliveryStatus') ?? '').trim() as ServiceDeliveryStatus
-  const attachmentEntry = formData.get('attachment')
-  const attachmentFile = attachmentEntry instanceof File && attachmentEntry.size > 0 ? attachmentEntry : null
-
-  if (!isUuid(supplierId)) return { ok: false, error: 'Debe seleccionar un proveedor válido del catálogo.' }
-  const normalizedFolio = normalizeNumericFolio(rawFolio)
-  if (!normalizedFolio) return { ok: false, error: 'El folio debe contener solo dígitos numéricos.' }
-  if (serviceDescription.length < 3) {
-    return { ok: false, error: 'La descripción del servicio es obligatoria (mínimo 3 caracteres).' }
-  }
-  if (!CIVIL_DATE_RE.test(issueDate) || !CIVIL_DATE_RE.test(dueDate)) {
-    return { ok: false, error: 'Las fechas de emisión y vencimiento son obligatorias.' }
-  }
-  if (dueDate < issueDate) {
-    return { ok: false, error: 'La fecha de vencimiento no puede ser anterior a la emisión.' }
-  }
-  if (
-    !Number.isFinite(totalAmount) ||
-    totalAmount <= 0 ||
-    !Number.isFinite(netAmount) ||
-    netAmount < 0 ||
-    !Number.isFinite(taxAmount) ||
-    taxAmount < 0 ||
-    Math.round((netAmount + taxAmount) * 100) !== Math.round(totalAmount * 100)
-  ) {
-    return { ok: false, error: 'Neto, IVA y Total deben ser consistentes y mayores a 0.' }
-  }
-  if (serviceDeliveryStatus !== 'DELIVERED' && serviceDeliveryStatus !== 'PENDING') {
-    return { ok: false, error: 'Estado de prestación inválido.' }
-  }
-  if (!attachmentFile) {
-    return { ok: false, error: 'Debe adjuntar un archivo PDF o imagen de respaldo para registrar la factura de servicio.' }
-  }
-
-  let uploadedPath: string | null = null
-  let attachmentName: string | null = null
-  let attachmentMime: string | null = null
-
-  try {
-    const db = await authorizedClient()
-
-    if (attachmentFile.size > MAX_SERVICE_ATTACHMENT_BYTES) {
-      return { ok: false, error: 'El archivo adjunto supera el límite de 20 MB.' }
-    }
-    const mimeType = attachmentFile.type || inferMimeType(attachmentFile.name, attachmentFile.name)
-    if (!mimeType || !ALLOWED_SERVICE_ATTACHMENT_MIME_TYPES.has(mimeType)) {
-      return { ok: false, error: 'Formato de respaldo no permitido. Use PDF, JPG, PNG o WEBP.' }
-    }
-    const ext = MIME_TO_EXTENSION[mimeType]
-    if (!ext) {
-      return { ok: false, error: 'Extensión de archivo no permitida.' }
-    }
-    uploadedPath = `${CAYLO}/services/${randomUUID()}.${ext}`
-    attachmentName = attachmentFile.name.replace(/[^\w.\-\s()]/g, '_').slice(0, 180) || `factura-servicio.${ext}`
-    attachmentMime = mimeType
-
-    const buffer = Buffer.from(await attachmentFile.arrayBuffer())
-    const { error: uploadError } = await storageAdminClient()
-      .storage.from(SERVICE_DOCUMENT_BUCKET)
-      .upload(uploadedPath, buffer, {
-        contentType: mimeType,
-        upsert: false,
-      })
-
-    if (uploadError) {
-      uploadedPath = null
-      return { ok: false, error: 'No se pudo almacenar el archivo adjunto de la factura.' }
-    }
-
-    const { data, error } = await db.rpc('cxp_create_service_invoice', {
-      p_supplier_id: supplierId,
-      p_document_folio: normalizedFolio,
-      p_service_description: serviceDescription,
-      p_issue_date: issueDate,
-      p_due_date: dueDate,
-      p_net_amount: netAmount,
-      p_tax_amount: taxAmount,
-      p_total_amount: totalAmount,
-      p_service_delivery_status: serviceDeliveryStatus,
-      p_attachment_storage_path: uploadedPath,
-      p_attachment_file_name: attachmentName,
-      p_attachment_mime_type: attachmentMime,
-    })
-
-    if (error || !data) {
-      if (uploadedPath) {
-        await storageAdminClient().storage.from(SERVICE_DOCUMENT_BUCKET).remove([uploadedPath]).catch(() => undefined)
-      }
-      return {
-        ok: false,
-        error: extractSafeRpcError(error ?? {}, 'No se pudo registrar la factura de servicio.'),
-      }
-    }
-
-    revalidatePath('/dashboard/cuentas-por-pagar')
-    return { ok: true, data: data as CreateServiceInvoiceResult }
-  } catch (error) {
-    if (uploadedPath) {
-      await storageAdminClient().storage.from(SERVICE_DOCUMENT_BUCKET).remove([uploadedPath]).catch(() => undefined)
-    }
-    return {
-      ok: false,
-      error: error instanceof Error ? error.message : 'No se pudo registrar la factura de servicio.',
     }
   }
 }
@@ -831,7 +516,8 @@ export async function createDirectExpense(formData: FormData): Promise<
   let attachmentMime: string | null = null
 
   try {
-    const db = await authorizedClient()
+    const supabase = await verifyCxpCayloUserAccess()
+    const db = supabase.schema('public')
 
     if (attachmentFile) {
       if (attachmentFile.size > MAX_SERVICE_ATTACHMENT_BYTES) {
@@ -913,10 +599,7 @@ export async function createDirectExpense(formData: FormData): Promise<
         error ?? {},
         'No se pudo registrar el gasto directo.',
       )
-      if (
-        uploadedPath &&
-        !errorMessage.toLowerCase().includes('identificador de operación')
-      ) {
+      if (uploadedPath) {
         await storageAdminClient()
           .storage.from(SERVICE_DOCUMENT_BUCKET)
           .remove([uploadedPath])
@@ -954,6 +637,12 @@ export async function createDirectExpense(formData: FormData): Promise<
       },
     }
   } catch (error) {
+    if (uploadedPath) {
+      await storageAdminClient()
+        .storage.from(SERVICE_DOCUMENT_BUCKET)
+        .remove([uploadedPath])
+        .catch(() => undefined)
+    }
     return {
       ok: false,
       error:
@@ -1798,121 +1487,6 @@ export async function registerGroupedCxpPayment(formData: FormData): Promise<
   }
 }
 
-export async function upsertCxpPaymentSchedules(input: {
-  bsaleDocumentIds: number[]
-  scheduledPaymentDate: string
-}): Promise<
-  | { ok: true; data: PaymentScheduleInput[] }
-  | { ok: false; error: string }
-> {
-  try {
-    const supabase = await verifyCxpCayloUserAccess()
-    const scheduledDate = String(input?.scheduledPaymentDate ?? '').trim()
-    if (!CIVIL_DATE_RE.test(scheduledDate)) {
-      return {
-        ok: false,
-        error: 'Debe ingresar una fecha programada válida (AAAA-MM-DD).',
-      }
-    }
-
-    const cleanIds = Array.from(
-      new Set(
-        (input?.bsaleDocumentIds ?? []).filter(
-          id => typeof id === 'number' && Number.isSafeInteger(id) && id > 0,
-        ),
-      ),
-    )
-    if (cleanIds.length === 0) {
-      return {
-        ok: false,
-        error: 'Debe seleccionar al menos una factura válida para programar.',
-      }
-    }
-
-    const { data, error } = await supabase
-      .schema('public')
-      .rpc('cxp_upsert_payment_schedules', {
-        p_bsale_document_ids: cleanIds,
-        p_scheduled_payment_date: scheduledDate,
-      })
-
-    if (error) {
-      return {
-        ok: false,
-        error: extractSafeRpcError(
-          error,
-          'No se pudo guardar la programación de pago.',
-        ),
-      }
-    }
-
-    revalidatePath('/dashboard/cuentas-por-pagar')
-    return {
-      ok: true,
-      data: Array.isArray(data) ? (data as PaymentScheduleInput[]) : [],
-    }
-  } catch (error) {
-    return {
-      ok: false,
-      error:
-        error instanceof Error
-          ? error.message
-          : 'No se pudo guardar la programación de pago.',
-    }
-  }
-}
-
-export async function cancelCxpPaymentSchedules(input: {
-  bsaleDocumentIds: number[]
-}): Promise<{ ok: true; cancelledCount: number } | { ok: false; error: string }> {
-  try {
-    const supabase = await verifyCxpCayloUserAccess()
-    const cleanIds = Array.from(
-      new Set(
-        (input?.bsaleDocumentIds ?? []).filter(
-          id => typeof id === 'number' && Number.isSafeInteger(id) && id > 0,
-        ),
-      ),
-    )
-    if (cleanIds.length === 0) {
-      return {
-        ok: false,
-        error: 'Debe seleccionar al menos una factura programada para cancelar.',
-      }
-    }
-
-    const { data, error } = await supabase
-      .schema('public')
-      .rpc('cxp_cancel_payment_schedules', {
-        p_bsale_document_ids: cleanIds,
-      })
-
-    if (error) {
-      return {
-        ok: false,
-        error: extractSafeRpcError(
-          error,
-          'No se pudo cancelar la programación de pago.',
-        ),
-      }
-    }
-
-    revalidatePath('/dashboard/cuentas-por-pagar')
-    return {
-      ok: true,
-      cancelledCount: Array.isArray(data) ? data.length : 0,
-    }
-  } catch (error) {
-    return {
-      ok: false,
-      error:
-        error instanceof Error
-          ? error.message
-          : 'No se pudo cancelar la programación de pago.',
-    }
-  }
-}
-
 async function enrichPaymentHistoriesWithBatchMeta(
   admin: ReturnType<typeof storageAdminClient>,
   histories: Record<string, InvoicePaymentsHistory>,
@@ -2039,7 +1613,51 @@ export async function getCxpPaymentVoucherSignedUrl(
     if (!cleanPath.startsWith(`${CAYLO}/payment-vouchers/`) || cleanPath.includes('..')) {
       return { error: 'Ruta de comprobante no autorizada.' }
     }
-    const { data, error } = await storageAdminClient()
+
+    const admin = storageAdminClient()
+    const voucherColumns =
+      'voucher_storage_bucket, voucher_storage_path, voucher_file_name, voucher_mime_type'
+    const [paymentRes, batchRes] = await Promise.all([
+      admin
+        .schema('cuentas_por_pagar')
+        .from('invoice_payments')
+        .select(voucherColumns)
+        .eq('company_id', CAYLO)
+        .eq('voucher_storage_path', cleanPath)
+        .limit(1),
+      admin
+        .schema('cuentas_por_pagar')
+        .from('payment_batches')
+        .select(voucherColumns)
+        .eq('company_id', CAYLO)
+        .eq('voucher_storage_path', cleanPath)
+        .limit(1),
+    ])
+
+    const voucher = ((paymentRes.data?.[0] ?? batchRes.data?.[0]) ?? null) as {
+      voucher_storage_bucket: string | null
+      voucher_storage_path: string | null
+      voucher_file_name: string | null
+      voucher_mime_type: string | null
+    } | null
+
+    if (!voucher) {
+      return { error: 'El comprobante no está registrado en Cuentas por Pagar.' }
+    }
+    if (
+      voucher.voucher_storage_bucket &&
+      voucher.voucher_storage_bucket !== SERVICE_DOCUMENT_BUCKET
+    ) {
+      return { error: 'El comprobante no pertenece al almacenamiento autorizado.' }
+    }
+
+    const rawMime = voucher.voucher_mime_type?.trim().toLowerCase() || null
+    const mimeType = rawMime || inferMimeType(voucher.voucher_file_name, cleanPath)
+    if (!mimeType || !ALLOWED_MIME_TYPES.has(mimeType)) {
+      return { error: 'Tipo de archivo no permitido para previsualización.' }
+    }
+
+    const { data, error } = await admin
       .storage.from(SERVICE_DOCUMENT_BUCKET)
       .createSignedUrl(cleanPath, 300)
     if (error || !data?.signedUrl) {

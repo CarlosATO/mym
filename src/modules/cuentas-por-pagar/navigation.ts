@@ -1,4 +1,4 @@
-import { FilePlus2, FileText } from 'lucide-react'
+import { FileText } from 'lucide-react'
 import type { ModuleNavigation, NavigationLocation } from '@/components/layout/module-shell-types'
 
 const basePath = '/dashboard/cuentas-por-pagar'
@@ -11,19 +11,28 @@ export const cuentasPorPagarNavigation: ModuleNavigation = {
       label: 'Operación',
       items: [
         {
-          id: 'facturas',
+          id: 'bandeja-facturas',
           label: 'Bandeja de facturas',
           icon: FileText,
           target: { href: basePath },
-          active: ({ pathname }: NavigationLocation) => pathname === basePath,
-        },
-        {
-          id: 'ingreso-servicios',
-          label: 'Ingreso de gastos',
-          icon: FilePlus2,
-          target: { href: servicesPath },
           active: ({ pathname }: NavigationLocation) =>
-            pathname === servicesPath || pathname.startsWith(`${servicesPath}/`),
+            pathname === basePath || pathname.startsWith(`${basePath}/`),
+          subPanelTitle: 'Bandeja de facturas',
+          subItems: [
+            {
+              id: 'bandeja-facturas-inbox',
+              label: 'Bandeja de facturas',
+              target: { href: basePath },
+              active: ({ pathname }: NavigationLocation) => pathname === basePath,
+            },
+            {
+              id: 'ingreso-gastos',
+              label: 'Ingreso de gastos',
+              target: { href: servicesPath },
+              active: ({ pathname }: NavigationLocation) =>
+                pathname === servicesPath || pathname.startsWith(`${servicesPath}/`),
+            },
+          ],
         },
       ],
     },

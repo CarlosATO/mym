@@ -18,7 +18,6 @@ import {
   FilterX,
   FolderOpen,
   Pencil,
-  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -82,7 +81,6 @@ import {
   runWithConcurrency,
   setCachedCxpUiState,
 } from './cxp-cache'
-import { DirectExpenseModal } from './direct-expense-modal'
 import {
   buildBsaleSupplierFilterOptions,
   calculateOverdueDebtPercentage,
@@ -277,7 +275,6 @@ export function InvoiceInbox({
   )
   const [isTriggeringSync, setIsTriggeringSync] = useState(false)
   const [syncActionError, setSyncActionError] = useState<string | null>(null)
-  const [directExpenseOpen, setDirectExpenseOpen] = useState(false)
   const [directEntryOverrides, setDirectEntryOverrides] = useState<
     Record<string, ReconciledInvoiceEntry>
   >({})
@@ -1146,16 +1143,6 @@ export function InvoiceInbox({
 
       <button
         type="button"
-        onClick={() => setDirectExpenseOpen(true)}
-        className="inline-flex h-6 shrink-0 items-center gap-1 rounded bg-sky-600 px-2 text-[11px] font-semibold text-white whitespace-nowrap transition-colors hover:bg-sky-700"
-        title="Registrar un gasto directo sin factura (Pendiente o Pagado)"
-      >
-        <Plus className="h-3 w-3" />
-        <span>Nuevo gasto</span>
-      </button>
-
-      <button
-        type="button"
         onClick={handleTriggerBsaleSync}
         disabled={isTriggeringSync || syncStatus.activeStatus === 'RUNNING'}
         className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-theme-border bg-theme-surface px-2 text-[11px] font-medium text-theme-text whitespace-nowrap transition-colors hover:bg-theme-surface-hover disabled:cursor-not-allowed disabled:opacity-55"
@@ -1279,7 +1266,7 @@ export function InvoiceInbox({
         </div>
 
         {/* Barra de pestañas horizontales y filtros principales (siempre en la misma fila) */}
-        <div className="relative z-30 shrink-0 flex flex-nowrap items-center justify-between gap-1.5 border-b border-theme-border bg-theme-surface-hover/50 px-1.5">
+        <div className="relative z-20 shrink-0 flex flex-nowrap items-center justify-between gap-1.5 border-b border-theme-border bg-theme-surface-hover/50 px-1.5">
           <nav
             aria-label="Vistas de bandeja de Cuentas por Pagar"
             className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
@@ -2924,14 +2911,6 @@ export function InvoiceInbox({
         onSuccess={() => {
           setSelectedKeys([])
           router.refresh()
-        }}
-      />
-
-      <DirectExpenseModal
-        open={directExpenseOpen}
-        onClose={() => setDirectExpenseOpen(false)}
-        onCreated={data => {
-          void refreshDirectExpenseEntry(data.invoiceId)
         }}
       />
 
