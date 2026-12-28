@@ -1,5 +1,5 @@
-import { VistaGeneral } from '@/modules/analisis-comercial/views/vista-general'
+import { redirect } from 'next/navigation'
 
-export default async function AnalisisComercialPage() {
-  return <VistaGeneral />
+export default function AnalisisComercialPage() {
+  redirect('/dashboard/analisis-comercial/cobranza')
 }

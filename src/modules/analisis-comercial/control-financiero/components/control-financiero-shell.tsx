@@ -24,11 +24,6 @@ const viewHeaders = [
     description: 'Entradas, salidas y disponibilidad real.',
   },
   {
-    path: `${basePath}/capital-trabajo`,
-    title: 'Capital de Trabajo',
-    description: 'Seguimiento de recursos y obligaciones operativas.',
-  },
-  {
     path: `${basePath}/libro-remuneraciones`,
     title: 'Libro de Remuneraciones',
     description: 'Preview y carga controlada de remuneraciones en CLP.',

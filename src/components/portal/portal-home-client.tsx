@@ -255,16 +255,6 @@ const DIRECT_SHORTCUTS: PortalShortcutItem[] = [
     iconName: 'Route',
     accent: 'emerald',
   },
-  {
-    id: 'shortcut:control-financiero',
-    title: 'Control financiero',
-    description: 'Resumen financiero, flujo de caja, estado de resultados y cartolas',
-    href: '/dashboard/analisis-comercial/control-financiero',
-    category: 'atajo',
-    moduleCode: 'analisis-comercial',
-    iconName: 'WalletCards',
-    accent: 'violet',
-  },
 ]
 
 export function PortalHomeClient({

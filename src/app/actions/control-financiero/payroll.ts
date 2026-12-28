@@ -13,6 +13,8 @@ type Db = any
 const db = () => createAdminClient().schema('comercial') as Db
 const PAYROLL_PATH = '/dashboard/analisis-comercial/control-financiero/libro-remuneraciones'
 const CASH_FLOW_PATH = '/dashboard/analisis-comercial/control-financiero/flujo-caja'
+const VIEW_PERMISSION = 'analisis_comercial.control_financiero.view'
+const CLASSIFY_PERMISSION = 'analisis_comercial.control_financiero.classify'
 
 export type PayrollImportHistoryItem = {
   id: string
@@ -39,13 +41,29 @@ export type PayrollPreviewResult = {
   }
 } | { ok: false; message: string }
 
+async function requirePermission(supabase: any, permission: string, message: string) {
+  const { data: allowed, error } = await supabase.rpc('has_permission', { p_permission_code: permission })
+  if (!error && allowed === true) return
+  const { data: admin, error: adminError } = await supabase.rpc('has_permission', { p_permission_code: 'system.admin' })
+  if (adminError || admin !== true) throw new Error(message)
+}
+
+async function requirePayrollPermission(
+  supabase: any,
+  write = false,
+  message = 'No tienes permiso para gestionar el Libro de Remuneraciones.',
+) {
+  await requirePermission(supabase, VIEW_PERMISSION, message)
+  if (write) await requirePermission(supabase, CLASSIFY_PERMISSION, message)
+}
+
 async function authenticatedContext(requestedCompanyId?: string) {
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   const companyId = await getActiveCompanyId(user)
   if (!user || !companyId) throw new Error('La sesión o la empresa activa no están disponibles.')
   if (requestedCompanyId && requestedCompanyId !== companyId) throw new Error('La empresa seleccionada no coincide con la empresa activa.')
-  return { user, companyId }
+  return { user, companyId, supabase }
 }
 
 function snapshotRow(row: PayrollParsedRow) {
@@ -136,7 +154,8 @@ function importErrorMessage(message: string) {
 
 export async function previewPayrollFileAction(formData: FormData): Promise<PayrollPreviewResult> {
   try {
-    const { companyId } = await authenticatedContext(String(formData.get('companyId') ?? '') || undefined)
+    const { companyId, supabase } = await authenticatedContext(String(formData.get('companyId') ?? '') || undefined)
+    await requirePayrollPermission(supabase, true)
     const { file, bytes, selectedYear } = await parseUploadedFile(formData)
     const preview = buildPayrollPreview(bytes, { filename: file.name, selectedYear })
     const [hashResult, activeResult, versionsResult] = await Promise.all([
@@ -168,7 +187,8 @@ export async function previewPayrollFileAction(formData: FormData): Promise<Payr
 
 export async function confirmPayrollImportAction(formData: FormData) {
   try {
-    const { user, companyId } = await authenticatedContext(String(formData.get('companyId') ?? '') || undefined)
+    const { user, companyId, supabase } = await authenticatedContext(String(formData.get('companyId') ?? '') || undefined)
+    await requirePayrollPermission(supabase, true)
     const { file, bytes, selectedYear } = await parseUploadedFile(formData)
     if (!selectedYear) return { ok: false as const, message: 'Selecciona el año antes de confirmar.' }
     const preview = buildPayrollPreview(bytes, { filename: file.name, selectedYear })
@@ -215,7 +235,8 @@ export async function confirmPayrollImportAction(formData: FormData) {
 }
 
 export async function getPayrollImportHistory(year?: number): Promise<PayrollImportHistoryItem[]> {
-  const { companyId } = await authenticatedContext()
+  const { companyId, supabase } = await authenticatedContext()
+  await requirePayrollPermission(supabase)
   let query = db().from('financial_payroll_imports').select('id,period_year,period_month,source_filename,imported_at,worker_count,row_count,total_labor_cost,status').eq('company_id', companyId).order('period_year', { ascending: false }).order('period_month', { ascending: false })
   if (year) query = query.eq('period_year', year)
   const { data, error } = await query
@@ -251,16 +272,14 @@ export type PayrollPaymentDraft = {
   }>
 }
 
-async function assertPayrollPermission() {
-  const { data, error } = await (await createClient()).rpc('has_permission', {
-    p_permission_code: 'analisis_comercial.control_financiero.classify',
-  })
-  if (error || data !== true) throw new Error('No tienes permiso para conciliar nómina.')
+async function assertPayrollPermission(supabase: any) {
+  await requirePayrollPermission(supabase, true, 'No tienes permiso para conciliar nómina.')
 }
 
 export async function getFinancialPayrollPaymentDraftAction(bankMovementId: string) {
   try {
-    const { companyId } = await authenticatedContext()
+    const { companyId, supabase } = await authenticatedContext()
+    await requirePayrollPermission(supabase)
     const { data, error } = await db().rpc('get_financial_payroll_payment_draft', {
       p_company_id: companyId,
       p_bank_movement_id: bankMovementId,
@@ -297,8 +316,8 @@ export async function saveFinancialPayrollPaymentDraftAction(input: {
   note?: string
 }) {
   try {
-    const { user, companyId } = await authenticatedContext()
-    await assertPayrollPermission()
+    const { user, companyId, supabase } = await authenticatedContext()
+    await assertPayrollPermission(supabase)
     const allocations = input.allocations.map(item => ({
       allocation_type: item.allocationType,
       worker_rut: item.workerRut?.trim().toUpperCase() || null,
@@ -326,8 +345,8 @@ export async function saveFinancialPayrollPaymentDraftAction(input: {
 
 export async function completeFinancialPayrollPaymentDraftAction(input: { bankMovementId: string }) {
   try {
-    const { user, companyId } = await authenticatedContext()
-    await assertPayrollPermission()
+    const { user, companyId, supabase } = await authenticatedContext()
+    await assertPayrollPermission(supabase)
     const { data, error } = await db().rpc('complete_financial_payroll_payment_batch', {
       p_company_id: companyId,
       p_bank_movement_id: input.bankMovementId,
@@ -350,7 +369,7 @@ export async function reconcileFinancialPayrollPaymentAction(input: {
   note?: string
 }) {
   try {
-    const { user, companyId } = await authenticatedContext()
+    const { user, companyId, supabase } = await authenticatedContext()
     if (!Number.isInteger(input.periodYear) || input.periodYear < 2000 || input.periodYear > 2100) {
       return { ok: false as const, message: 'El año del período no es válido.' }
     }
@@ -371,10 +390,7 @@ export async function reconcileFinancialPayrollPaymentAction(input: {
     if (allocations.some(item => !item.worker_rut || !Number.isSafeInteger(item.amount) || item.amount <= 0)) {
       return { ok: false as const, message: 'Cada asignación debe tener RUT y un monto positivo.' }
     }
-    const { data: permission, error: permissionError } = await (await createClient()).rpc('has_permission', {
-      p_permission_code: 'analisis_comercial.control_financiero.classify',
-    })
-    if (permissionError || permission !== true) return { ok: false as const, message: 'No tienes permiso para conciliar nómina.' }
+    await assertPayrollPermission(supabase)
     const { data, error } = await db().rpc('create_financial_payroll_payment_batch', {
       p_company_id: companyId,
       p_bank_movement_id: input.bankMovementId,
