@@ -123,20 +123,24 @@ export async function verifySalesOrderAuditCommercial(params: {
     const acceptedVersion = asVersion((storedVersion as { version_snapshot?: unknown } | null)?.version_snapshot)
     const baseSnapshot = { cardId: params.cardId, auditId: params.auditId, identity, auditedLines, acceptedVersion }
 
-    try {
-      if (!identity.canonicalToken || !identity.folio || auditedLines.length === 0 || auditedLines.some(line => !Number.isFinite(line.audit_quantity))) {
-        return { data: await persistVerification({ companyId: params.companyId, cardId: params.cardId, auditId: params.auditId, status: 'BLOCKED', currentBsaleNvId: cardRow.current_bsale_nv_id ?? cardRow.bsale_nv_id, canonicalToken: cardRow.canonical_bsale_token, reason: 'AUDIT_COMMERCIAL_IDENTITY_INCOMPLETE', differences: [], snapshot: { ...baseSnapshot, status: 'BLOCKED' }, fingerprint: fingerprint({ ...baseSnapshot, status: 'BLOCKED' }) }), error: null }
-      }
+    if (!identity.canonicalToken || !identity.folio || auditedLines.length === 0 || auditedLines.some(line => !Number.isFinite(line.audit_quantity))) {
+      return { data: await persistVerification({ companyId: params.companyId, cardId: params.cardId, auditId: params.auditId, status: 'BLOCKED', currentBsaleNvId: cardRow.current_bsale_nv_id ?? cardRow.bsale_nv_id, canonicalToken: cardRow.canonical_bsale_token, reason: 'AUDIT_COMMERCIAL_IDENTITY_INCOMPLETE', differences: [], snapshot: { ...baseSnapshot, status: 'BLOCKED' }, fingerprint: fingerprint({ ...baseSnapshot, status: 'BLOCKED' }) }), error: null }
+    }
 
-      const current = await getCurrentVersionOnce(identity)
-      const comparison = compareAuditedCommercialLines(auditedLines as Array<AuditLineRow & { audit_quantity: number }>, current, acceptedVersion)
-      const snapshot = { ...baseSnapshot, currentVersion: current, comparison, status: comparison.status }
-      return { data: await persistVerification({ companyId: params.companyId, cardId: params.cardId, auditId: params.auditId, status: comparison.status, currentBsaleNvId: current.identity.currentBsaleId, canonicalToken: current.identity.canonicalToken, reason: comparison.status === 'READY_TO_INVOICE' ? 'COMMERCIAL_MATCHED' : 'COMMERCIAL_DIFFERENCES_FOUND', differences: comparison.differences, snapshot, fingerprint: fingerprint(snapshot) }), error: null }
+    let current: PreparationCommercialVersion
+    try {
+      current = await getCurrentVersionOnce(identity)
     } catch (error) {
+      // Sólo los errores del proveedor/Bsale se registran como BSale_UNAVAILABLE.
       const reason = error instanceof Error ? error.message : 'No se pudo consultar Bsale.'
       const snapshot = { ...baseSnapshot, status: 'BLOCKED', error: reason }
       return { data: await persistVerification({ companyId: params.companyId, cardId: params.cardId, auditId: params.auditId, status: 'BLOCKED', currentBsaleNvId: cardRow.current_bsale_nv_id ?? cardRow.bsale_nv_id, canonicalToken: cardRow.canonical_bsale_token, reason: 'BSale_UNAVAILABLE', differences: [], snapshot, fingerprint: fingerprint(snapshot) }), error: null }
     }
+
+    const comparison = compareAuditedCommercialLines(auditedLines as Array<AuditLineRow & { audit_quantity: number }>, current, acceptedVersion)
+    const snapshot = { ...baseSnapshot, currentVersion: current, comparison, status: comparison.status }
+    // Los errores de persistencia/estado local (p.ej. AUDIT_COMMERCIAL_STALE_VERSION o RLS) se propagan por el catch externo con su código/mensaje real.
+    return { data: await persistVerification({ companyId: params.companyId, cardId: params.cardId, auditId: params.auditId, status: comparison.status, currentBsaleNvId: current.identity.currentBsaleId, canonicalToken: current.identity.canonicalToken, reason: comparison.status === 'READY_TO_INVOICE' ? 'COMMERCIAL_MATCHED' : 'COMMERCIAL_DIFFERENCES_FOUND', differences: comparison.differences, snapshot, fingerprint: fingerprint(snapshot) }), error: null }
   } catch (error) {
     return { data: null, error: error instanceof Error ? error.message : 'No se pudo verificar comercialmente la auditoría.' }
   }

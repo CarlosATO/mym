@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, Fragment } from 'react'
 import Link from 'next/link'
-import { AlertTriangle, ArrowLeft, ArrowUpDown, CheckCircle2, ClipboardList, Flag, Loader2, RefreshCw, RotateCcw, Search, SlidersHorizontal, X } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, ArrowUpDown, CheckCircle2, Flag, Loader2, RefreshCw, RotateCcw, Route, Search, SlidersHorizontal, X } from 'lucide-react'
 import { toast } from 'sonner'
 import {
   getPreparationBoardV2,
@@ -31,7 +31,6 @@ import {
 } from '@/modules/logistica/preparacion-pedidos/preparation-profitability'
 import {
   InvoiceReviewModal,
-  InvoiceConfirmationModal,
   InvoiceDocumentsDetail,
   type InvoiceEmissionUiResult,
   type InvoiceReviewSnapshot,
@@ -67,7 +66,7 @@ import {
   type PreparationV2FlowStatus,
 } from '@/lib/logistica/preparation-v2-movement'
 import { BoundedTtlCache } from './preparation-v2-cache'
-import { PreparationBoardSkeletonV2, PreparationKpiSkeleton } from './preparation-v2-skeleton'
+import { PreparationBoardSkeletonV2 } from './preparation-v2-skeleton'
 import {
   buildPreparationComunaOptions,
   buildPreparationSellerOptions,
@@ -82,12 +81,12 @@ import {
   sortRoutePreparationCards,
   summarizePreparationBoard,
   type PreparationColumnSort,
-  type PreparationSort,
 } from './preparation-board-utils'
 import { SalesOrderCardV2 } from './sales-order-card-v2'
 import { SalesOrderDetailV2 } from './sales-order-detail-v2'
 import { BsaleChangeReviewModalV2 } from './bsale-change-review-modal-v2'
 import { CreditNoteConfirmationModalV2 } from './credit-note-confirmation-modal-v2'
+import { InvoiceConfirmationModalV2 } from './invoice-confirmation-modal-v2'
 
 type KanbanColumn = {
   id: string
@@ -169,6 +168,7 @@ const INVOICE_PREVIEW_CACHE_TTL_MS = 30_000
 const INVOICE_DOCUMENT_CACHE_MAX_ENTRIES = 16
 const INVOICE_DOCUMENT_CACHE_TTL_MS = 45_000
 const MOVE_NOTICE_DURATION_MS = 4000
+const ROUTE_OPEN_PERF_STORAGE_KEY = 'mym.route-open-performance'
 
 function isStaleCardDetailError(message: string | null | undefined): boolean {
   if (!message) return false
@@ -202,6 +202,12 @@ function applyPreparationCardDetailToBoardCards(
       client_commercial_verified_at: card.client_commercial_verified_at,
       has_bsale_change: detail.has_bsale_change,
       bsale_change_diff: detail.bsale_change_diff,
+      open_commercial_incident_count: card.open_commercial_incident_count,
+      invoice_attempt_status: card.invoice_attempt_status,
+      credit_note_attempt_status: card.credit_note_attempt_status,
+      audit_locked_by_user_id: card.audit_locked_by_user_id,
+      audit_locked_by_user_name: card.audit_locked_by_user_name,
+      audit_assigned_auditor_user_name: card.audit_assigned_auditor_user_name,
     }
   })
 }
@@ -210,6 +216,7 @@ type BoardCacheEntry = {
   cards: SalesOrderPreparationCardV2[]
   isOperatorBodega: boolean
   canManagePreparation: boolean
+  viewerUserId: string | null
   savedAt: number
 }
 
@@ -314,54 +321,57 @@ function isPreparationV2ValidDropTarget(card: SalesOrderPreparationCardV2 | null
   return getPreparationV2DropTargets(card).has(targetColumnId)
 }
 
-function KpiCard({
+function getConfirmedInvoiceIdsForRouteGuide(
+  documents: PreparationInvoiceDocumentPreviewV2Document[],
+): number[] {
+  return [...new Set(documents
+    .filter(document => (
+      document.status === 'CONFIRMED'
+      && document.document_status !== 'CANCELLED'
+      && document.credit_note_cancelled !== true
+      && Number.isSafeInteger(Number(document.invoice_bsale_id))
+      && Number(document.invoice_bsale_id) > 0
+    ))
+    .map(document => Number(document.invoice_bsale_id)))]
+}
+
+function navigateToRouteGuides(invoiceIds: number[]): void {
+  if (invoiceIds.length === 0) return
+  if (process.env.NODE_ENV === 'development') {
+    try {
+      sessionStorage.setItem(ROUTE_OPEN_PERF_STORAGE_KEY, JSON.stringify({ startedAt: Date.now() }))
+      console.debug('[route-open] navigation-start')
+    } catch {
+      // Storage may be unavailable in privacy-restricted browser contexts.
+    }
+  }
+  const params = new URLSearchParams({ tab: 'movimientos', action: 'guias_ruta' })
+  invoiceIds.forEach(invoiceId => params.append('invoice_bsale_id', String(invoiceId)))
+  window.location.assign(`/dashboard/logistica?${params.toString()}`)
+}
+
+function InlineMetric({
   label,
   value,
-  sub,
-  badge,
-  accent = false,
   title,
+  accent = false,
   loading = false,
 }: {
   label: string
   value: string | number
-  sub?: string
-  badge?: string | null
-  accent?: boolean
   title?: string
+  accent?: boolean
   loading?: boolean
 }) {
   return (
-    <div
-      title={title}
-      className="min-w-0 rounded-xl border border-[#DDD4CA]/80 bg-white/85 px-3 py-2 shadow-[0_1px_2px_rgba(50,45,41,0.03)]"
-    >
-      <div className="flex min-w-0 items-center gap-1.5">
-        <p className="truncate text-[9px] font-bold uppercase tracking-[0.12em] text-[#6B625C]">{label}</p>
-        {badge && !loading && (
-          <span className="ml-auto shrink-0 rounded-full border border-[#72383D]/15 bg-[#F5EDE9] px-1.5 py-0.5 text-[9px] font-bold tabular-nums text-[#72383D]">
-            {badge}
-          </span>
-        )}
-      </div>
+    <span title={title} className="inline-flex shrink-0 items-baseline gap-1 whitespace-nowrap tabular-nums">
+      <span className="text-[#6B625C]">{label}:</span>
       {loading ? (
-        <div className="mt-1.5 space-y-1.5" aria-hidden="true">
-          <span className="preparation-skeleton block h-4 w-24 max-w-[72%] rounded-md" />
-          <span className="preparation-skeleton block h-2 w-16 max-w-[52%] rounded-md" />
-        </div>
+        <span className="preparation-skeleton inline-block h-2.5 w-10 rounded align-middle" aria-hidden="true" />
       ) : (
-        <>
-          <p className={`mt-0.5 truncate text-[15px] font-bold leading-tight tabular-nums ${accent ? 'text-[#72383D]' : 'text-[#322D29]'}`}>
-            {value}
-          </p>
-          {sub ? (
-            <p className="mt-0.5 truncate text-[10px] font-medium text-[#322D29]/50">{sub}</p>
-          ) : (
-            <span className="mt-0.5 block h-[14px]" aria-hidden="true" />
-          )}
-        </>
+        <span className={`font-semibold ${accent ? 'text-[#72383D]' : 'text-[#322D29]'}`}>{value}</span>
       )}
-    </div>
+    </span>
   )
 }
 
@@ -379,6 +389,8 @@ function KanbanColumnV2({
   onReviewBsaleChange,
   onMoveCard,
   movingCardIds,
+  viewerUserId,
+  profitabilityByNv,
   canVerifyClientCommercial,
   onClientCommercialStatusChange,
   canVerifyCommercialVerification,
@@ -401,6 +413,8 @@ function KanbanColumnV2({
   onReviewBsaleChange: (card: SalesOrderPreparationCardV2) => void
   onMoveCard: (card: SalesOrderPreparationCardV2, targetStatus: string) => void | Promise<void>
   movingCardIds: Set<string>
+  viewerUserId: string | null
+  profitabilityByNv: Record<string, PreparationProfitabilitySummaryV1>
   canVerifyClientCommercial: boolean
   onClientCommercialStatusChange: (cardId: string, result: {
     status: 'BLOCKED' | 'UNBLOCKED' | 'UNKNOWN'
@@ -562,6 +576,8 @@ function KanbanColumnV2({
                 onReviewBsaleChange={onReviewBsaleChange}
                 onMoveCard={onMoveCard}
                 isMoving={movingCardIds.has(card.card_id)}
+                viewerUserId={viewerUserId}
+                costStatus={profitabilityByNv[String(card.nv_bsale_id)]?.cost_status ?? null}
                 canVerifyClientCommercial={canVerifyClientCommercial}
                 onClientCommercialStatusChange={onClientCommercialStatusChange}
                 canVerifyCommercialVerification={canVerifyCommercialVerification}
@@ -584,16 +600,19 @@ export function SalesOrderPreparationV2Panel({
   initialError = null,
   initialIsOperatorBodega = false,
   initialCanManagePreparation = false,
+  initialViewerUserId = null,
 }: {
   initialCards?: SalesOrderPreparationCardV2[] | null
   initialError?: string | null
   initialIsOperatorBodega?: boolean
   initialCanManagePreparation?: boolean
+  initialViewerUserId?: string | null
 } = {}) {
   const hasInitialCards = Array.isArray(initialCards)
   const [cards, setCards] = useState<SalesOrderPreparationCardV2[]>(() => uniquePreparationCardsById(initialCards ?? []))
   const [isOperatorBodega, setIsOperatorBodega] = useState(initialIsOperatorBodega)
   const [canManagePreparation, setCanManagePreparation] = useState(initialCanManagePreparation)
+  const [viewerUserId, setViewerUserId] = useState<string | null>(initialViewerUserId ?? null)
   const [boardError, setBoardError] = useState<string | null>(initialError)
   const [loading, setLoading] = useState(!hasInitialCards)
   const [refreshing, setRefreshing] = useState(false)
@@ -604,10 +623,8 @@ export function SalesOrderPreparationV2Panel({
   const [searchTerm, setSearchTerm] = useState('')
   const [selectedComunas, setSelectedComunas] = useState<Set<string>>(new Set())
   const [filterSellerKey, setFilterSellerKey] = useState('')
-  const [sortBy, setSortBy] = useState<PreparationSort>('default')
   const [columnSorts, setColumnSorts] = useState<Record<string, PreparationColumnSort>>({})
   const [showAdvanced, setShowAdvanced] = useState(false)
-  const [onlyBsaleChanges, setOnlyBsaleChanges] = useState(false)
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null)
   const [selectedCardDetail, setSelectedCardDetail] = useState<PreparationCardDetailV2 | null>(null)
   const [loadingCardDetail, setLoadingCardDetail] = useState(false)
@@ -617,6 +634,7 @@ export function SalesOrderPreparationV2Panel({
   const [selectedCardIds, setSelectedCardIds] = useState<Set<string>>(new Set())
   const [bulkTargetStatus, setBulkTargetStatus] = useState<PreparationV2FlowStatus>('IN_PREPARATION')
   const [bulkMoving, setBulkMoving] = useState(false)
+  const [preparingRouteGuide, setPreparingRouteGuide] = useState(false)
   const [movingCardIds, setMovingCardIds] = useState<Set<string>>(new Set())
   const [verifyingCommercialCardIds, setVerifyingCommercialCardIds] = useState<Set<string>>(new Set())
   const [activeDragCard, setActiveDragCard] = useState<SalesOrderPreparationCardV2 | null>(null)
@@ -676,6 +694,8 @@ export function SalesOrderPreparationV2Panel({
   const profitabilityInFlightRef = useRef<Set<string>>(new Set())
   const invoicePreviewSeqRef = useRef(0)
   const invoiceDocumentSeqRef = useRef(0)
+  const invoiceDocumentInFlightRef = useRef(new Map<string, Promise<PreparationInvoiceDocumentPreviewV2Document[]>>())
+  const preparingRouteGuideRef = useRef(false)
   const manualSyncInFlightRef = useRef(false)
   const mountedRef = useRef(true)
   const dndSensors = useSensors(
@@ -720,6 +740,7 @@ export function SalesOrderPreparationV2Panel({
           setCards(uniquePreparationCardsById(cached.cards))
           setIsOperatorBodega(cached.isOperatorBodega)
           setCanManagePreparation(cached.canManagePreparation)
+          setViewerUserId(cached.viewerUserId ?? null)
           setLastUpdatedAt(cached.savedAt)
           setBoardError(null)
           return
@@ -730,6 +751,7 @@ export function SalesOrderPreparationV2Panel({
       if (!isBoardResponseCurrent()) return
       setIsOperatorBodega(result.isOperatorBodega)
       setCanManagePreparation(result.canManagePreparation)
+      setViewerUserId(result.viewer_user_id ?? null)
       const normalizedCards = uniquePreparationCardsById(result.data)
       if (result.error) {
         setBoardError(result.error)
@@ -749,6 +771,7 @@ export function SalesOrderPreparationV2Panel({
         cards: normalizedCards,
         isOperatorBodega: result.isOperatorBodega,
         canManagePreparation: result.canManagePreparation,
+        viewerUserId: result.viewer_user_id ?? null,
         savedAt: now,
       })
     } catch (error) {
@@ -802,6 +825,7 @@ export function SalesOrderPreparationV2Panel({
         cards: uniquePreparationCardsById(initialCards ?? []),
         isOperatorBodega: initialIsOperatorBodega,
         canManagePreparation: initialCanManagePreparation,
+        viewerUserId: initialViewerUserId ?? null,
         savedAt: Date.now(),
       })
       return () => {
@@ -943,6 +967,12 @@ export function SalesOrderPreparationV2Panel({
       client_commercial_verified_at: selectedCard.client_commercial_verified_at,
       has_bsale_change: selectedCardDetail.has_bsale_change,
       bsale_change_diff: selectedCardDetail.bsale_change_diff,
+      open_commercial_incident_count: selectedCard.open_commercial_incident_count,
+      invoice_attempt_status: selectedCard.invoice_attempt_status,
+      credit_note_attempt_status: selectedCard.credit_note_attempt_status,
+      audit_locked_by_user_id: selectedCard.audit_locked_by_user_id,
+      audit_locked_by_user_name: selectedCard.audit_locked_by_user_name,
+      audit_assigned_auditor_user_name: selectedCard.audit_assigned_auditor_user_name,
     }
   }, [selectedCard, selectedCardDetail])
 
@@ -1265,6 +1295,72 @@ export function SalesOrderPreparationV2Panel({
     }
   }
 
+  const loadInvoiceDocumentsForCard = useCallback(async (card: SalesOrderPreparationCardV2): Promise<PreparationInvoiceDocumentPreviewV2Document[]> => {
+    const cacheKey = `${card.card_id}:${card.nv_bsale_id}`
+    const cached = invoiceDocumentCache.get(cacheKey)
+    if (cached) return cached
+    const inFlight = invoiceDocumentInFlightRef.current.get(cacheKey)
+    if (inFlight) return inFlight
+    const request = (async () => {
+      const result = await getInvoiceDocumentPreviewV2(card.card_id)
+      if (result.status !== 'OK' || result.error) {
+        throw new Error(result.error ?? 'No se pudieron cargar las facturas de la tarjeta.')
+      }
+      invoiceDocumentCache.set(cacheKey, result.documents)
+      return result.documents
+    })()
+    invoiceDocumentInFlightRef.current.set(cacheKey, request)
+    try {
+      return await request
+    } finally {
+      invoiceDocumentInFlightRef.current.delete(cacheKey)
+    }
+  }, [invoiceDocumentCache])
+
+  const handlePrepareRouteGuide = useCallback(async (targetCards: SalesOrderPreparationCardV2[]) => {
+    if (!canInvoice) {
+      toast.error('No autorizado para preparar Guía de Ruta.')
+      return
+    }
+    if (preparingRouteGuideRef.current) return
+    const eligibleCards = targetCards.filter(card => (
+      card.status === 'INVOICED_READY_FOR_ROUTE'
+      && card.invoice_cancelled_by_credit_note !== true
+      && Boolean(card.invoice_folio)
+    ))
+    if (eligibleCards.length === 0) {
+      toast.error('No hay facturas confirmadas disponibles para Guía de Ruta.')
+      return
+    }
+    preparingRouteGuideRef.current = true
+    setPreparingRouteGuide(true)
+    try {
+      const documentsByCard = await Promise.all(eligibleCards.map(card => loadInvoiceDocumentsForCard(card)))
+      const invoiceIds: number[] = []
+      for (let index = 0; index < eligibleCards.length; index += 1) {
+        const card = eligibleCards[index]
+        const ids = getConfirmedInvoiceIdsForRouteGuide(documentsByCard[index] ?? [])
+        if (ids.length === 0) {
+          toast.error(`No se encontró una factura confirmada vigente para la NV #${card.nv_folio}.`)
+          return
+        }
+        for (const id of ids) {
+          if (!invoiceIds.includes(id)) invoiceIds.push(id)
+        }
+      }
+      if (invoiceIds.length === 0) {
+        toast.error('No se encontraron facturas confirmadas para preparar la Guía de Ruta.')
+        return
+      }
+      navigateToRouteGuides(invoiceIds)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'No se pudo preparar la Guía de Ruta.')
+    } finally {
+      preparingRouteGuideRef.current = false
+      setPreparingRouteGuide(false)
+    }
+  }, [canInvoice, loadInvoiceDocumentsForCard])
+
   const openInvoiceDocumentsV2 = async (card: SalesOrderPreparationCardV2) => {
     if (!canInvoice) {
       toast.error('No autorizado para consultar información de facturación.')
@@ -1287,14 +1383,8 @@ export function SalesOrderPreparationV2Panel({
     setInvoiceDocumentsError(null)
     setInvoiceDocumentsLoading(true)
     try {
-      const result = await getInvoiceDocumentPreviewV2(card.card_id)
+      const documents = await loadInvoiceDocumentsForCard(card)
       if (!mountedRef.current || seq !== invoiceDocumentSeqRef.current) return
-      if (result.status !== 'OK' || result.error) {
-        setInvoiceDocumentsError(result.error ?? 'No se pudieron cargar las facturas de la tarjeta.')
-        return
-      }
-      const documents = result.documents
-      invoiceDocumentCache.set(cacheKey, documents)
       setInvoiceDocuments(documents)
     } catch (error) {
       if (!mountedRef.current || seq !== invoiceDocumentSeqRef.current) return
@@ -1323,17 +1413,7 @@ export function SalesOrderPreparationV2Panel({
     openingCreditNoteCardIdsRef.current.add(card.card_id)
     setOpeningCreditNoteCardId(card.card_id)
     try {
-      const cacheKey = `${card.card_id}:${card.nv_bsale_id}`
-      let documents = invoiceDocumentCache.get(cacheKey) ?? null
-      if (!documents) {
-        const result = await getInvoiceDocumentPreviewV2(card.card_id)
-        if (result.status !== 'OK' || result.error) {
-          toast.error(result.error ?? 'No se pudo cargar la factura de la tarjeta.')
-          return
-        }
-        documents = result.documents
-        invoiceDocumentCache.set(cacheKey, documents)
-      }
+      const documents = await loadInvoiceDocumentsForCard(card)
       const document = documents.find(item => (
         item.document_status !== 'CANCELLED'
         && item.status !== 'CANCELLED'
@@ -1815,21 +1895,9 @@ export function SalesOrderPreparationV2Panel({
     return true
   }), [cards, searchTerm, effectiveSelectedComunas, effectiveSellerKey])
 
-  const bsaleChangeCount = useMemo(
-    () => baseFilteredCards.reduce((count, card) => count + (card.has_bsale_change === true ? 1 : 0), 0),
-    [baseFilteredCards],
-  )
-
-  const searchFilteredCards = useMemo(
-    () => (onlyBsaleChanges
-      ? baseFilteredCards.filter(card => card.has_bsale_change === true)
-      : baseFilteredCards),
-    [baseFilteredCards, onlyBsaleChanges],
-  )
-
   const filteredCards = useMemo(
-    () => sortPreparationCards(searchFilteredCards, sortBy),
-    [searchFilteredCards, sortBy],
+    () => sortPreparationCards(baseFilteredCards, 'default'),
+    [baseFilteredCards],
   )
 
   const columnData = useMemo(() => {
@@ -1849,7 +1917,7 @@ export function SalesOrderPreparationV2Panel({
       const target = data[column.id]
       if (!target) continue
       const explicitSort = columnSorts[column.id] ?? 'default'
-      if (column.id === 'INVOICED_READY_FOR_ROUTE' && explicitSort === 'default' && sortBy === 'default') {
+      if (column.id === 'INVOICED_READY_FOR_ROUTE' && explicitSort === 'default') {
         target.cards = sortRoutePreparationCards(target.cards)
       } else {
         target.cards = sortPreparationColumnCards(target.cards, explicitSort)
@@ -1857,8 +1925,20 @@ export function SalesOrderPreparationV2Panel({
     }
 
     return data
-  }, [filteredCards, columnSorts, sortBy])
+  }, [filteredCards, columnSorts])
 
+  const selectedInvoicedCards = useMemo(
+    () => cards.filter(card => (
+      selectedCardIds.has(card.card_id)
+      && card.status === 'INVOICED_READY_FOR_ROUTE'
+      && card.invoice_cancelled_by_credit_note !== true
+      && Boolean(card.invoice_folio)
+    )),
+    [cards, selectedCardIds],
+  )
+  const canPrepareRouteGuide = canInvoice
+    && selectedCardIds.size > 0
+    && selectedInvoicedCards.length === selectedCardIds.size
   const boardSummary = useMemo(() => summarizePreparationBoard(filteredCards), [filteredCards])
   const profitabilitySummary = useMemo(
     () => aggregatePreparationProfitability(filteredCards, profitabilityByNv),
@@ -1891,16 +1971,18 @@ export function SalesOrderPreparationV2Panel({
           ? 'Calculando…'
           : ''
   const showInitialSkeleton = loading && cards.length === 0 && !boardError
-  const showKpiSkeleton = showInitialSkeleton || (profitabilityLoading && !profitabilitySummary && cards.length === 0)
-  const profitabilityKpiLoading = !profitabilitySummary && profitabilityLoading && !showKpiSkeleton
   const backgroundProgressActive = !showInitialSkeleton && (
     refreshing
     || syncingBsale
     || (profitabilityLoading && cards.length > 0)
   )
   const canVerifyClientCommercial = !isOperatorBodega
-  const hasFilters = Boolean(searchTerm || effectiveSelectedComunas.size > 0 || effectiveSellerKey || onlyBsaleChanges)
-  const hasActiveFilterOrSort = hasFilters || sortBy !== 'default'
+  const activeFilterCount = effectiveSelectedComunas.size + (effectiveSellerKey ? 1 : 0)
+  const hasFilters = Boolean(searchTerm || activeFilterCount > 0)
+  const profitabilityLoadingInline = !profitabilitySummary && profitabilityLoading
+  const profitabilityCoverageLabel = missingCostNvCount > 0
+    ? `${profitabilityCoverageValue} (${missingCostNvCount} NV)`
+    : profitabilityCoverageValue
 
   const toggleComunaFilter = (key: string) => {
     setSelectedComunas(current => {
@@ -1916,244 +1998,230 @@ export function SalesOrderPreparationV2Panel({
     setSearchTerm('')
     setSelectedComunas(new Set())
     setFilterSellerKey('')
-    setOnlyBsaleChanges(false)
   }
 
-  const updatedLabel = lastUpdatedAt
+  const updatedTimeLabel = lastUpdatedAt
     ? new Date(lastUpdatedAt).toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' })
-    : !loading && !boardError
-      ? 'Al día'
-      : '—'
+    : null
+  const updatedLabel = boardError
+    ? 'Con error'
+    : loading
+      ? '—'
+      : 'Al día'
+  const updatedTitle = updatedTimeLabel
+    ? `Última actualización ${updatedTimeLabel} · ${isOperatorBodega ? 'Operador Bodega · precios visibles' : 'Preparación de Pedidos V2'}`
+    : isOperatorBodega
+      ? 'Operador Bodega · precios visibles'
+      : 'Preparación de Pedidos V2'
 
   return (
     <div className="flex h-[calc(100vh-110px)] w-full flex-col overflow-hidden bg-[#EFE9E1] text-[#322D29]">
       {/* Header / Toolbar */}
-      <div className="flex-none border-b border-[#D1C7BD] bg-[#FCFBF9] px-3 py-2 shadow-xs sm:px-4">
-        <div className="flex min-w-0 flex-wrap items-center gap-2 lg:flex-nowrap">
-          <div className="flex min-w-0 shrink-0 items-center gap-2">
-            <Link
-              href="/dashboard/logistica?tab=inicio&action=resumen"
-              aria-label="Volver a Bodega"
-              title="Volver a Bodega"
-              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#D1C7BD]/70 bg-white/70 px-2.5 text-[11px] font-medium text-[#6B625C] transition-colors hover:border-[#72383D]/30 hover:bg-[#F5F0EA] hover:text-[#322D29]"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden whitespace-nowrap sm:inline">Volver a Bodega</span>
-            </Link>
+      <div className="flex-none border-b border-[#D1C7BD] bg-[#FCFBF9] shadow-xs">
+        <div className="flex min-h-9 min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-2.5 py-1 sm:px-3">
+          <Link
+            href="/dashboard/logistica?tab=inicio&action=resumen"
+            aria-label="Volver a Bodega"
+            title="Volver a Bodega"
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-transparent px-1.5 text-[11px] font-medium text-[#6B625C] transition-colors hover:border-[#D1C7BD]/70 hover:bg-[#F5F0EA] hover:text-[#322D29]"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="whitespace-nowrap">Bodega</span>
+          </Link>
 
-            <span className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#72383D]/25 bg-[#F5EDE9] px-2.5 text-[10.5px] font-bold uppercase tracking-wider text-[#72383D]" title="Versión paralela V2 · board rápido sin reconciliación ni Bsale en vivo">
-              <ClipboardList className="h-3.5 w-3.5" aria-hidden="true" />
-              Preparación V2
-            </span>
-
-            <div
-              role="status"
-              aria-label={`Actualizado ${updatedLabel}`}
-              title={isOperatorBodega ? 'Operador Bodega · precios visibles' : 'Preparación de Pedidos V2'}
-              className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap px-1 text-[10.5px] font-medium tabular-nums text-slate-500"
-            >
-              <span className={`h-2 w-2 shrink-0 rounded-full ${refreshing || syncingBsale ? 'animate-spin border border-current border-t-transparent' : boardError ? 'bg-red-500' : 'bg-emerald-500'}`} aria-hidden="true" />
-              <span>{syncingBsale ? 'Sincronizando Bsale...' : `Actu: ${updatedLabel}`}</span>
-            </div>
+          <div
+            role="status"
+            aria-label={`Actualizado ${updatedLabel}`}
+            title={updatedTitle}
+            className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap px-0.5 text-[11px] font-medium tabular-nums text-[#6B625C]"
+          >
+            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${refreshing || syncingBsale ? 'animate-spin border border-current border-t-transparent' : boardError ? 'bg-red-500' : 'bg-emerald-500'}`} aria-hidden="true" />
+            <span>{syncingBsale ? 'Sincronizando Bsale...' : `Actu: ${updatedLabel}`}</span>
           </div>
 
-          <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-1.5 sm:gap-2">
-            <button
-              type="button"
-              aria-label="Actualizar tablero y sincronizar Bsale"
-              title="Actualizar tablero y sincronizar Bsale"
-              onClick={() => void handleManualRefresh()}
-              disabled={refreshing || syncingBsale}
-              aria-busy={refreshing || syncingBsale}
-              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#D1C7BD]/70 bg-white/70 px-2.5 text-[11px] font-medium text-[#6B625C] transition-colors hover:border-[#72383D]/30 hover:bg-[#F5F0EA] hover:text-[#322D29] disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing || syncingBsale ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">{syncingBsale ? 'Sincronizando Bsale...' : refreshing ? 'Actualizando…' : 'Actualizar'}</span>
-            </button>
+          <button
+            type="button"
+            aria-label="Actualizar tablero y sincronizar Bsale"
+            title="Actualizar tablero y sincronizar Bsale"
+            onClick={() => void handleManualRefresh()}
+            disabled={refreshing || syncingBsale}
+            aria-busy={refreshing || syncingBsale}
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-transparent px-1.5 text-[11px] font-medium text-[#6B625C] transition-colors hover:border-[#D1C7BD]/70 hover:bg-[#F5F0EA] hover:text-[#322D29] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${refreshing || syncingBsale ? 'animate-spin' : ''}`} />
+            <span className="hidden sm:inline">{syncingBsale ? 'Sincronizando…' : refreshing ? 'Actualizando…' : 'Actualizar'}</span>
+          </button>
 
-            <div className="relative w-28 min-w-[112px] flex-1 sm:w-40 sm:flex-none lg:w-48 xl:w-56">
-              <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#322D29]/45" />
+          <span className="h-4 w-px shrink-0 bg-[#D1C7BD]" aria-hidden="true" />
+
+          <div className="flex min-w-[260px] flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] leading-none text-[#6B625C]">
+            <InlineMetric
+              label="Pedidos"
+              value={boardSummary.nvCount}
+              title="Notas de venta visibles en el tablero"
+            />
+            <span className="text-[#C9BFB4]" aria-hidden="true">·</span>
+            <InlineMetric
+              label="Unidades"
+              value={boardSummary.units.toLocaleString('es-CL')}
+              title="Unidades totales solicitadas en las NV visibles"
+            />
+            <span className="text-[#C9BFB4]" aria-hidden="true">·</span>
+            <InlineMetric
+              label="Comunas"
+              value={boardSummary.comunas.length}
+              title={boardSummary.comunas.length > 0 ? `Comunas: ${boardSummary.comunas.join(' · ')}` : 'Sin comunas en las NV visibles'}
+            />
+            <span className="text-[#C9BFB4]" aria-hidden="true">·</span>
+            <InlineMetric
+              label="Monto"
+              value={formatPreparationClp(boardSummary.amount)}
+              accent
+              title={hasFilters ? `Monto bruto filtrado de ${cards.length} NV` : 'Monto bruto de las Notas de Venta visibles (gross_amount ?? total_amount)'}
+            />
+            <span className="text-[#C9BFB4]" aria-hidden="true">·</span>
+            <InlineMetric
+              label="Utilidad est."
+              value={profitabilityUtilityLabel}
+              accent
+              loading={profitabilityLoadingInline}
+              title={profitabilityLoading ? 'Calculando rentabilidad…' : 'Venta neta cubierta menos último costo válido de recepción.'}
+            />
+            <span className="text-[#C9BFB4]" aria-hidden="true">·</span>
+            <InlineMetric
+              label="Margen"
+              value={profitabilityMarginLabel}
+              loading={profitabilityLoadingInline}
+              title="Margen estimado sobre venta cubierta."
+            />
+            <span className="text-[#C9BFB4]" aria-hidden="true">·</span>
+            <InlineMetric
+              label="Costo id."
+              value={profitabilityCoverageLabel}
+              loading={profitabilityLoadingInline}
+              title={profitabilityCostSub
+                ? `${profitabilityCostSub} · Porcentaje de la venta neta con costo de compra identificado.`
+                : 'Porcentaje de la venta neta con costo de compra identificado.'}
+            />
+          </div>
+
+          <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1.5">
+            <div className="relative w-36 min-w-[112px] sm:w-44">
+              <Search className="absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-[#322D29]/45" />
               <input
                 type="text"
                 aria-label="Buscar NV, cliente, comuna o fecha"
-                placeholder="Buscar NV, cliente, comuna, fecha..."
+                placeholder="Buscar NV, cliente..."
                 value={searchTerm}
                 onChange={event => setSearchTerm(event.target.value)}
-                className="h-8 w-full rounded-lg border border-[#D1C7BD] bg-white pl-8 pr-2.5 text-xs font-medium text-[#322D29] shadow-xs transition-colors placeholder:text-[#322D29]/40 focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/20"
+                className="h-7 w-full rounded-md border border-[#D1C7BD]/80 bg-white pl-7 pr-2 text-[11px] font-medium text-[#322D29] shadow-xs transition-colors placeholder:text-[#322D29]/40 focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/20"
               />
             </div>
 
             <button
               type="button"
-              aria-pressed={onlyBsaleChanges}
-              aria-label={`Filtrar tarjetas con cambios Bsale (${bsaleChangeCount})`}
-              title={onlyBsaleChanges
-                ? 'Quitar filtro: mostrando sólo tarjetas con cambios Bsale'
-                : 'Mostrar sólo tarjetas con cambios Bsale pendientes'}
-              onClick={() => setOnlyBsaleChanges(value => !value)}
-              disabled={bsaleChangeCount === 0 && !onlyBsaleChanges}
-              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[10px] font-bold uppercase tracking-wide shadow-xs transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                onlyBsaleChanges
-                  ? 'border-red-400 bg-red-50 text-red-700 ring-1 ring-red-300/60'
-                  : 'border-red-200 bg-white text-red-700 hover:bg-red-50'
-              }`}
-            >
-              <Flag className={`h-3 w-3 shrink-0 ${onlyBsaleChanges ? 'fill-red-600 text-red-600' : 'text-red-500'}`} aria-hidden="true" />
-              <span className="whitespace-nowrap">
-                <span className="hidden xl:inline">Con cambios </span>Bsale ({bsaleChangeCount})
-              </span>
-            </button>
-
-            <div className="relative">
-              <ArrowUpDown className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#322D29]/45" />
-              <select
-                value={sortBy}
-                onChange={event => setSortBy(event.target.value as PreparationSort)}
-                title="Ordenar tarjetas"
-                aria-label="Ordenar tarjetas"
-                className="h-8 w-10 cursor-pointer appearance-none rounded-lg border border-[#D1C7BD] bg-white pl-7 pr-1 text-xs font-medium text-[#322D29] shadow-xs transition-colors focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/20 lg:w-auto lg:pl-8 lg:pr-7"
-              >
-                <option value="default">Orden normal</option>
-                <option value="comuna">Ordenar por comuna</option>
-                <option value="nv">Ordenar por NV</option>
-                <option value="date">Ordenar por fecha</option>
-              </select>
-            </div>
-
-            <button
-              type="button"
               aria-label="Filtros"
+              aria-pressed={showAdvanced}
               title="Filtros"
               onClick={() => setShowAdvanced(value => !value)}
-              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-semibold shadow-xs transition-colors ${
-                showAdvanced ? 'border-[#72383D]/40 bg-[#F5EDE9] text-[#72383D]' : 'border-[#D1C7BD] bg-white text-[#322D29]/70 hover:bg-[#F5F0EA]'
+              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-semibold shadow-xs transition-colors ${
+                showAdvanced ? 'border-[#72383D]/40 bg-[#F5EDE9] text-[#72383D]' : 'border-[#D1C7BD]/80 bg-white text-[#322D29]/70 hover:bg-[#F5F0EA]'
               }`}
             >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <SlidersHorizontal className="h-3 w-3" />
               <span className="hidden sm:inline">Filtros</span>
+              {activeFilterCount > 0 && (
+                <span
+                  className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#72383D] px-1 text-[9px] font-bold tabular-nums text-white"
+                  aria-hidden="true"
+                >
+                  {activeFilterCount}
+                </span>
+              )}
             </button>
           </div>
         </div>
 
         {showAdvanced && (
-          <div aria-label="Opciones de filtros" className="mt-1.5 flex min-w-0 flex-nowrap items-center gap-2 overflow-x-auto whitespace-nowrap border-t border-[#D1C7BD] pb-1 pt-1.5">
-            <div className="flex shrink-0 items-center gap-2">
-              <h2 className="text-[10px] font-bold uppercase tracking-wider text-[#6B625C]">Comunas ({comunaOptions.length})</h2>
-              <span className="text-[#D1C7BD]">·</span>
-              <button type="button" onClick={() => setSelectedComunas(new Set(comunaOptions.map(option => option.key)))} disabled={comunaOptions.length === 0} className="text-xs font-semibold text-[#72383D] hover:underline disabled:opacity-40">Seleccionar todas</button>
-              <span className="text-[#D1C7BD]">·</span>
-              <button type="button" onClick={() => setSelectedComunas(new Set())} disabled={selectedComunas.size === 0} className="text-xs font-semibold text-[#322D29]/60 hover:text-[#322D29] hover:underline disabled:opacity-40">Limpiar</button>
+          <div
+            aria-label="Opciones de filtros"
+            className="flex min-w-0 flex-nowrap items-center gap-2 overflow-x-auto whitespace-nowrap border-t border-[#D1C7BD]/70 px-2.5 py-1.5 text-xs sm:px-3"
+          >
+            <div className="flex shrink-0 items-center gap-1.5" title="Sólo vendedores presentes en las NV del board.">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-[#6B625C]">Vendedor</span>
+              <select
+                aria-label="Filtrar por vendedor"
+                value={effectiveSellerKey}
+                onChange={event => toggleSellerFilter(event.target.value)}
+                className="h-7 w-36 rounded-md border border-[#D1C7BD]/80 bg-white px-2 text-xs font-medium text-[#322D29] shadow-xs focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/20"
+              >
+                <option value="">Todos</option>
+                {sellerOptions.map(option => (
+                  <option key={option.key} value={option.key}>{option.label} ({option.count})</option>
+                ))}
+              </select>
             </div>
 
-            <div className="ml-auto flex shrink-0 items-center gap-2 border-l border-[#D1C7BD] pl-2">
-              <div className="flex shrink-0 items-center gap-1.5" title="Sólo vendedores presentes en las NV del board.">
-                <h2 className="text-[10px] font-bold uppercase tracking-wider text-[#6B625C]">Vendedor:</h2>
-                <select
-                  aria-label="Filtrar por vendedor"
-                  value={effectiveSellerKey}
-                  onChange={event => toggleSellerFilter(event.target.value)}
-                  className="w-40 rounded-md border border-[#D1C7BD] bg-white px-2 py-1 text-xs font-medium text-[#322D29] shadow-xs focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/20"
-                >
-                  <option value="">Todos los vendedores</option>
-                  {sellerOptions.map(option => (
-                    <option key={option.key} value={option.key}>{option.label} ({option.count})</option>
-                  ))}
-                </select>
-              </div>
+            <span className="h-4 w-px shrink-0 bg-[#D1C7BD]" aria-hidden="true" />
 
-              {hasActiveFilterOrSort && (
-                <button
-                  type="button"
-                  aria-label="Limpiar filtros y orden"
-                  title="Limpiar filtros y orden"
-                  onClick={() => { clearFilters(); setSortBy('default') }}
-                  className="flex shrink-0 items-center gap-1 rounded-md border border-[#D1C7BD] bg-white px-2 py-1 text-xs font-semibold text-[#322D29]/70 shadow-xs transition-colors hover:bg-[#F5F0EA] hover:text-[#322D29]"
-                >
-                  <RotateCcw className="h-3 w-3" /> Limpiar
-                </button>
-              )}
-            </div>
+            <div className="flex min-w-0 flex-nowrap items-center gap-1.5">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-[#6B625C]">Comunas ({comunaOptions.length})</span>
+              <button
+                type="button"
+                onClick={() => setSelectedComunas(new Set(comunaOptions.map(option => option.key)))}
+                disabled={comunaOptions.length === 0}
+                className="h-6 shrink-0 rounded px-1.5 text-xs font-semibold text-[#72383D] hover:bg-[#F5EDE9] disabled:opacity-40"
+              >
+                Todas
+              </button>
+              <span className="text-[#D1C7BD]" aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => setSelectedComunas(new Set())}
+                disabled={selectedComunas.size === 0}
+                className="h-6 shrink-0 rounded px-1.5 text-xs font-semibold text-[#322D29]/60 hover:bg-[#F5F0EA] hover:text-[#322D29] disabled:opacity-40"
+              >
+                Limpiar
+              </button>
 
-            <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
               {comunaOptions.length === 0 ? (
-                <p className="px-2 py-1 text-xs italic text-[#322D29]/40">Sin comunas en el board</p>
+                <span className="px-1 text-xs italic text-[#322D29]/40">Sin comunas en el board</span>
               ) : (
                 comunaOptions.map(option => {
                   const checked = effectiveSelectedComunas.has(option.key)
                   return (
                     <label
                       key={option.key}
-                      className={`inline-flex shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-all ${
+                      className={`inline-flex h-6 shrink-0 cursor-pointer select-none items-center gap-1 rounded-md px-1.5 text-xs transition-colors ${
                         checked ? 'bg-[#72383D] font-semibold text-white shadow-xs' : 'border border-[#DDD4CA] bg-white font-medium text-[#322D29]/75 hover:bg-[#F5F0EA]'
                       }`}
                     >
-                      <input type="checkbox" checked={checked} onChange={() => toggleComunaFilter(option.key)} className="h-3 w-3 shrink-0 rounded accent-[#72383D]" />
+                      <input type="checkbox" checked={checked} onChange={() => toggleComunaFilter(option.key)} className="h-2.5 w-2.5 shrink-0 rounded accent-[#72383D]" />
                       <span>{option.label}</span>
-                      <span className={`text-[10px] font-bold tabular-nums ${checked ? 'text-white/80' : 'text-[#322D29]/50'}`}>{option.count}</span>
+                      <span className={`text-[9px] font-bold tabular-nums ${checked ? 'text-white/80' : 'text-[#322D29]/50'}`}>{option.count}</span>
                     </label>
                   )
                 })
+              )}
+
+              {hasFilters && (
+                <>
+                  <span className="h-4 w-px shrink-0 bg-[#D1C7BD]" aria-hidden="true" />
+                  <button
+                    type="button"
+                    aria-label="Limpiar filtros"
+                    title="Limpiar filtros"
+                    onClick={clearFilters}
+                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded px-1.5 text-xs font-semibold text-[#322D29]/65 hover:bg-[#F5F0EA] hover:text-[#322D29]"
+                  >
+                    <RotateCcw className="h-3 w-3" aria-hidden="true" /> Limpiar filtros
+                  </button>
+                </>
               )}
             </div>
           </div>
         )}
       </div>
-
-      {/* Banda de KPIs del tablero */}
-      {!(boardError && cards.length === 0) && (
-        <section
-          aria-label="Indicadores de Preparación V2"
-          className="flex-none border-b border-[#D1C7BD] bg-[#FCFBF9] px-3 py-2 sm:px-4"
-        >
-          <div className="flex items-center justify-between gap-2 pb-1.5">
-            <p className="text-[9px] font-bold uppercase tracking-[0.16em] text-[#6B625C]/80">
-              Resumen del tablero
-            </p>
-            {hasFilters && (
-              <span className="rounded-full border border-[#72383D]/25 bg-[#F5EDE9] px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider text-[#72383D]">
-                Vista filtrada
-              </span>
-            )}
-          </div>
-          {showKpiSkeleton ? (
-            <PreparationKpiSkeleton />
-          ) : (
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              <KpiCard
-                label="Pedidos"
-                value={boardSummary.nvCount}
-                sub={`${boardSummary.units.toLocaleString('es-CL')} un. · ${boardSummary.comunas.length} ${boardSummary.comunas.length === 1 ? 'comuna' : 'comunas'}`}
-                title={boardSummary.comunas.length > 0 ? `Comunas: ${boardSummary.comunas.join(' · ')}` : 'Notas de venta visibles en el tablero'}
-                loading={showKpiSkeleton}
-              />
-              <KpiCard
-                label="Monto bruto"
-                value={formatPreparationClp(boardSummary.amount)}
-                accent
-                sub={hasFilters ? `Filtrado de ${cards.length} NV` : 'Monto total de las NV visibles'}
-                title="Monto bruto de las Notas de Venta visibles (gross_amount ?? total_amount)"
-                loading={showKpiSkeleton}
-              />
-              <KpiCard
-                label="Utilidad estimada"
-                value={profitabilityUtilityLabel}
-                badge={profitabilitySummary ? profitabilityMarginLabel : null}
-                accent
-                sub={profitabilitySummary ? 'Margen sobre venta cubierta' : profitabilityError ? 'No disponible' : 'Calculando rentabilidad…'}
-                title={profitabilityLoading ? 'Calculando rentabilidad…' : 'Venta neta cubierta menos último costo válido de recepción.'}
-                loading={showKpiSkeleton || profitabilityKpiLoading}
-              />
-              <KpiCard
-                label="Costo identificado"
-                value={profitabilityCoverageValue}
-                sub={profitabilityCostSub}
-                title="Porcentaje de la venta neta con costo de compra identificado."
-                loading={showKpiSkeleton || profitabilityKpiLoading}
-              />
-            </div>
-          )}
-        </section>
-      )}
 
       {boardError && cards.length > 0 && (
         <div role="alert" className="flex-none border-b border-red-300/60 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-800">
@@ -2191,6 +2259,19 @@ export function SalesOrderPreparationV2Panel({
             </button>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {canPrepareRouteGuide && (
+              <button
+                type="button"
+                onClick={() => void handlePrepareRouteGuide(selectedInvoicedCards)}
+                disabled={bulkMoving || preparingRouteGuide}
+                aria-busy={preparingRouteGuide}
+                title="Abrir Guías de Ruta con las facturas confirmadas seleccionadas"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#72383D]/35 bg-white px-3 py-1.5 text-xs font-bold text-[#72383D] shadow-xs transition-colors hover:bg-[#F5EDE9] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {preparingRouteGuide ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Route className="h-3.5 w-3.5" />}
+                {preparingRouteGuide ? 'Preparando guía…' : `Preparar Guía de Ruta (${selectedInvoicedCards.length})`}
+              </button>
+            )}
             <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#6B625C]">
               Mover a:
               <select
@@ -2254,14 +2335,14 @@ export function SalesOrderPreparationV2Panel({
             onDragEnd={handleDragEnd}
             onDragCancel={handleDragCancel}
           >
-            <div className="relative h-full p-3 pr-1">
+            <div className="relative h-full px-2 pb-2 pr-1 pt-1.5">
               {activeDragCard && (
                 <div
                   aria-hidden="true"
                   className="preparation-drag-backdrop pointer-events-none absolute inset-0 z-20 bg-[#322D29]/20"
                 />
               )}
-              <div className="relative z-10 flex h-full w-max min-w-full items-stretch gap-3 pr-4">
+              <div className="relative z-10 flex h-full w-max min-w-full items-stretch gap-2 pr-3">
                 {COLUMNS.map(column => {
                   const data = columnData[column.id]
                   return (
@@ -2280,6 +2361,8 @@ export function SalesOrderPreparationV2Panel({
                       onReviewBsaleChange={onReviewBsaleChange}
                       onMoveCard={handleMoveCard}
                       movingCardIds={movingCardIds}
+                      viewerUserId={viewerUserId}
+                      profitabilityByNv={profitabilityByNv}
                       canVerifyClientCommercial={canVerifyClientCommercial}
                       onClientCommercialStatusChange={handleClientCommercialStatusChange}
                       canVerifyCommercialVerification={canInvoice}
@@ -2304,6 +2387,8 @@ export function SalesOrderPreparationV2Panel({
                     isDragOverlay
                     onOpen={() => {}}
                     isMoving={movingCardIds.has(activeDragCard.card_id)}
+                    viewerUserId={viewerUserId}
+                    costStatus={profitabilityByNv[String(activeDragCard.nv_bsale_id)]?.cost_status ?? null}
                     canInvoice={false}
                   />
                 </div>
@@ -2329,6 +2414,8 @@ export function SalesOrderPreparationV2Panel({
           canInvoice={canInvoice}
           onInvoice={card => { void openInvoiceReviewV2(card) }}
           onViewInvoice={card => { void openInvoiceDocumentsV2(card) }}
+          onPrepareRouteGuide={canInvoice ? card => { void handlePrepareRouteGuide([card]) } : undefined}
+          isPreparingRouteGuide={preparingRouteGuide}
           canVerifyClientCommercial={canVerifyClientCommercial}
           onClientCommercialStatusChange={handleClientCommercialStatusChange}
           canVerifyCommercialVerification={canInvoice}
@@ -2403,7 +2490,8 @@ export function SalesOrderPreparationV2Panel({
         onConfigureClient={() => toast.info('Configure la forma de pago predeterminada desde Cliente 360.')}
       />
 
-      <InvoiceConfirmationModal
+      <InvoiceConfirmationModalV2
+        key={`invoice-confirmation-${invoiceReviewSnapshot?.card_id ?? 'none'}`}
         open={invoiceConfirmationOpen}
         snapshot={invoiceReviewSnapshot}
         onOpenChange={setInvoiceConfirmationOpen}

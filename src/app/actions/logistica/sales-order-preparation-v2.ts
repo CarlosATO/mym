@@ -116,6 +116,12 @@ export type SalesOrderPreparationCardV2 = {
   client_invoice_data_missing: boolean
   client_invoice_missing_attributes: string[]
   invoice_cancelled_by_credit_note: boolean
+  open_commercial_incident_count: number
+  invoice_attempt_status: string | null
+  credit_note_attempt_status: string | null
+  audit_locked_by_user_id: string | null
+  audit_locked_by_user_name: string | null
+  audit_assigned_auditor_user_name: string | null
 }
 
 export type PreparationBoardV2Result = {
@@ -124,6 +130,7 @@ export type PreparationBoardV2Result = {
   error: string | null
   isOperatorBodega: boolean
   canManagePreparation: boolean
+  viewer_user_id: string | null
 }
 
 export type AcceptPreparationBsaleChangesV2Summary = {
@@ -3087,6 +3094,12 @@ type CardEnrichmentV2 = {
   client_invoice_data_missing?: boolean
   client_invoice_missing_attributes?: string[]
   invoice_cancelled_by_credit_note?: boolean
+  open_commercial_incident_count?: number
+  invoice_attempt_status?: string | null
+  credit_note_attempt_status?: string | null
+  audit_locked_by_user_id?: string | null
+  audit_locked_by_user_name?: string | null
+  audit_assigned_auditor_user_name?: string | null
 }
 
 function mapBoardRowToCardV2(
@@ -3123,6 +3136,12 @@ function mapBoardRowToCardV2(
       ? extras.client_invoice_missing_attributes
       : [],
     invoice_cancelled_by_credit_note: extras.invoice_cancelled_by_credit_note === true,
+    open_commercial_incident_count: Math.max(0, Number(extras.open_commercial_incident_count ?? 0) || 0),
+    invoice_attempt_status: extras.invoice_attempt_status ?? null,
+    credit_note_attempt_status: extras.credit_note_attempt_status ?? null,
+    audit_locked_by_user_id: extras.audit_locked_by_user_id ?? null,
+    audit_locked_by_user_name: extras.audit_locked_by_user_name ?? null,
+    audit_assigned_auditor_user_name: extras.audit_assigned_auditor_user_name ?? null,
     city_raw: row.city_raw == null ? null : String(row.city_raw),
     municipality_raw: row.municipality_raw == null ? null : String(row.municipality_raw),
     address_raw: row.address_raw == null ? null : String(row.address_raw),
@@ -7632,6 +7651,212 @@ async function loadPreparationV2LinesCounts(
   return result
 }
 
+const PREPARATION_V2_ATTEMPT_ALERT_STATUSES = new Set([
+  'SUBMITTING',
+  'UNKNOWN',
+  'RECONCILIATION_REQUIRED',
+])
+
+type PreparationV2OpenAuditRow = {
+  id: string
+  card_id: string
+  assigned_auditor_user_id: string | null
+  locked_by_user_id: string | null
+  locked_at: string | null
+}
+
+type PreparationV2AuditLockInfo = {
+  locked_by_user_id: string | null
+  locked_by_user_name: string | null
+  assigned_auditor_user_name: string | null
+}
+
+async function loadPreparationV2OpenCommercialIncidentCounts(
+  db: ReturnType<typeof createAdminClient>,
+  rows: Array<Record<string, unknown>>,
+): Promise<Map<string, number>> {
+  const result = new Map<string, number>()
+  const cardsByCompany = new Map<string, string[]>()
+  for (const raw of rows) {
+    const companyId = String(raw.company_id ?? '')
+    const cardId = String(raw.card_id ?? '')
+    if (!companyId || !cardId) continue
+    const list = cardsByCompany.get(companyId)
+    if (list) list.push(cardId)
+    else cardsByCompany.set(companyId, [cardId])
+  }
+
+  await Promise.all([...cardsByCompany.entries()].map(async ([companyId, cardIds]) => {
+    try {
+      for (const batch of chunkValues([...new Set(cardIds)], CHANGE_QUERY_CHUNK_SIZE)) {
+        const { data, error } = await db
+          .schema('logistica')
+          .from('sales_order_preparation_incidents')
+          .select('card_id')
+          .eq('company_id', companyId)
+          .eq('status', 'OPEN')
+          .in('card_id', batch)
+        if (error) throw error
+        for (const raw of (data ?? []) as Array<{ card_id?: unknown }>) {
+          const cardId = String(raw.card_id ?? '')
+          if (!cardId) continue
+          result.set(cardId, (result.get(cardId) ?? 0) + 1)
+        }
+      }
+    } catch (error) {
+      console.error('[getPreparationBoardV2] open commercial incidents skipped:', error)
+    }
+  }))
+
+  return result
+}
+
+async function loadPreparationV2OpenAuditRows(
+  db: ReturnType<typeof createAdminClient>,
+  rows: Array<Record<string, unknown>>,
+): Promise<Map<string, PreparationV2OpenAuditRow>> {
+  const result = new Map<string, PreparationV2OpenAuditRow>()
+  const cardsByCompany = new Map<string, string[]>()
+  for (const raw of rows) {
+    if (String(raw.status ?? '') !== 'IN_AUDIT') continue
+    const companyId = String(raw.company_id ?? '')
+    const cardId = String(raw.card_id ?? '')
+    if (!companyId || !cardId) continue
+    const list = cardsByCompany.get(companyId)
+    if (list) list.push(cardId)
+    else cardsByCompany.set(companyId, [cardId])
+  }
+  if (cardsByCompany.size === 0) return result
+
+  await Promise.all([...cardsByCompany.entries()].map(async ([companyId, cardIds]) => {
+    try {
+      for (const batch of chunkValues([...new Set(cardIds)], CHANGE_QUERY_CHUNK_SIZE)) {
+        const { data, error } = await db
+          .schema('logistica')
+          .from('sales_order_audits')
+          .select('id, card_id, assigned_auditor_user_id, locked_by_user_id, locked_at')
+          .eq('company_id', companyId)
+          .eq('status', 'OPEN')
+          .in('card_id', batch)
+        if (error) throw error
+        for (const raw of (data ?? []) as Array<Record<string, unknown>>) {
+          const cardId = String(raw.card_id ?? '')
+          if (!cardId) continue
+          result.set(cardId, {
+            id: String(raw.id ?? ''),
+            card_id: cardId,
+            assigned_auditor_user_id: raw.assigned_auditor_user_id == null ? null : String(raw.assigned_auditor_user_id),
+            locked_by_user_id: raw.locked_by_user_id == null ? null : String(raw.locked_by_user_id),
+            locked_at: raw.locked_at == null ? null : String(raw.locked_at),
+          })
+        }
+      }
+    } catch (error) {
+      console.error('[getPreparationBoardV2] audit locks skipped:', error)
+    }
+  }))
+
+  return result
+}
+
+async function loadPreparationV2InvoiceAttemptAlertStatuses(
+  db: ReturnType<typeof createAdminClient>,
+  rows: Array<Record<string, unknown>>,
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>()
+  const cardsByCompany = new Map<string, Map<string, number>>()
+  for (const raw of rows) {
+    const status = String(raw.status ?? '')
+    if (status !== 'AUDITED' && status !== 'READY_TO_INVOICE') continue
+    const companyId = String(raw.company_id ?? '')
+    const cardId = String(raw.card_id ?? '')
+    if (!companyId || !cardId) continue
+    let cards = cardsByCompany.get(companyId)
+    if (!cards) {
+      cards = new Map<string, number>()
+      cardsByCompany.set(companyId, cards)
+    }
+    cards.set(cardId, Number(raw.nv_bsale_id ?? 0))
+  }
+  if (cardsByCompany.size === 0) return result
+
+  await Promise.all([...cardsByCompany.entries()].map(async ([companyId, cards]) => {
+    try {
+      const cardIds = [...cards.keys()]
+      for (const batch of chunkValues(cardIds, CHANGE_QUERY_CHUNK_SIZE)) {
+        const { data, error } = await db
+          .schema('logistica')
+          .from('sales_order_invoice_attempts')
+          .select('card_id, status, current_bsale_nv_id, created_at')
+          .eq('company_id', companyId)
+          .in('card_id', batch)
+          .order('created_at', { ascending: false })
+        if (error) throw error
+        const settled = new Set<string>()
+        for (const raw of (data ?? []) as Array<Record<string, unknown>>) {
+          const cardId = String(raw.card_id ?? '')
+          if (!cardId || !cards.has(cardId) || settled.has(cardId)) continue
+          const cardNvId = cards.get(cardId) ?? 0
+          const attemptNvId = toFiniteNumberOrNull(raw.current_bsale_nv_id)
+          if (cardNvId > 0 && attemptNvId != null && attemptNvId !== cardNvId) continue
+          settled.add(cardId)
+          const status = String(raw.status ?? '')
+          if (PREPARATION_V2_ATTEMPT_ALERT_STATUSES.has(status)) result.set(cardId, status)
+        }
+      }
+    } catch (error) {
+      console.error('[getPreparationBoardV2] invoice attempts skipped:', error)
+    }
+  }))
+
+  return result
+}
+
+async function loadPreparationV2CreditNoteAttemptAlertStatuses(
+  db: ReturnType<typeof createAdminClient>,
+  rows: Array<Record<string, unknown>>,
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>()
+  const cardsByCompany = new Map<string, string[]>()
+  for (const raw of rows) {
+    if (String(raw.status ?? '') !== 'INVOICED_READY_FOR_ROUTE') continue
+    const companyId = String(raw.company_id ?? '')
+    const cardId = String(raw.card_id ?? '')
+    if (!companyId || !cardId) continue
+    const list = cardsByCompany.get(companyId)
+    if (list) list.push(cardId)
+    else cardsByCompany.set(companyId, [cardId])
+  }
+  if (cardsByCompany.size === 0) return result
+
+  await Promise.all([...cardsByCompany.entries()].map(async ([companyId, cardIds]) => {
+    try {
+      for (const batch of chunkValues([...new Set(cardIds)], CHANGE_QUERY_CHUNK_SIZE)) {
+        const { data, error } = await db
+          .schema('logistica')
+          .from('sales_order_credit_note_attempts')
+          .select('card_id, status, created_at')
+          .eq('company_id', companyId)
+          .in('card_id', batch)
+          .order('created_at', { ascending: false })
+        if (error) throw error
+        const settled = new Set<string>()
+        for (const raw of (data ?? []) as Array<Record<string, unknown>>) {
+          const cardId = String(raw.card_id ?? '')
+          if (!cardId || settled.has(cardId)) continue
+          settled.add(cardId)
+          const status = String(raw.status ?? '')
+          if (PREPARATION_V2_ATTEMPT_ALERT_STATUSES.has(status)) result.set(cardId, status)
+        }
+      }
+    } catch (error) {
+      console.error('[getPreparationBoardV2] credit note attempts skipped:', error)
+    }
+  }))
+
+  return result
+}
+
 /**
  * Board V2 rápido: lectura del read model de tarjetas + detección de cambios
  * Bsale contra el espejo sincronizado + estado local de cliente y conteo de
@@ -7649,6 +7874,7 @@ export async function getPreparationBoardV2(): Promise<PreparationBoardV2Result>
       error: error instanceof Error ? error.message : 'No autorizado',
       isOperatorBodega: false,
       canManagePreparation: false,
+      viewer_user_id: null,
     }
   }
 
@@ -7680,6 +7906,7 @@ export async function getPreparationBoardV2(): Promise<PreparationBoardV2Result>
         error: 'No se pudo cargar el tablero de Preparación V2.',
         isOperatorBodega: access.isOperatorBodega,
         canManagePreparation: access.canManagePreparation,
+        viewer_user_id: access.user.id,
       }
     }
 
@@ -7698,24 +7925,54 @@ export async function getPreparationBoardV2(): Promise<PreparationBoardV2Result>
         .filter((id): id is string => typeof id === 'string' && id.length > 0),
     )]
 
-    const [nameById, commercialStatusByCard, saleConditionMissingByCard, clientInvoiceDataMissingByCard, invoiceCancelledByCreditNoteByCard, commercialVerificationPendingByCard, linesCountByCard, changeStates] = await Promise.all([
-      (async () => {
-        const names = new Map<string, string>()
-        if (userIds.length === 0) return names
-        const { data: users, error: usersError } = await db
-          .from('users')
-          .select('id, nombre, apellido')
-          .in('id', userIds)
+    const openAuditRowsPromise = loadPreparationV2OpenAuditRows(db, rows)
 
-        if (usersError) {
-          console.error('[getPreparationBoardV2] users lookup error:', usersError)
-        } else {
-          for (const user of users ?? []) {
-            const name = `${user.nombre ?? ''} ${user.apellido ?? ''}`.trim()
-            if (name) names.set(String(user.id), name)
+    const [
+      userLookup,
+      commercialStatusByCard,
+      saleConditionMissingByCard,
+      clientInvoiceDataMissingByCard,
+      invoiceCancelledByCreditNoteByCard,
+      commercialVerificationPendingByCard,
+      linesCountByCard,
+      changeStates,
+      openCommercialIncidentsByCard,
+      invoiceAttemptAlertByCard,
+      creditNoteAttemptAlertByCard,
+    ] = await Promise.all([
+      (async () => {
+        const openAuditRows = await openAuditRowsPromise
+        const auditUserIds = [...new Set(
+          [...openAuditRows.values()]
+            .flatMap(row => [row.assigned_auditor_user_id, row.locked_by_user_id])
+            .filter((id): id is string => typeof id === 'string' && id.length > 0),
+        )]
+        const allUserIds = [...new Set([...userIds, ...auditUserIds])]
+        const names = new Map<string, string>()
+        if (allUserIds.length > 0) {
+          const { data: users, error: usersError } = await db
+            .from('users')
+            .select('id, nombre, apellido')
+            .in('id', allUserIds)
+
+          if (usersError) {
+            console.error('[getPreparationBoardV2] users lookup error:', usersError)
+          } else {
+            for (const user of users ?? []) {
+              const name = `${user.nombre ?? ''} ${user.apellido ?? ''}`.trim()
+              if (name) names.set(String(user.id), name)
+            }
           }
         }
-        return names
+        const auditLocksByCard = new Map<string, PreparationV2AuditLockInfo>()
+        for (const [cardId, audit] of openAuditRows.entries()) {
+          auditLocksByCard.set(cardId, {
+            locked_by_user_id: audit.locked_by_user_id,
+            locked_by_user_name: audit.locked_by_user_id ? names.get(audit.locked_by_user_id) ?? null : null,
+            assigned_auditor_user_name: audit.assigned_auditor_user_id ? names.get(audit.assigned_auditor_user_id) ?? null : null,
+          })
+        }
+        return { nameById: names, auditLocksByCard }
       })(),
       loadPreparationV2ClientCommercialStatuses(rows),
       loadPreparationV2SaleConditionMissing(
@@ -7773,11 +8030,16 @@ export async function getPreparationBoardV2(): Promise<PreparationBoardV2Result>
           return new Map<string, BoardChangeState>()
         }
       })(),
+      loadPreparationV2OpenCommercialIncidentCounts(db, rows),
+      loadPreparationV2InvoiceAttemptAlertStatuses(db, rows),
+      loadPreparationV2CreditNoteAttemptAlertStatuses(db, rows),
     ])
+    const { nameById, auditLocksByCard } = userLookup
 
     const cards: SalesOrderPreparationCardV2[] = rows.map(row => {
       const cardId = String(row.card_id)
       const commercialInfo = commercialStatusByCard.get(cardId)
+      const auditLock = auditLocksByCard.get(cardId)
       return mapBoardRowToCardV2(row, nameById, changeStates.get(cardId), {
         lines_count: linesCountByCard.get(cardId) ?? null,
         client_commercial_status: commercialInfo?.status ?? 'UNKNOWN',
@@ -7788,6 +8050,12 @@ export async function getPreparationBoardV2(): Promise<PreparationBoardV2Result>
         client_invoice_data_missing: (clientInvoiceDataMissingByCard.get(cardId)?.length ?? 0) > 0,
         client_invoice_missing_attributes: clientInvoiceDataMissingByCard.get(cardId) ?? [],
         invoice_cancelled_by_credit_note: invoiceCancelledByCreditNoteByCard.get(cardId) === true,
+        open_commercial_incident_count: openCommercialIncidentsByCard.get(cardId) ?? 0,
+        invoice_attempt_status: invoiceAttemptAlertByCard.get(cardId) ?? null,
+        credit_note_attempt_status: creditNoteAttemptAlertByCard.get(cardId) ?? null,
+        audit_locked_by_user_id: auditLock?.locked_by_user_id ?? null,
+        audit_locked_by_user_name: auditLock?.locked_by_user_name ?? null,
+        audit_assigned_auditor_user_name: auditLock?.assigned_auditor_user_name ?? null,
       })
     })
     // Regla de negocio: una factura anulada por Nota de Crédito total cierra
@@ -7800,6 +8068,7 @@ export async function getPreparationBoardV2(): Promise<PreparationBoardV2Result>
       error: null,
       isOperatorBodega: access.isOperatorBodega,
       canManagePreparation: access.canManagePreparation,
+      viewer_user_id: access.user.id,
     }
   } catch (error) {
     console.error('[getPreparationBoardV2] unexpected error:', error)
@@ -7809,6 +8078,7 @@ export async function getPreparationBoardV2(): Promise<PreparationBoardV2Result>
       error: 'No se pudo cargar el tablero de Preparación V2.',
       isOperatorBodega: access.isOperatorBodega,
       canManagePreparation: access.canManagePreparation,
+      viewer_user_id: access.user.id,
     }
   }
 }

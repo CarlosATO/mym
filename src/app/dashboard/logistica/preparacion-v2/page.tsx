@@ -15,6 +15,7 @@ export default async function PreparacionV2Page() {
       initialError={result.error}
       initialIsOperatorBodega={result.isOperatorBodega}
       initialCanManagePreparation={result.canManagePreparation}
+      initialViewerUserId={result.viewer_user_id}
     />
   )
 }

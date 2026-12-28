@@ -373,6 +373,66 @@ export async function emitSalesOrderCreditNoteV2(
       invoiceNumber,
     }
 
+    // Equivalente al JOIN route_guide_items ↔ route_guides: bloquea NC si la factura
+    // pertenece a una guía activa (DRAFT/DISPATCHED) con ítem VALID, por ID o folio legado.
+    const [{ data: guideItemsById, error: guideItemsByIdError }, { data: guideItemsByNumber, error: guideItemsByNumberError }] = await Promise.all([
+      admin
+        .schema('logistica')
+        .from('route_guide_items')
+        .select('route_guide_id')
+        .eq('company_id', card.company_id)
+        .eq('validation_status', 'VALID')
+        .eq('invoice_bsale_id', invoiceId)
+        .limit(20),
+      admin
+        .schema('logistica')
+        .from('route_guide_items')
+        .select('route_guide_id')
+        .eq('company_id', card.company_id)
+        .eq('validation_status', 'VALID')
+        .is('invoice_bsale_id', null)
+        .eq('invoice_number', invoiceNumber)
+        .limit(20),
+    ])
+    if (guideItemsByIdError || guideItemsByNumberError) {
+      return baseResult(
+        cardId,
+        'PREVALIDATION_FAILED',
+        `No se pudo verificar si la factura está en una Guía de Ruta activa: ${guideItemsByIdError?.message ?? guideItemsByNumberError?.message ?? 'error desconocido'}`,
+        base,
+      )
+    }
+    const activeGuideCandidateIds = [...new Set(
+      [...(guideItemsById ?? []), ...(guideItemsByNumber ?? [])]
+        .map(row => String((row as { route_guide_id?: unknown }).route_guide_id ?? ''))
+        .filter(Boolean),
+    )]
+    if (activeGuideCandidateIds.length > 0) {
+      const { data: activeGuides, error: activeGuidesError } = await admin
+        .schema('logistica')
+        .from('route_guides')
+        .select('id, guide_number, status')
+        .eq('company_id', card.company_id)
+        .in('id', activeGuideCandidateIds)
+        .in('status', ['DRAFT', 'DISPATCHED'])
+        .order('guide_number', { ascending: false })
+        .limit(1)
+      if (activeGuidesError) {
+        return baseResult(cardId, 'PREVALIDATION_FAILED', `No se pudo verificar la Guía de Ruta activa de la factura: ${activeGuidesError.message}`, base)
+      }
+      const activeGuide = (activeGuides ?? [])[0] as { guide_number?: unknown; status?: unknown } | undefined
+      if (activeGuide) {
+        const guideNumber = textOrNull(activeGuide.guide_number) ?? 'sin folio'
+        const guideStatus = textOrNull(activeGuide.status) ?? 'desconocido'
+        return baseResult(
+          cardId,
+          'PREVALIDATION_FAILED',
+          `No se puede emitir Nota de Crédito porque la factura está asignada a una Guía de Ruta activa (${guideNumber}/${guideStatus}). Retírala o anula la guía primero.`,
+          base,
+        )
+      }
+    }
+
     const { data: cancelledData, error: cancelledError } = await admin
       .schema('logistica')
       .rpc('invoice_fully_cancelled_by_credit_note', {

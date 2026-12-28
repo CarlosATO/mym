@@ -1,7 +1,7 @@
 'use client'
 
 import { Fragment, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, ArrowLeft, ArrowRight, Building2, CheckCheck, CheckCircle2, ClipboardCheck, FileMinus, FileText, Flag, Hash, Loader2, MapPin, Package, Phone, Printer, RefreshCw, ShieldAlert, ShieldCheck, User, X } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, ArrowRight, Building2, CheckCheck, CheckCircle2, ClipboardCheck, FileMinus, FileText, Flag, Hash, Loader2, MapPin, Package, Phone, Printer, RefreshCw, Route, ShieldAlert, ShieldCheck, User, X } from 'lucide-react'
 import { toast } from 'sonner'
 import {
   confirmPreparationAuditLineV2,
@@ -88,6 +88,35 @@ function formatLongDate(value: string | null): string {
   const date = parseDateOnly(value)
   if (!date) return '—'
   return date.toLocaleDateString('es-CL', { day: 'numeric', month: 'long', year: 'numeric' })
+}
+
+type AttemptAlertMeta = {
+  tone: 'reconciliation' | 'submitting'
+  label: string
+  message: string
+}
+
+function getAttemptAlertMeta(
+  status: string | null | undefined,
+  kind: 'invoice' | 'credit_note',
+): AttemptAlertMeta | null {
+  if (!status) return null
+  const subject = kind === 'invoice' ? 'facturación' : 'Nota de Crédito'
+  if (status === 'SUBMITTING') {
+    return {
+      tone: 'submitting',
+      label: 'Emisión en curso',
+      message: `Existe una emisión de ${subject} en curso para esta tarjeta.`,
+    }
+  }
+  if (status === 'UNKNOWN' || status === 'RECONCILIATION_REQUIRED') {
+    return {
+      tone: 'reconciliation',
+      label: 'Reconciliación requerida',
+      message: `La emisión de ${subject} quedó en estado ${status} y requiere reconciliación antes de reintentar.`,
+    }
+  }
+  return null
 }
 
 function DetailSkeletonBlock({ className = '' }: { className?: string }) {
@@ -209,6 +238,8 @@ export function SalesOrderDetailV2({
   canInvoice = false,
   onInvoice,
   onViewInvoice,
+  onPrepareRouteGuide,
+  isPreparingRouteGuide = false,
   canVerifyClientCommercial = false,
   onClientCommercialStatusChange,
   canVerifyCommercialVerification = false,
@@ -231,6 +262,8 @@ export function SalesOrderDetailV2({
   canInvoice?: boolean
   onInvoice?: (card: SalesOrderPreparationCardV2) => void
   onViewInvoice?: (card: SalesOrderPreparationCardV2) => void
+  onPrepareRouteGuide?: (card: SalesOrderPreparationCardV2) => void | Promise<void>
+  isPreparingRouteGuide?: boolean
   canVerifyClientCommercial?: boolean
   onClientCommercialStatusChange?: (cardId: string, result: {
     status: 'BLOCKED' | 'UNBLOCKED' | 'UNKNOWN'
@@ -321,6 +354,18 @@ export function SalesOrderDetailV2({
   const auditPreparerName = audit?.preparer_name || card.locked_by_user_name || card.assigned_user_name || '—'
   const hasBsaleChange = detail ? detail.has_bsale_change : card.has_bsale_change === true
   const isClientBlocked = card.client_commercially_blocked === true || card.client_commercial_status === 'BLOCKED'
+  const isClientUnknown = !isClientBlocked
+    && (!card.client_commercial_status || card.client_commercial_status === 'UNKNOWN')
+  const openCommercialIncidentCount = Math.max(0, Number(card.open_commercial_incident_count ?? 0) || 0)
+  const attemptAlerts = [
+    getAttemptAlertMeta(card.invoice_attempt_status, 'invoice'),
+    getAttemptAlertMeta(card.credit_note_attempt_status, 'credit_note'),
+  ].filter((alert): alert is AttemptAlertMeta => alert !== null)
+  const attemptAlertTone = attemptAlerts.some(alert => alert.tone === 'reconciliation')
+    ? 'reconciliation'
+    : attemptAlerts.length > 0
+      ? 'submitting'
+      : null
   const isPendingInvoice = card.status === 'AUDITED' || card.status === 'READY_TO_INVOICE'
   const isSaleConditionMissing = isPendingInvoice && card.sale_condition_missing === true
   const isCommercialVerificationPending = isPendingInvoice && card.commercial_verification_pending === true
@@ -1176,6 +1221,82 @@ export function SalesOrderDetailV2({
                       {isVerifyingClientCommercial ? 'Verificando…' : 'Verificar en Bsale'}
                     </button>
                   )}
+                </div>
+              )}
+
+              {isClientUnknown && (
+                <div
+                  role="status"
+                  data-testid={`detail-client-unknown-${card.card_id}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300/80 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                    <div>
+                      <p className="font-bold">Estado comercial del cliente no verificado</p>
+                      <p className="mt-0.5 text-[11px] leading-snug text-amber-900/90">
+                        El cliente de la NV #{card.nv_folio} aún no tiene verificada su condición de bloqueo en Bsale.
+                      </p>
+                    </div>
+                  </div>
+                  {canVerifyClientCommercial && (
+                    <button
+                      type="button"
+                      disabled={isVerifyingClientCommercial}
+                      onClick={() => void handleVerifyClientCommercial()}
+                      title="Consultar estado del cliente en Bsale"
+                      className="inline-flex items-center gap-1 rounded border border-amber-300 bg-white px-2 py-1 text-[10px] font-bold text-amber-900 transition-colors hover:bg-amber-100 disabled:opacity-60"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${isVerifyingClientCommercial ? 'animate-spin' : ''}`} aria-hidden="true" />
+                      {isVerifyingClientCommercial ? 'Verificando…' : 'Verificar en Bsale'}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {openCommercialIncidentCount > 0 && (
+                <div
+                  role="alert"
+                  data-testid={`detail-open-commercial-incidents-${card.card_id}`}
+                  className="rounded-lg border border-red-300/80 bg-red-50 px-3.5 py-2.5 text-xs text-red-950"
+                >
+                  <p className="flex items-center gap-1.5 font-bold">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-red-700" aria-hidden="true" />
+                    {openCommercialIncidentCount} incidencia{openCommercialIncidentCount === 1 ? '' : 's'} comercial{openCommercialIncidentCount === 1 ? '' : 'es'} abierta{openCommercialIncidentCount === 1 ? '' : 's'}
+                  </p>
+                  <p className="mt-0.5 text-[11px] leading-snug text-red-900/90">
+                    La NV mantiene tareas comerciales pendientes de regularización. Revísalas antes de facturar.
+                  </p>
+                </div>
+              )}
+
+              {attemptAlerts.length > 0 && (
+                <div
+                  role="alert"
+                  data-testid={`detail-attempt-alert-${card.card_id}`}
+                  className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                    attemptAlertTone === 'reconciliation'
+                      ? 'border-rose-300/80 bg-rose-50 text-rose-950'
+                      : 'border-amber-300/80 bg-amber-50 text-amber-950'
+                  }`}
+                >
+                  <p className="flex items-center gap-1.5 font-bold">
+                    <AlertTriangle
+                      className={`h-4 w-4 shrink-0 ${attemptAlertTone === 'reconciliation' ? 'text-rose-700' : 'text-amber-700'}`}
+                      aria-hidden="true"
+                    />
+                    {attemptAlertTone === 'reconciliation' ? 'Reconciliación requerida' : 'Emisión en curso'}
+                  </p>
+                  {attemptAlerts.map((alert, index) => (
+                    <p
+                      key={`${alert.tone}-${index}`}
+                      className={`mt-0.5 text-[11px] leading-snug ${
+                        attemptAlertTone === 'reconciliation' ? 'text-rose-900/90' : 'text-amber-900/90'
+                      }`}
+                    >
+                      {alert.message}
+                    </p>
+                  ))}
                 </div>
               )}
 
@@ -2098,6 +2219,19 @@ export function SalesOrderDetailV2({
                     >
                       <FileText className="h-3.5 w-3.5" />
                       Ver factura
+                    </button>
+                  )}
+
+                  {isInvoiced && !isCancelledByCreditNote && Boolean(card.invoice_folio) && onPrepareRouteGuide && (
+                    <button
+                      type="button"
+                      onClick={() => void onPrepareRouteGuide(card)}
+                      disabled={isPreparingRouteGuide}
+                      title="Abrir Guías de Ruta con la factura confirmada de esta NV"
+                      className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#D1C7BD] bg-white px-3 py-2 text-xs font-semibold text-[#322D29]/80 shadow-xs transition-colors hover:border-[#72383D]/40 hover:bg-[#F5F0EA] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {isPreparingRouteGuide ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Route className="h-3.5 w-3.5" />}
+                      {isPreparingRouteGuide ? 'Preparando guía…' : 'Preparar Guía de Ruta'}
                     </button>
                   )}
 

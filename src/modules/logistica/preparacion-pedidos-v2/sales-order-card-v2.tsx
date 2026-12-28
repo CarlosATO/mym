@@ -25,10 +25,46 @@ function formatFullDate(value: string | null): string | null {
   return date.toLocaleDateString('es-CL', { day: '2-digit', month: 'long', year: 'numeric' })
 }
 
-function lockLabel(card: SalesOrderPreparationCardV2): string | null {
+function lockLabel(card: SalesOrderPreparationCardV2, viewerUserId: string | null): string | null {
   if (card.status !== 'IN_PREPARATION') return null
   if (!card.locked_by_user_id) return 'Sin responsable asignado'
-  return `En preparación por ${card.locked_by_user_name || 'otro usuario'}`
+  if (viewerUserId && card.locked_by_user_id === viewerUserId) return 'Tu preparación'
+  return `Por ${card.locked_by_user_name || 'otro usuario'}`
+}
+
+function auditLabel(card: SalesOrderPreparationCardV2, viewerUserId: string | null): string | null {
+  if (card.status !== 'IN_AUDIT') return null
+  if (card.audit_locked_by_user_id && viewerUserId && card.audit_locked_by_user_id === viewerUserId) return 'Tu auditoría'
+  const auditorName = card.audit_locked_by_user_name
+    || card.audit_assigned_auditor_user_name
+    || null
+  if (card.audit_locked_by_user_id && !auditorName) return 'Audita: otro usuario'
+  return auditorName ? `Audita: ${auditorName}` : 'Sin auditor'
+}
+
+function attemptAlertMeta(card: SalesOrderPreparationCardV2): {
+  label: string
+  title: string
+  tone: 'reconciliation' | 'submitting'
+} | null {
+  const statuses = [card.invoice_attempt_status, card.credit_note_attempt_status]
+    .filter((status): status is string => typeof status === 'string' && status.length > 0)
+  if (statuses.length === 0) return null
+  if (statuses.some(status => status === 'UNKNOWN' || status === 'RECONCILIATION_REQUIRED')) {
+    return {
+      label: 'Reconciliación requerida',
+      title: 'Existe un intento de emisión pendiente de conciliación. Revísalo antes de reintentar.',
+      tone: 'reconciliation',
+    }
+  }
+  if (statuses.includes('SUBMITTING')) {
+    return {
+      label: 'Emisión en curso',
+      title: 'Existe una emisión en curso para esta tarjeta. Espera su confirmación antes de reintentar.',
+      tone: 'submitting',
+    }
+  }
+  return null
 }
 
 function statusLabel(status: string): string {
@@ -56,8 +92,12 @@ export function SalesOrderCardV2({
   onViewInvoice,
   isDragOverlay = false,
   dragDisabled = false,
+  viewerUserId = null,
+  costStatus = null,
 }: {
   card: SalesOrderPreparationCardV2
+  viewerUserId?: string | null
+  costStatus?: 'COMPLETE' | 'PARTIAL' | 'UNAVAILABLE' | null
   onOpen: () => void
   onReviewBsaleChange?: (card: SalesOrderPreparationCardV2) => void
   onMoveCard?: (card: SalesOrderPreparationCardV2, targetStatus: string) => void | Promise<void>
@@ -84,16 +124,26 @@ export function SalesOrderCardV2({
   const [isVerifyingCommercial, setIsVerifyingCommercial] = useState(false)
   const previousMove = getPreparationV2AdjacentMoveTarget(card.status, -1)
   const nextMove = getPreparationV2AdjacentMoveTarget(card.status, 1)
+  const isLockedByOther = card.status === 'IN_PREPARATION'
+    && Boolean(card.locked_by_user_id)
+    && Boolean(viewerUserId)
+    && card.locked_by_user_id !== viewerUserId
+  const isAuditLockedByOther = card.status === 'IN_AUDIT'
+    && Boolean(card.audit_locked_by_user_id)
+    && Boolean(viewerUserId)
+    && card.audit_locked_by_user_id !== viewerUserId
   const canDrag = !isDragOverlay
     && !dragDisabled
     && !isMoving
+    && !isLockedByOther
+    && !isAuditLockedByOther
     && card.status !== 'INVOICED_READY_FOR_ROUTE'
     && card.invoice_cancelled_by_credit_note !== true
     && Boolean(previousMove || nextMove)
   const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
     id: isDragOverlay ? `preparation-v2-overlay-${card.card_id}` : `preparation-v2-card-${card.card_id}`,
     data: { card },
-    disabled: !canDrag,
+    disabled: !canDrag || isLockedByOther || isAuditLockedByOther,
   })
   const routeDate = formatShortDate(card.route_date)
   const routeFullDate = formatFullDate(card.route_date)
@@ -110,6 +160,11 @@ export function SalesOrderCardV2({
   const hasBsaleChange = card.has_bsale_change === true
   const linesCount = card.lines_count ?? null
   const linesLabel = linesCount == null ? null : `${linesCount} ${linesCount === 1 ? 'línea' : 'líneas'}`
+  const openCommercialIncidentCount = Math.max(0, Number(card.open_commercial_incident_count ?? 0) || 0)
+  const attemptAlert = attemptAlertMeta(card)
+  const isCostUnavailable = costStatus === 'UNAVAILABLE'
+  const isCostPartial = costStatus === 'PARTIAL'
+  const hasCostWarning = isCostUnavailable || isCostPartial
   const isClientBlocked = card.client_commercially_blocked === true || card.client_commercial_status === 'BLOCKED'
   const isClientUnknown = !card.client_commercial_status || card.client_commercial_status === 'UNKNOWN'
   const isPendingInvoice = card.status === 'AUDITED' || card.status === 'READY_TO_INVOICE'
@@ -130,7 +185,9 @@ export function SalesOrderCardV2({
     ? (card.invoice_folio ? `Factura #${card.invoice_folio}` : 'Factura disponible')
     : isFinalized
       ? 'Pendiente de facturación'
-      : lockLabel(card)
+      : card.status === 'IN_AUDIT'
+        ? auditLabel(card, viewerUserId)
+        : lockLabel(card, viewerUserId)
   const responsibilityTone = isInvoiced
     ? 'text-emerald-700'
     : isFinalized
@@ -292,25 +349,64 @@ export function SalesOrderCardV2({
         )}
       </div>
 
-      {hasBsaleChange && (
-        <button
-          type="button"
-          data-card-action
-          onPointerDown={event => event.stopPropagation()}
-          onClick={event => {
-            event.stopPropagation()
-            onReviewBsaleChange?.(card)
-          }}
-          onDoubleClick={event => event.stopPropagation()}
-          title={card.bsale_change_diff?.summary?.length
-            ? `Cambios detectados en Bsale: ${card.bsale_change_diff.summary.slice(0, 2).join(' · ')}`
-            : 'Cambios detectados en Bsale. Revisar.'}
-          aria-label={`Revisar cambios detectados en Bsale de NV ${card.nv_folio}`}
-          className="mt-1 inline-flex max-w-full items-center gap-1 rounded border border-red-300 bg-red-50 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-red-700 transition-colors hover:bg-red-100 focus:outline-none focus:ring-1 focus:ring-red-500"
-        >
-          <Flag className="h-2.5 w-2.5 shrink-0 fill-red-600 text-red-600" aria-hidden="true" />
-          <span className="truncate">Cambios Bsale</span>
-        </button>
+      {(hasBsaleChange || openCommercialIncidentCount > 0 || attemptAlert || hasCostWarning) && (
+        <div className="mt-1 flex flex-wrap items-center gap-1">
+          {hasBsaleChange && (
+            <button
+              type="button"
+              data-card-action
+              onPointerDown={event => event.stopPropagation()}
+              onClick={event => {
+                event.stopPropagation()
+                onReviewBsaleChange?.(card)
+              }}
+              onDoubleClick={event => event.stopPropagation()}
+              title={card.bsale_change_diff?.summary?.length
+                ? `Cambios detectados en Bsale: ${card.bsale_change_diff.summary.slice(0, 2).join(' · ')}`
+                : 'Cambios detectados en Bsale. Revisar.'}
+              aria-label={`Revisar cambios detectados en Bsale de NV ${card.nv_folio}`}
+              className="inline-flex max-w-full items-center gap-1 rounded border border-red-300 bg-red-50 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-red-700 transition-colors hover:bg-red-100 focus:outline-none focus:ring-1 focus:ring-red-500"
+            >
+              <Flag className="h-2.5 w-2.5 shrink-0 fill-red-600 text-red-600" aria-hidden="true" />
+              <span className="truncate">Cambios Bsale</span>
+            </button>
+          )}
+          {openCommercialIncidentCount > 0 && (
+            <span
+              data-testid={`card-open-commercial-incidents-${card.card_id}`}
+              title={`${openCommercialIncidentCount} incidencia${openCommercialIncidentCount === 1 ? '' : 's'} comercial${openCommercialIncidentCount === 1 ? '' : 'es'} abierta${openCommercialIncidentCount === 1 ? '' : 's'}`}
+              className="inline-flex shrink-0 items-center gap-0.5 rounded border border-red-300 bg-red-50 px-1.5 py-0.5 text-[10px] font-bold leading-none text-red-700"
+            >
+              <AlertTriangle className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+              {openCommercialIncidentCount} inc.
+            </span>
+          )}
+          {attemptAlert && (
+            <span
+              data-testid={`card-attempt-alert-${card.card_id}`}
+              title={attemptAlert.title}
+              className={`inline-flex shrink-0 items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] font-bold leading-none ${
+                attemptAlert.tone === 'reconciliation'
+                  ? 'border-rose-300 bg-rose-50 text-rose-800'
+                  : 'border-amber-300 bg-amber-50 text-amber-900'
+              }`}
+            >
+              <AlertTriangle className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+              {attemptAlert.label}
+            </span>
+          )}
+          {hasCostWarning && (
+            <span
+              data-testid={`card-cost-status-${card.card_id}`}
+              title={isCostUnavailable
+                ? 'Esta NV no tiene costo de compra identificado para sus líneas.'
+                : 'Esta NV tiene parte de sus líneas sin costo de compra identificado.'}
+              className="inline-flex shrink-0 items-center rounded border border-amber-200 bg-amber-50/70 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[#806238]"
+            >
+              {isCostUnavailable ? 'Sin costo' : 'Costo parcial'}
+            </span>
+          )}
+        </div>
       )}
 
       <p
