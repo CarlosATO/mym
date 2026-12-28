@@ -1,11 +1,12 @@
 'use client'
 
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import Link from 'next/link'
 import { Menu } from 'lucide-react'
 import { getActiveCompany, type Company } from '@/app/actions/companies'
 import { cn } from '@/lib/utils'
 import { ModuleSidebar } from './module-sidebar'
+import { ModuleSubItemSelectContext, type ModuleSubItemSelectHandler } from './module-shell-subnav-context'
 import { resolveSidebarState, type ViewportMode } from './module-sidebar-state'
 import { financialThemeStyle } from './theme-variants'
 import {
@@ -38,6 +39,7 @@ type ModuleShellProps = {
   themeVariant?: 'default' | 'financial'
   hideSidebar?: boolean
   breadcrumbAccessoryId?: string
+  onSubItemSelect?: ModuleSubItemSelectHandler
 }
 
 const STORAGE_KEY = 'mym:erp-sidebar-collapsed'
@@ -63,6 +65,7 @@ export function ModuleShell({
   themeVariant = 'default',
   hideSidebar = false,
   breadcrumbAccessoryId,
+  onSubItemSelect,
 }: ModuleShellProps) {
   const pathname = usePathname()
   const searchParams = useSearchParams()
@@ -72,6 +75,21 @@ export function ModuleShell({
   const [mobileOpen, setMobileOpen] = useState(false)
   const [railOpen, setRailOpen] = useState(true)
   const [openSubPanelId, setOpenSubPanelId] = useState<string | null>(null)
+  const subItemHandlerRef = useRef<ModuleSubItemSelectHandler | null>(null)
+  const registerSubItemHandler = useCallback((handler: ModuleSubItemSelectHandler) => {
+    subItemHandlerRef.current = handler
+    return () => {
+      if (subItemHandlerRef.current === handler) subItemHandlerRef.current = null
+    }
+  }, [])
+  const subItemContextValue = useMemo(() => ({ register: registerSubItemHandler }), [registerSubItemHandler])
+  const handleSubItemSelect = useCallback((selection: { subItem: ModuleNavItem; href: string; pathname: string }) => {
+    const targetPathname = selection.href.split(/[?#]/)[0]
+    if (targetPathname !== pathname) return false
+    const handler = subItemHandlerRef.current ?? onSubItemSelect
+    if (!handler) return false
+    return handler({ ...selection, pathname })
+  }, [pathname, onSubItemSelect])
   const isWideViewport = useViewportQuery(WIDE_VIEWPORT_QUERY)
   const isMobileViewport = useViewportQuery(MOBILE_VIEWPORT_QUERY)
   const viewport: ViewportMode = isMobileViewport ? 'mobile' : isWideViewport ? 'wide' : 'medium'
@@ -197,82 +215,97 @@ export function ModuleShell({
   )
 
   return (
-    <div
-      className="min-h-screen bg-theme-bg text-foreground"
-      data-legacy-padding={legacyPaddingContract}
-      style={themeVariant === 'financial' ? financialThemeStyle : undefined}
-    >
+    <ModuleSubItemSelectContext.Provider value={subItemContextValue}>
+      <div
+        className="min-h-screen bg-theme-bg text-foreground"
+        data-legacy-padding={legacyPaddingContract}
+        style={themeVariant === 'financial' ? financialThemeStyle : undefined}
+      >
 
-      {mobileDrawerOpen && <button aria-label="Cerrar navegación" className="fixed inset-0 z-30 bg-theme-sidebar-bg/70 md:hidden" onClick={() => setMobileOpen(false)} />}
-      {mediumOverlayOpen && <button aria-label="Cerrar navegación" className="fixed inset-0 z-30 bg-theme-sidebar-bg/50" onClick={() => setTemporaryExpanded(false)} />}
+        {mobileDrawerOpen && <button aria-label="Cerrar navegación" className="fixed inset-0 z-30 bg-theme-sidebar-bg/70 md:hidden" onClick={() => setMobileOpen(false)} />}
+        {mediumOverlayOpen && <button aria-label="Cerrar navegación" className="fixed inset-0 z-30 bg-theme-sidebar-bg/50" onClick={() => setTemporaryExpanded(false)} />}
 
-      {!hideSidebar && <ModuleSidebar
-        identity={identity}
-        navigation={navigation}
-        expanded={sidebarState.expanded}
-        railOpen={railOpen}
-        mobileOpen={mobileDrawerOpen}
-        mobileViewport={viewport === 'mobile'}
-        permissions={permissions}
-        variant={sidebarVariant}
-        onToggle={toggleSidebar}
-        onNavigate={closeOverlays}
-        onItemClick={handleSidebarItemClick}
-      />}
+        {!hideSidebar && <ModuleSidebar
+          identity={identity}
+          navigation={navigation}
+          expanded={sidebarState.expanded}
+          railOpen={railOpen}
+          mobileOpen={mobileDrawerOpen}
+          mobileViewport={viewport === 'mobile'}
+          permissions={permissions}
+          variant={sidebarVariant}
+          onToggle={toggleSidebar}
+          onNavigate={closeOverlays}
+          onItemClick={handleSidebarItemClick}
+          onSubItemSelect={handleSubItemSelect}
+        />}
 
-      {showSubPanel && (
-        <aside
-          id="module-subpanel"
-          aria-label={subPanelTitle ? `Opciones de ${subPanelTitle}` : 'Submenú'}
-          className="hidden md:fixed md:left-[92px] md:top-12 md:z-30 md:flex md:h-[calc(100vh-3rem)] md:w-[216px] md:flex-col md:overflow-hidden md:rounded-2xl md:border md:border-theme-border/70 md:bg-theme-surface md:shadow-md motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-left-1 motion-safe:duration-150"
-        >
-          <div className="shrink-0 px-4 pb-1 pt-4">
-            <p className="truncate text-[13px] font-semibold text-theme-text">
-              {subPanelTitle}
-            </p>
-          </div>
-          <nav aria-label={subPanelTitle || 'Submenú'} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-1">
-            <div className="space-y-0.5">
-              {visibleSubPanelItems.map(subItem => {
-                const subHref = buildNavHref(subItem.target, searchParams)
-                const subActive = matchesActive(location, subItem.active, subItem.target)
-                return (
-                  <Link
-                    key={subItem.id}
-                    href={subHref}
-                    onClick={() => setOpenSubPanelId(null)}
-                    className={cn(
-                      'block rounded-lg px-3 py-2 text-[12px] leading-snug transition-colors',
-                      subActive
-                        ? 'bg-sky-500/12 font-semibold text-sky-700 dark:bg-sky-400/15 dark:text-sky-300'
-                        : 'font-medium text-theme-text-muted hover:bg-theme-text/5 hover:text-theme-text'
-                    )}
-                  >
-                    {subItem.label}
-                  </Link>
-                )
-              })}
-            </div>
-          </nav>
-        </aside>
-      )}
-
-      <div className={cn('pt-12 transition-[padding] duration-200', hideSidebar || !railOpen ? 'md:pl-0' : 'md:pl-[92px]')}>
-        {!hideSidebar && <div className="flex h-11 items-center gap-3 border-b border-theme-border/70 bg-theme-surface/70 px-4 md:hidden">
-          <button
-            aria-label="Abrir navegación"
-            aria-expanded={mobileDrawerOpen}
-            aria-controls="module-sidebar"
-            onClick={() => setMobileOpen(true)}
-            className="rounded-md p-1.5 text-theme-text-muted hover:bg-theme-text/10 hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+        {showSubPanel && (
+          <aside
+            id="module-subpanel"
+            aria-label={subPanelTitle ? `Opciones de ${subPanelTitle}` : 'Submenú'}
+            className="hidden md:fixed md:left-[92px] md:top-12 md:z-30 md:flex md:h-[calc(100vh-3rem)] md:w-[216px] md:flex-col md:overflow-hidden md:rounded-2xl md:border md:border-theme-border/70 md:bg-theme-surface md:shadow-md motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-left-1 motion-safe:duration-150"
           >
-            <Menu className="h-5 w-5" />
-          </button>
-          <span className="text-sm font-semibold text-theme-text">{pageTitle}</span>
-        </div>}
-        {mainContent}
+            <div className="shrink-0 px-4 pb-1 pt-4">
+              <p className="truncate text-[13px] font-semibold text-theme-text">
+                {subPanelTitle}
+              </p>
+            </div>
+            <nav aria-label={subPanelTitle || 'Submenú'} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-1">
+              <div className="space-y-0.5">
+                {visibleSubPanelItems.map(subItem => {
+                  const subHref = buildNavHref(subItem.target, searchParams)
+                  const subActive = matchesActive(location, subItem.active, subItem.target)
+                  return (
+                    <Link
+                      key={subItem.id}
+                      href={subHref}
+                      onClick={(event) => {
+                        setOpenSubPanelId(null)
+                        const isPlainLeftClick =
+                          event.button === 0 &&
+                          !event.metaKey &&
+                          !event.ctrlKey &&
+                          !event.shiftKey &&
+                          !event.altKey
+                        if (!isPlainLeftClick) return
+                        if (handleSubItemSelect({ subItem, href: subHref, pathname })) {
+                          event.preventDefault()
+                        }
+                      }}
+                      className={cn(
+                        'block rounded-lg px-3 py-2 text-[12px] leading-snug transition-colors',
+                        subActive
+                          ? 'bg-sky-500/12 font-semibold text-sky-700 dark:bg-sky-400/15 dark:text-sky-300'
+                          : 'font-medium text-theme-text-muted hover:bg-theme-text/5 hover:text-theme-text'
+                      )}
+                    >
+                      {subItem.label}
+                    </Link>
+                  )
+                })}
+              </div>
+            </nav>
+          </aside>
+        )}
+
+        <div className={cn('pt-12 transition-[padding] duration-200', hideSidebar || !railOpen ? 'md:pl-0' : 'md:pl-[92px]')}>
+          {!hideSidebar && <div className="flex h-11 items-center gap-3 border-b border-theme-border/70 bg-theme-surface/70 px-4 md:hidden">
+            <button
+              aria-label="Abrir navegación"
+              aria-expanded={mobileDrawerOpen}
+              aria-controls="module-sidebar"
+              onClick={() => setMobileOpen(true)}
+              className="rounded-md p-1.5 text-theme-text-muted hover:bg-theme-text/10 hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <span className="text-sm font-semibold text-theme-text">{pageTitle}</span>
+          </div>}
+          {mainContent}
+        </div>
       </div>
-    </div>
+    </ModuleSubItemSelectContext.Provider>
   )
 }
 

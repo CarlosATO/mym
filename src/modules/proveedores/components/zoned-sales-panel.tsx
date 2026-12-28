@@ -5,6 +5,11 @@ import { AlertCircle, ArrowDownUp, ArrowUpDown, LoaderCircle, Lock, MapPin, Sear
 import { getSupplierZonedSales } from '@/app/actions/proveedores/zoned-sales'
 import { cn } from '@/lib/utils'
 import {
+  buildProviderCacheKey,
+  buildProviderPeriodRangeKey,
+  type GrowthPrefetchController,
+} from '@/modules/proveedores/lib/growth-prefetch'
+import {
   ZONE_ORDER,
   type CommercialZone,
   type ZonedSkuRow,
@@ -17,6 +22,9 @@ interface ZonedSalesPanelProps {
   dateFrom: string
   dateTo: string
   canViewSales: boolean
+  cacheScope: string
+  prefetcher: GrowthPrefetchController
+  refreshNonce?: number
 }
 
 type MetricMode = 'amount' | 'units'
@@ -53,6 +61,9 @@ export function ZonedSalesPanel({
   dateFrom,
   dateTo,
   canViewSales,
+  cacheScope,
+  prefetcher,
+  refreshNonce = 0,
 }: ZonedSalesPanelProps) {
   const [resultState, setResultState] = useState<{
     key: string
@@ -66,35 +77,52 @@ export function ZonedSalesPanel({
   const requestSeq = useRef(0)
 
   const queryKey = canViewSales && supplierId && dateFrom && dateTo
-    ? `${supplierId}|${dateFrom}|${dateTo}`
+    ? buildProviderCacheKey({
+        cacheScope,
+        supplierId,
+        periodKey: buildProviderPeriodRangeKey(dateFrom, dateTo),
+        view: 'ventas-zonificadas',
+        subkey: 'zoned-sales',
+      })
     : null
-  const loading = Boolean(queryKey && resultState?.key !== queryKey)
-  const data = queryKey && resultState?.key === queryKey ? resultState.data : null
+  const cached = queryKey ? prefetcher.getCached<ZonedSupplierSalesResult>(queryKey) : undefined
+  const loading = Boolean(queryKey && resultState?.key !== queryKey && cached === undefined)
+  const data = queryKey
+    ? (resultState?.key === queryKey ? resultState.data : null) ?? cached ?? null
+    : null
   const error = queryKey && resultState?.key === queryKey ? resultState.error : null
 
   useEffect(() => {
     if (!queryKey) return
-
+    let cancelled = false
     const seq = ++requestSeq.current
 
-    void getSupplierZonedSales({ supplierId, dateFrom, dateTo })
-      .then((res) => {
-        if (seq !== requestSeq.current) return
-        if (!res.ok) {
-          setResultState({ key: queryKey, data: null, error: res.error })
-          return
-        }
-        setResultState({ key: queryKey, data: res.data, error: null })
+    void prefetcher
+      .fetchWithReuse(
+        queryKey,
+        async () => {
+          const res = await getSupplierZonedSales({ supplierId, dateFrom, dateTo })
+          if (!res.ok) throw new Error(res.error)
+          return res.data
+        },
+        'direct',
+      )
+      .then(({ value }) => {
+        if (cancelled || seq !== requestSeq.current) return
+        setResultState({ key: queryKey, data: value, error: null })
       })
       .catch((err) => {
-        if (seq !== requestSeq.current) return
+        if (cancelled || seq !== requestSeq.current) return
         setResultState({
           key: queryKey,
           data: null,
           error: err instanceof Error ? err.message : 'No se pudieron cargar las ventas zonificadas.',
         })
       })
-  }, [queryKey, supplierId, dateFrom, dateTo])
+    return () => {
+      cancelled = true
+    }
+  }, [queryKey, supplierId, dateFrom, dateTo, prefetcher, refreshNonce])
 
   function handleSort(nextKey: SortKey) {
     if (sortKey === nextKey) {

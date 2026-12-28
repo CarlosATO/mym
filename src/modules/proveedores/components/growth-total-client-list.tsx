@@ -3,21 +3,27 @@
 import { useEffect, useState } from 'react'
 import { getGrowthTerritory } from '@/app/actions/proveedores/growth-territory'
 import type { GrowthComparisonPeriod, GrowthTotalPage } from '@/modules/proveedores/lib/growth-territory'
-import type { createGrowthPrefetchController } from '@/modules/proveedores/lib/growth-prefetch'
+import { buildProviderCacheKey, type GrowthPrefetchController } from '@/modules/proveedores/lib/growth-prefetch'
 
 type Sort = 'net_desc' | 'net_asc' | 'name_asc' | 'name_desc' | 'units_desc' | 'units_asc'
 const money = new Intl.NumberFormat('es-CL', { style: 'currency', currency: 'CLP', maximumFractionDigits: 0 })
 const number = new Intl.NumberFormat('es-CL', { maximumFractionDigits: 2 })
 
-export function GrowthTotalClientList({ period, supplierId, from, to, search, cacheScope, prefetcher, onCustomer }: {
+export function GrowthTotalClientList({ period, supplierId, from, to, search, cacheScope, prefetcher, refreshNonce = 0, onCustomer }: {
   period: GrowthComparisonPeriod; supplierId: string; from: string; to: string; search: string; cacheScope: string
-  prefetcher: ReturnType<typeof createGrowthPrefetchController>; onCustomer: (key: string) => void
+  prefetcher: GrowthPrefetchController; refreshNonce?: number; onCustomer: (key: string) => void
 }) {
   const [page, setPage] = useState(0)
   const [sort, setSort] = useState<Sort>('net_desc')
   const [query, setQuery] = useState('')
   const [state, setState] = useState<{ key: string; data: GrowthTotalPage | null; error: string | null } | null>(null)
-  const key = JSON.stringify([cacheScope, 'total-comparison-page', supplierId, from, to, period.key, page, query, sort])
+  const key = buildProviderCacheKey({
+    cacheScope,
+    supplierId: supplierId || 'none',
+    periodKey: `${from}~${to}`,
+    view: 'distribucion',
+    subkey: `total-comparison-page:${period.key}:${page}:${query}:${sort}`,
+  })
   const initial = page === 0 && !query && sort === 'net_desc'
   useEffect(() => {
     const timer = setTimeout(() => { setPage(0); setQuery(search.trim()) }, 300)
@@ -34,7 +40,7 @@ export function GrowthTotalClientList({ period, supplierId, from, to, search, ca
     }, 'direct').then(({ value }) => { if (!cancelled) setState({ key, data: value, error: null }) })
       .catch((error: unknown) => { if (!cancelled) setState({ key, data: null, error: error instanceof Error ? error.message : 'No se pudo cargar la página.' }) })
     return () => { cancelled = true }
-  }, [initial, key, prefetcher, supplierId, from, to, period.key, page, query, sort])
+  }, [initial, key, prefetcher, supplierId, from, to, period.key, page, query, sort, refreshNonce])
   const result = initial ? { period: period.key, clients: period.clients, matched: period.matched ?? period.buyers } : state?.key === key ? state.data : null
   const error = !initial && state?.key === key ? state.error : null
   return <div className="mt-2 flex min-h-0 flex-1 flex-col">

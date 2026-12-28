@@ -35,6 +35,7 @@ export interface TopbarNavModule {
   label: string
   href: string
   permission: string
+  additionalPermissions?: string[]
   matchPrefixes: string[]
   disabled?: boolean
 }
@@ -105,6 +106,14 @@ export const TOPBAR_MODULES: TopbarNavModule[] = [
     matchPrefixes: ['/dashboard/logistica'],
   },
   {
+    id: 'mermas',
+    label: 'Mermas',
+    href: '/dashboard/logistica/mermas',
+    permission: 'logistica.mermas.view',
+    additionalPermissions: ['module.logistica.view'],
+    matchPrefixes: ['/dashboard/logistica/mermas'],
+  },
+  {
     id: 'rrhh',
     label: 'RRHH',
     href: '/dashboard/rrhh',
@@ -149,8 +158,17 @@ export function AppTopbar({ profile, activeCompany, permissions }: AppTopbarProp
     permissions.includes('system.admin') || profile.roles?.name === 'SUPER_USUARIO'
 
   const visibleModules = TOPBAR_MODULES.filter(
-    (mod) => isAdmin || permissions.includes(mod.permission)
+    (mod) =>
+      isAdmin ||
+      [mod.permission, ...(mod.additionalPermissions ?? [])].every((permission) =>
+        permissions.includes(permission)
+      )
   )
+
+  const activeModuleId = visibleModules
+    .flatMap((mod) => mod.matchPrefixes.map((prefix) => ({ id: mod.id, prefix })))
+    .filter(({ prefix }) => pathname.startsWith(prefix))
+    .sort((a, b) => b.prefix.length - a.prefix.length)[0]?.id
 
   const isAtPortalRoot = pathname === '/dashboard'
   const isPreparationV2Surface = pathname === '/dashboard/logistica/preparacion-v2'
@@ -212,12 +230,12 @@ export function AppTopbar({ profile, activeCompany, permissions }: AppTopbarProp
         {/* ── Centro: Navegación global alfabética estilo Bsale ── */}
         <nav
           aria-label="Módulos del sistema"
-          className="hidden md:flex items-center justify-center gap-1 overflow-x-auto hide-scrollbar"
+          className="hidden min-w-0 md:flex items-center justify-center gap-0.5 overflow-x-auto hide-scrollbar 2xl:gap-1"
         >
           <Link
             href="/dashboard"
             className={cn(
-              'rounded-lg px-3 py-1.5 text-[12.5px] transition-all duration-150 whitespace-nowrap',
+              'rounded-lg px-2 py-1.5 text-[12.5px] transition-all duration-150 whitespace-nowrap 2xl:px-3',
               isAtPortalRoot
                 ? 'bg-sky-600/12 font-semibold text-sky-700 dark:bg-sky-400/15 dark:text-sky-300'
                 : 'font-medium text-theme-text-muted hover:bg-theme-text/5 hover:text-theme-text'
@@ -227,15 +245,13 @@ export function AppTopbar({ profile, activeCompany, permissions }: AppTopbarProp
           </Link>
 
           {visibleModules.map((mod) => {
-            const isActive = mod.matchPrefixes.some((prefix) =>
-              pathname.startsWith(prefix)
-            )
+            const isActive = mod.id === activeModuleId
             return (
               <Link
                 key={mod.id}
                 href={mod.href}
                 className={cn(
-                  'rounded-lg px-3 py-1.5 text-[12.5px] transition-all duration-150 whitespace-nowrap',
+                  'rounded-lg px-2 py-1.5 text-[12.5px] transition-all duration-150 whitespace-nowrap 2xl:px-3',
                   isActive
                     ? 'bg-sky-600/12 font-semibold text-sky-700 dark:bg-sky-400/15 dark:text-sky-300'
                     : 'font-medium text-theme-text-muted hover:bg-theme-text/5 hover:text-theme-text'

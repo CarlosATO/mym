@@ -1,5 +1,5 @@
 import type { ActiveMatcher, ModuleNavigation, NavigationLocation } from '@/components/layout/module-shell-types'
-import { Archive, ArrowLeft, ArrowLeftRight, CalendarDays, ChartNoAxesCombined, ClipboardList, FileBarChart, GitMerge, History, House, Layers3, Map, Package, PackageOpen, ShieldCheck, ShoppingCart, SlidersHorizontal, Warehouse, Trash2, WalletCards } from 'lucide-react'
+import { Archive, ArrowLeft, ArrowLeftRight, ChartNoAxesCombined, ClipboardList, FileBarChart, GitMerge, History, House, Layers3, Map, Package, PackageOpen, ShieldCheck, ShoppingCart, SlidersHorizontal, Warehouse, Trash2, WalletCards } from 'lucide-react'
 
 const logisticaPath = '/dashboard/logistica'
 const actionIds = new Set(['resumen', 'bodegas', 'ubicaciones', 'productos', 'calendario_despacho', 'preparacion_pedidos', 'recepciones', 'traspasos', 'ajustes', 'guias_ruta', 'stock', 'kardex', 'trazabilidad', 'reportes_log'])
@@ -36,7 +36,6 @@ export const wmsNavigation: ModuleNavigation = {
       items: [
         { id: 'bodegas', label: 'Bodegas', icon: Warehouse, target: actionTarget('catalogos', 'bodegas'), active: actionMatcher('bodegas'), visibility: { allOf: ['adquisiciones.warehouses.view'] } },
         { id: 'productos', label: 'Productos', icon: Package, target: actionTarget('catalogos', 'productos'), active: actionMatcher('productos'), visibility: { allOf: ['adquisiciones.products.view'] } },
-        { id: 'calendario_despacho', label: 'Calendario de Despacho', icon: CalendarDays, target: actionTarget('catalogos', 'calendario_despacho'), active: actionMatcher('calendario_despacho'), visibility: { allOf: ['system.admin'] } },
       ],
     },
     {
@@ -49,7 +48,6 @@ export const wmsNavigation: ModuleNavigation = {
          { id: 'preparacion_pedidos', label: 'Preparación de Pedidos', icon: ClipboardList, target: actionTarget('preparacion_pedidos', 'preparacion_pedidos'), active: ({ pathname, searchParams }: NavigationLocation) => searchParams.get('action') === 'preparacion_pedidos' || (pathname === logisticaPath && !searchParams.has('action')), visibility: { anyOf: ['logistica.preparation.manage', 'logistica.preparation.access'] } },
         { id: 'preparacion_pedidos_v2', label: 'Preparación V2', icon: ClipboardList, target: { href: '/dashboard/logistica/preparacion-v2' }, active: ({ pathname }: NavigationLocation) => pathname === '/dashboard/logistica/preparacion-v2' || pathname.startsWith('/dashboard/logistica/preparacion-v2/'), visibility: { anyOf: ['logistica.preparation.manage', 'logistica.preparation.access'] } },
         { id: 'guias_ruta', label: 'Guías de Ruta', icon: Map, target: actionTarget('movimientos', 'guias_ruta'), active: ({ pathname, searchParams }: NavigationLocation) => pathname === '/dashboard/logistica/guias-ruta' && !searchParams.has('action') || searchParams.get('action') === 'guias_ruta', visibility: { allOf: ['logistica.route_guides.view'] } },
-        { id: 'mermas', label: 'Mermas', icon: Trash2, target: { href: '/dashboard/logistica/mermas' }, active: ({ pathname }: NavigationLocation) => pathname.startsWith('/dashboard/logistica/mermas'), visibility: { allOf: ['logistica.mermas.view'] } },
       ],
     },
     {

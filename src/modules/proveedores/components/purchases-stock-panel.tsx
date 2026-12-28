@@ -6,8 +6,10 @@ import { getPurchasesSalesSeries } from '@/app/actions/proveedores/purchases-sal
 import { getInventoryHistory } from '@/app/actions/proveedores/inventory-history'
 import { cn } from '@/lib/utils'
 import {
-  createGrowthPrefetchController,
+  buildProviderCacheKey,
+  buildProviderCutoffKey,
   selectAdaptiveTopProducts,
+  type GrowthPrefetchController,
 } from '@/modules/proveedores/lib/growth-prefetch'
 import type { ProductRankingResult } from '@/modules/proveedores/lib/product-ranking'
 import type { InventoryHistoryResult } from '@/modules/proveedores/lib/inventory-history'
@@ -29,7 +31,8 @@ interface PurchasesStockPanelProps {
   canViewSales: boolean
   isVisible?: boolean
   cacheScope?: string
-  prefetcher?: ReturnType<typeof createGrowthPrefetchController>
+  prefetcher: GrowthPrefetchController
+  refreshNonce?: number
 }
 
 const money = new Intl.NumberFormat('es-CL', {
@@ -173,7 +176,8 @@ export function PurchasesStockPanel({
   canViewSales,
   isVisible = true,
   cacheScope = 'default',
-  prefetcher: externalPrefetcher,
+  prefetcher,
+  refreshNonce = 0,
 }: PurchasesStockPanelProps) {
   const [seriesState, setSeriesState] = useState<{
     key: string
@@ -198,25 +202,34 @@ export function PurchasesStockPanel({
   } | null>(null)
   const hoverSkuTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  const localPrefetcherRef = useRef<ReturnType<typeof createGrowthPrefetchController> | null>(null)
-  if (!externalPrefetcher && !localPrefetcherRef.current) {
-    localPrefetcherRef.current = createGrowthPrefetchController()
-  }
-  const prefetcher = externalPrefetcher ?? localPrefetcherRef.current!
-
-  const supplierContextKey =
-    canViewSales && supplierId && cutoffDate
-      ? `${cacheScope}|purchases-sales|${supplierId}|${cutoffDate}`
-      : ''
-  const requestKey = supplierContextKey
-    ? `${supplierContextKey}|${selectedSku || 'ALL'}`
+  const cutoffPeriodKey = buildProviderCutoffKey(cutoffDate)
+  const canBuildKeys = Boolean(canViewSales && supplierId && cutoffDate)
+  const requestKey = canBuildKeys
+    ? buildProviderCacheKey({
+        cacheScope,
+        supplierId,
+        periodKey: cutoffPeriodKey,
+        view: 'compra-stock',
+        subkey: `series:${selectedSku || 'ALL'}`,
+      })
     : ''
-  const rankingKey =
-    canViewSales && supplierId && cutoffDate
-      ? `${cacheScope}|product-ranking|${supplierId}|${cutoffDate}`
-      : ''
-  const inventoryKey = selectedSku && supplierContextKey
-    ? `${supplierContextKey}|inventory-history|${selectedSku}`
+  const rankingKey = canBuildKeys
+    ? buildProviderCacheKey({
+        cacheScope,
+        supplierId,
+        periodKey: cutoffPeriodKey,
+        view: 'compra-stock',
+        subkey: 'product-ranking',
+      })
+    : ''
+  const inventoryKey = canBuildKeys && selectedSku
+    ? buildProviderCacheKey({
+        cacheScope,
+        supplierId,
+        periodKey: cutoffPeriodKey,
+        view: 'compra-stock',
+        subkey: `inventory-history:${selectedSku}`,
+      })
     : ''
 
   function clearSkuHoverTimer() {
@@ -235,22 +248,6 @@ export function PurchasesStockPanel({
     setPinnedBandIndex(null)
     setHoveredBandIndex(null)
   }, [requestKey])
-
-  useEffect(() => {
-    if (externalPrefetcher) return
-    prefetcher.invalidateAll()
-  }, [cacheScope, prefetcher, externalPrefetcher])
-
-  useEffect(() => {
-    if (externalPrefetcher) return
-    const onInvalidate = () => prefetcher.invalidateAll()
-    window.addEventListener('proveedores:growth-invalidate', onInvalidate)
-    window.addEventListener('bsale-sync-updated', onInvalidate)
-    return () => {
-      window.removeEventListener('proveedores:growth-invalidate', onInvalidate)
-      window.removeEventListener('bsale-sync-updated', onInvalidate)
-    }
-  }, [prefetcher, externalPrefetcher])
 
   useEffect(() => {
     if (!requestKey || !isVisible) return
@@ -278,7 +275,13 @@ export function PurchasesStockPanel({
         if (!selectedSku) {
           const prevCutoff = getPreviousMonthEndDate(cutoffDate)
           if (prevCutoff && prevCutoff !== cutoffDate) {
-            const prevKey = `${cacheScope}|purchases-sales|${supplierId}|${prevCutoff}|ALL`
+            const prevKey = buildProviderCacheKey({
+              cacheScope,
+              supplierId,
+              periodKey: buildProviderCutoffKey(prevCutoff),
+              view: 'compra-stock',
+              subkey: 'series:ALL',
+            })
             prefetcher.enqueuePrefetch(prevKey, 1, () => fetchSeries(prevCutoff, null))
           }
         }
@@ -298,7 +301,7 @@ export function PurchasesStockPanel({
     return () => {
       cancelled = true
     }
-  }, [requestKey, isVisible, supplierId, cutoffDate, selectedSku, cacheScope, prefetcher])
+  }, [requestKey, isVisible, supplierId, cutoffDate, selectedSku, cacheScope, prefetcher, refreshNonce])
 
   useEffect(() => {
     if (!inventoryKey || !isVisible || !selectedSku) return
@@ -317,9 +320,9 @@ export function PurchasesStockPanel({
       })
     })
     return () => { cancelled = true }
-  }, [inventoryKey, isVisible, selectedSku, supplierId, cutoffDate, prefetcher])
+  }, [inventoryKey, isVisible, selectedSku, supplierId, cutoffDate, prefetcher, refreshNonce])
 
-  // Carga consolidada única del ranking de productos (solo cuando la pestaña está visible; en segundo plano lo hace el selector maestro)
+  // Carga consolidada única del ranking de productos solo cuando la pestaña está visible.
   useEffect(() => {
     if (!rankingKey || !isVisible) return
     let cancelled = false
@@ -342,10 +345,22 @@ export function PurchasesStockPanel({
           value.items,
           prefetcher.getDynamicCommuneLimit()
         )
-        if (supplierContextKey) {
+        if (canBuildKeys) {
           topSkus.forEach((item, index) => {
-            const topSkuKey = `${supplierContextKey}|${item.sku}`
-            const topInvKey = `${supplierContextKey}|inventory-history|${item.sku}`
+            const topSkuKey = buildProviderCacheKey({
+              cacheScope,
+              supplierId,
+              periodKey: cutoffPeriodKey,
+              view: 'compra-stock',
+              subkey: `series:${item.sku}`,
+            })
+            const topInvKey = buildProviderCacheKey({
+              cacheScope,
+              supplierId,
+              periodKey: cutoffPeriodKey,
+              view: 'compra-stock',
+              subkey: `inventory-history:${item.sku}`,
+            })
             prefetcher.enqueuePrefetch(topSkuKey, 3 + index * 2, async () => {
               const res = await getPurchasesSalesSeries({
                 supplierId,
@@ -380,14 +395,26 @@ export function PurchasesStockPanel({
     return () => {
       cancelled = true
     }
-  }, [rankingKey, isVisible, supplierId, cutoffDate, prefetcher])
+  }, [rankingKey, isVisible, supplierId, cutoffDate, cacheScope, cutoffPeriodKey, canBuildKeys, prefetcher, refreshNonce])
 
   function handleHoverSku(sku: string) {
-    if (!supplierContextKey || sku === selectedSku) return
+    if (!canBuildKeys || sku === selectedSku) return
     clearSkuHoverTimer()
     hoverSkuTimerRef.current = setTimeout(() => {
-      const skuKey = `${supplierContextKey}|${sku}`
-      const invKey = `${supplierContextKey}|inventory-history|${sku}`
+      const skuKey = buildProviderCacheKey({
+        cacheScope,
+        supplierId,
+        periodKey: cutoffPeriodKey,
+        view: 'compra-stock',
+        subkey: `series:${sku}`,
+      })
+      const invKey = buildProviderCacheKey({
+        cacheScope,
+        supplierId,
+        periodKey: cutoffPeriodKey,
+        view: 'compra-stock',
+        subkey: `inventory-history:${sku}`,
+      })
       prefetcher.enqueuePrefetch(skuKey, 2, async () => {
         const res = await getPurchasesSalesSeries({ supplierId, cutoffDate, sku })
         if (!res.ok) throw new Error(res.error)
@@ -1356,7 +1383,7 @@ export function PurchasesStockPanel({
           </div>
           <div className="mt-2 min-h-0 flex-1 overflow-auto rounded-lg border border-theme-border/60">
             {activeData && stockoutBands.length > 0 ? (
-              <StockoutPeriodTable key={`${requestKey}|${selectedWindow}`} bands={stockoutBands} supplierId={supplierId} cutoffDate={cutoffDate} sku={selectedSku} cacheScope={cacheScope} prefetcher={prefetcher} />
+              <StockoutPeriodTable key={`${requestKey}|${selectedWindow}`} bands={stockoutBands} supplierId={supplierId} cutoffDate={cutoffDate} sku={selectedSku} cacheScope={cacheScope} prefetcher={prefetcher} refreshNonce={refreshNonce} />
             ) : (
               <div className="flex h-full items-center justify-center px-3 text-center text-xs text-theme-text-muted">
                 {isLoading ? 'Cargando períodos…' : activeData ? 'No hay quiebres observados en la ventana seleccionada.' : 'Sin información disponible.'}

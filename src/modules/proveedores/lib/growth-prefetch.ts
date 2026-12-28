@@ -18,6 +18,46 @@ export interface GrowthPrefetchMetrics {
 interface CacheEntry<T> {
   value: T;
   expiresAt: number;
+  updatedAt: number;
+}
+
+export function buildProviderPeriodRangeKey(from: string, to: string): string {
+  return `${from}~${to}`;
+}
+
+export function buildProviderCutoffKey(cutoff: string): string {
+  return `cutoff:${cutoff}`;
+}
+
+export function buildProviderCacheKey(params: {
+  cacheScope: string;
+  supplierId: string;
+  periodKey: string;
+  view: string;
+  subkey: string;
+}): string {
+  return [
+    params.cacheScope,
+    params.supplierId || "none",
+    params.periodKey,
+    params.view,
+    params.subkey,
+  ].join("|");
+}
+
+export function buildProviderContextPrefix(params: {
+  cacheScope: string;
+  supplierId: string;
+  periodKey: string;
+  view: string;
+}): string {
+  return [
+    params.cacheScope,
+    params.supplierId || "none",
+    params.periodKey,
+    params.view,
+    "",
+  ].join("|");
 }
 
 interface QueueItem {
@@ -47,9 +87,12 @@ export function createGrowthPrefetchController(options: GrowthPrefetchOptions = 
 
   const cache = new Map<string, CacheEntry<unknown>>();
   const inFlight = new Map<string, Promise<unknown>>();
+  const keyGenerations = new Map<string, number>();
+  const listeners = new Set<() => void>();
   const queue: QueueItem[] = [];
 
   let epoch = 0;
+  let revision = 0;
   let activePrefetch = false;
   let prefetchDisabled = false;
   let consecutiveErrors = 0;
@@ -94,6 +137,19 @@ export function createGrowthPrefetchController(options: GrowthPrefetchOptions = 
     return entry.value as T;
   }
 
+  function notify(): void {
+    revision++;
+    for (const listener of listeners) listener();
+  }
+
+  function getGeneration(key: string): number {
+    return keyGenerations.get(key) ?? 0;
+  }
+
+  function bumpGeneration(key: string): void {
+    keyGenerations.set(key, getGeneration(key) + 1);
+  }
+
   function setCached<T>(key: string, value: T): void {
     if (cache.has(key)) cache.delete(key);
     while (cache.size >= maxEntries) {
@@ -101,13 +157,63 @@ export function createGrowthPrefetchController(options: GrowthPrefetchOptions = 
       if (oldestKey === undefined) break;
       cache.delete(oldestKey);
     }
-    cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+    const now = Date.now();
+    cache.set(key, { value, expiresAt: now + ttlMs, updatedAt: now });
+    notify();
   }
 
-  function clearByPrefix(prefix: string): void {
-    for (const key of cache.keys()) {
-      if (key.startsWith(prefix)) cache.delete(key);
+  function getUpdatedAt(key: string): number | null {
+    const entry = cache.get(key);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      cache.delete(key);
+      return null;
     }
+    return entry.updatedAt;
+  }
+
+  function getLatestUpdatedAt(prefix: string): number | null {
+    const now = Date.now();
+    let latest: number | null = null;
+    for (const [key, entry] of cache) {
+      if (!key.startsWith(prefix)) continue;
+      if (now > entry.expiresAt) {
+        cache.delete(key);
+        continue;
+      }
+      if (latest === null || entry.updatedAt > latest) latest = entry.updatedAt;
+    }
+    return latest;
+  }
+
+  function clearByPrefix(prefix: string): number {
+    let cleared = 0;
+    for (const key of [...cache.keys()]) {
+      if (key.startsWith(prefix)) {
+        cache.delete(key);
+        cleared++;
+      }
+    }
+    for (const key of [...inFlight.keys()]) {
+      if (key.startsWith(prefix)) {
+        bumpGeneration(key);
+        inFlight.delete(key);
+        cleared++;
+      }
+    }
+    for (let index = queue.length - 1; index >= 0; index--) {
+      if (queue[index].key.startsWith(prefix)) {
+        queue.splice(index, 1);
+        metrics.prefetchCancelled++;
+        cleared++;
+      }
+    }
+    return cleared;
+  }
+
+  function invalidatePrefix(prefix: string): void {
+    const cleared = clearByPrefix(prefix);
+    if (cleared > 0) notify();
   }
 
   function cancelPending(reasonPrefix?: string): void {
@@ -116,7 +222,8 @@ export function createGrowthPrefetchController(options: GrowthPrefetchOptions = 
       metrics.prefetchCancelled += queue.length;
       queue.length = 0;
     }
-    if (reasonPrefix) clearByPrefix(reasonPrefix);
+    let cleared = 0;
+    if (reasonPrefix) cleared = clearByPrefix(reasonPrefix);
     // Ajustar dinámicamente el límite si hubo precarga previa sin aprovechamiento efectivo
     if (
       metrics.prefetchCompleted >= 4 &&
@@ -127,10 +234,12 @@ export function createGrowthPrefetchController(options: GrowthPrefetchOptions = 
       dynamicCommuneLimit = baseCommuneLimit;
     }
     refreshDerivedMetrics();
+    if (cleared > 0) notify();
   }
 
   function invalidateAll(): void {
     cancelPending();
+    for (const key of new Set([...cache.keys(), ...inFlight.keys()])) bumpGeneration(key);
     cache.clear();
     inFlight.clear();
     consecutiveErrors = 0;
@@ -138,6 +247,14 @@ export function createGrowthPrefetchController(options: GrowthPrefetchOptions = 
     dynamicCommuneLimit = baseCommuneLimit;
     metrics.prefetchDisabled = false;
     refreshDerivedMetrics();
+    notify();
+  }
+
+  function subscribe(listener: () => void): () => void {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
   }
 
   function recordModalOpen(ms: number): void {
@@ -168,17 +285,18 @@ export function createGrowthPrefetchController(options: GrowthPrefetchOptions = 
 
     if (mode === "direct") metrics.directFetches++;
 
+    const startGeneration = getGeneration(key);
     const promise = (async () => {
-      try {
-        const result = await fetcher();
-        setCached(key, result);
-        return result;
-      } finally {
-        inFlight.delete(key);
-      }
+      const result = await fetcher();
+      if (getGeneration(key) === startGeneration) setCached(key, result);
+      return result;
     })();
 
     inFlight.set(key, promise);
+    const clearInFlight = () => {
+      if (inFlight.get(key) === promise) inFlight.delete(key);
+    };
+    promise.then(clearInFlight, clearInFlight);
     const value = await promise;
     return { value, source: "network" };
   }
@@ -264,11 +382,16 @@ export function createGrowthPrefetchController(options: GrowthPrefetchOptions = 
   return {
     getCached,
     setCached,
+    getUpdatedAt,
+    getLatestUpdatedAt,
     fetchWithReuse,
     enqueuePrefetch,
     cancelPending,
+    invalidatePrefix,
     invalidateAll,
     recordModalOpen,
+    subscribe,
+    getRevision: () => revision,
     getEpoch: () => epoch,
     getDynamicCommuneLimit: () => dynamicCommuneLimit,
     getMetrics: (): GrowthPrefetchMetrics => {
@@ -277,6 +400,8 @@ export function createGrowthPrefetchController(options: GrowthPrefetchOptions = 
     },
   };
 }
+
+export type GrowthPrefetchController = ReturnType<typeof createGrowthPrefetchController>;
 
 function selectAdaptiveByWeight<T>(
   items: T[],

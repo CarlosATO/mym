@@ -1,24 +1,28 @@
 'use client'
 
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { usePathname, useRouter, useSearchParams } from 'next/navigation'
-import { CalendarRange, Clock } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useSearchParams } from 'next/navigation'
+import { CalendarRange, Clock, RefreshCw } from 'lucide-react'
 import type { Supplier } from '@/app/actions/adquisiciones/suppliers'
 import { getPortalPeriod, type PortalPeriodMode } from '@/app/actions/portal/periods'
-import { getSupplierProductRanking } from '@/app/actions/proveedores/product-ranking'
-import { getPurchasesSalesSeries } from '@/app/actions/proveedores/purchases-sales-series'
+import { useModuleSubItemSelectRegister } from '@/components/layout/module-shell-subnav-context'
 import { PortalPeriodSelector } from '@/components/portal/portal-period-selector'
 import { LocalCombobox, type ComboboxOption } from '@/components/ui/local-combobox'
 import { cn } from '@/lib/utils'
 import {
+  buildProviderContextPrefix,
+  buildProviderCutoffKey,
+  buildProviderPeriodRangeKey,
   createGrowthPrefetchController,
-  selectAdaptiveTopProducts,
 } from '@/modules/proveedores/lib/growth-prefetch'
+import { getGrowthWindows } from '@/modules/proveedores/lib/growth-territory'
 import { resolveProveedorSection } from '@/modules/proveedores/lib/navigation'
 import { ZonedSalesPanel } from '@/modules/proveedores/components/zoned-sales-panel'
 import { GrowthPanel } from '@/modules/proveedores/components/growth-panel'
 import { ContinuityPanel } from '@/modules/proveedores/components/continuity-panel'
 import { PurchasesStockPanel } from '@/modules/proveedores/components/purchases-stock-panel'
+
+const getServerCacheRevision = () => 0
 
 type CommercialIntelligenceTab = 'crecimiento-comercial' | 'compras-stock'
 
@@ -45,13 +49,16 @@ function formatSupplierOptionLabel(supplier: Supplier): string {
 }
 
 export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScope = 'default' }: ProveedoresWorkspaceProps) {
-  const router = useRouter()
-  const pathname = usePathname()
   const searchParams = useSearchParams()
+  const [prefetcher] = useState(() => createGrowthPrefetchController())
+  const cacheRevision = useSyncExternalStore(prefetcher.subscribe, prefetcher.getRevision, getServerCacheRevision)
+  const [locationSearch, setLocationSearch] = useState(() => searchParams.toString())
+  const registerSubItemSelect = useModuleSubItemSelectRegister()
 
-  const activeSection = resolveProveedorSection(searchParams.get('seccion'))
-  const selectedSupplierId = searchParams.get('proveedor') ?? ''
-  const periodMode = resolvePeriodMode(searchParams.get('periodo'))
+  const locationParams = useMemo(() => new URLSearchParams(locationSearch), [locationSearch])
+  const activeSection = resolveProveedorSection(locationParams.get('seccion'))
+  const selectedSupplierId = locationParams.get('proveedor') ?? ''
+  const periodMode = resolvePeriodMode(locationParams.get('periodo'))
 
   const supplierOptions = useMemo<ComboboxOption[]>(
     () =>
@@ -70,102 +77,122 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
   const resolvedPeriod = useMemo(() => getPortalPeriod(periodMode), [periodMode])
   const isCommercialIntelligence =
     activeSection.id === 'inteligencia-comercial' || activeSection.id === 'oportunidades-comerciales'
-  const urlTab = resolveCommercialTab(searchParams.get('tab'))
-  const [activeTab, setActiveTab] = useState<CommercialIntelligenceTab>(urlTab)
+  const activeTab = resolveCommercialTab(locationParams.get('tab'))
   const [cutoffInput, setCutoffInput] = useState(resolvedPeriod.to)
   const [appliedCutoff, setAppliedCutoff] = useState(resolvedPeriod.to)
+  const [refreshNonce, setRefreshNonce] = useState(0)
+
+  const activeCacheContext = useMemo(() => {
+    if (isCommercialIntelligence) {
+      if (activeTab === 'compras-stock') {
+        return { view: 'compra-stock', periodKey: buildProviderCutoffKey(appliedCutoff) }
+      }
+      const growthPeriod = getGrowthWindows(appliedCutoff).secondSemester
+      return {
+        view: 'distribucion',
+        periodKey: buildProviderPeriodRangeKey(growthPeriod.from, growthPeriod.to),
+      }
+    }
+    if (activeSection.id === 'ventas-zonificadas') {
+      return {
+        view: 'ventas-zonificadas',
+        periodKey: buildProviderPeriodRangeKey(resolvedPeriod.from, resolvedPeriod.to),
+      }
+    }
+    if (activeSection.id === 'inventario-quiebres') {
+      return {
+        view: 'inventario-quiebres',
+        periodKey: buildProviderPeriodRangeKey(resolvedPeriod.from, resolvedPeriod.to),
+      }
+    }
+    return null
+  }, [isCommercialIntelligence, activeTab, appliedCutoff, activeSection.id, resolvedPeriod.from, resolvedPeriod.to])
+
+  const activeCachePrefix = activeCacheContext
+    ? buildProviderContextPrefix({
+        cacheScope,
+        supplierId: selectedSupplierId,
+        periodKey: activeCacheContext.periodKey,
+        view: activeCacheContext.view,
+      })
+    : null
+  const sharedOverviewPrefix = activeCacheContext && (activeCacheContext.view === 'distribucion' || activeCacheContext.view === 'inventario-quiebres')
+    ? buildProviderContextPrefix({
+        cacheScope,
+        supplierId: selectedSupplierId,
+        periodKey: activeCacheContext.periodKey,
+        view: 'comercial',
+      })
+    : null
+  const lastUpdatedAt = (() => {
+    if (cacheRevision < 0 || !activeCachePrefix) return null
+    const activeUpdated = prefetcher.getLatestUpdatedAt(activeCachePrefix)
+    const sharedUpdated = sharedOverviewPrefix ? prefetcher.getLatestUpdatedAt(sharedOverviewPrefix) : null
+    return Math.max(activeUpdated ?? 0, sharedUpdated ?? 0) || null
+  })()
+  const updatedLabel = lastUpdatedAt
+    ? `Actualizado ${new Date(lastUpdatedAt).toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' })}`
+    : 'Sin actualizar'
+
+  const handleSubItemSelect = useCallback((selection: { href: string }) => {
+    if (typeof window === 'undefined') return false
+    const target = new URL(selection.href, window.location.origin)
+    if (target.pathname !== window.location.pathname) return false
+    const current = new URL(window.location.href)
+    for (const key of ['proveedor', 'periodo']) {
+      const currentValue = current.searchParams.get(key)
+      if (currentValue && !target.searchParams.has(key)) target.searchParams.set(key, currentValue)
+    }
+    prefetcher.cancelPending()
+    window.history.replaceState(
+      window.history.state,
+      '',
+      `${target.pathname}${target.search}${target.hash}`,
+    )
+    setLocationSearch(target.search.replace(/^\?/, ''))
+    return true
+  }, [prefetcher])
 
   useEffect(() => {
-    setActiveTab(urlTab)
-  }, [urlTab])
-  const purchasesPrefetcherRef = useRef<ReturnType<typeof createGrowthPrefetchController> | null>(null)
-  if (!purchasesPrefetcherRef.current) {
-    purchasesPrefetcherRef.current = createGrowthPrefetchController()
-  }
-  const purchasesPrefetcher = purchasesPrefetcherRef.current
+    if (!registerSubItemSelect) return
+    return registerSubItemSelect(handleSubItemSelect)
+  }, [registerSubItemSelect, handleSubItemSelect])
 
   useEffect(() => {
-    purchasesPrefetcher.invalidateAll()
-  }, [cacheScope, purchasesPrefetcher])
+    function handlePopState() {
+      prefetcher.cancelPending()
+      setLocationSearch(window.location.search.replace(/^\?/, ''))
+    }
+    window.addEventListener('popstate', handlePopState)
+    return () => window.removeEventListener('popstate', handlePopState)
+  }, [prefetcher])
+
+  useEffect(() => () => {
+    prefetcher.cancelPending()
+  }, [prefetcher])
 
   useEffect(() => {
-    const onInvalidate = () => purchasesPrefetcher.invalidateAll()
+    prefetcher.invalidateAll()
+  }, [cacheScope, prefetcher])
+
+  useEffect(() => {
+    const onInvalidate = () => prefetcher.invalidateAll()
     window.addEventListener('proveedores:growth-invalidate', onInvalidate)
     window.addEventListener('bsale-sync-updated', onInvalidate)
     return () => {
       window.removeEventListener('proveedores:growth-invalidate', onInvalidate)
       window.removeEventListener('bsale-sync-updated', onInvalidate)
     }
-  }, [purchasesPrefetcher])
+  }, [prefetcher])
 
-  // Cancelar cola pendiente únicamente cuando cambia proveedor o fecha de corte (nunca al cambiar de pestaña)
+  // Cancelar cola pendiente cuando cambia proveedor o fecha de corte.
   useEffect(() => {
-    purchasesPrefetcher.cancelPending()
-  }, [selectedSupplierId, appliedCutoff, purchasesPrefetcher])
+    prefetcher.cancelPending()
+  }, [selectedSupplierId, appliedCutoff, prefetcher])
 
-  // Precarga selectiva consolidada desde el selector maestro cuando Compra y stock está en segundo plano
-  useEffect(() => {
-    if (!isCommercialIntelligence || !canViewSales || !selectedSupplierId || !appliedCutoff) return
-    if (activeTab === 'compras-stock') return
-
-    let cancelled = false
-    const seriesKey = `${cacheScope}|purchases-sales|${selectedSupplierId}|${appliedCutoff}|ALL`
-    const rankingKey = `${cacheScope}|product-ranking|${selectedSupplierId}|${appliedCutoff}`
-    const timer = setTimeout(() => {
-      if (cancelled) return
-      // 1. Consolidado compras, ventas, utilidad y quiebres
-      purchasesPrefetcher.enqueuePrefetch(seriesKey, 1, async () => {
-        const res = await getPurchasesSalesSeries({
-          supplierId: selectedSupplierId,
-          cutoffDate: appliedCutoff,
-        })
-        if (!res.ok) throw new Error(res.error)
-        return res.data
-      })
-      // 2. Ranking completo de productos -> 3. Hasta 3 SKU adaptativos por participación en ventas
-      purchasesPrefetcher.enqueuePrefetch(rankingKey, 2, async () => {
-        const res = await getSupplierProductRanking({
-          supplierId: selectedSupplierId,
-          cutoffDate: appliedCutoff,
-        })
-        if (!res.ok) throw new Error(res.error)
-        if (!cancelled) {
-          const topSkus = selectAdaptiveTopProducts(
-            res.data.items,
-            purchasesPrefetcher.getDynamicCommuneLimit()
-          )
-          topSkus.forEach((item, index) => {
-            const skuKey = `${cacheScope}|purchases-sales|${selectedSupplierId}|${appliedCutoff}|${item.sku}`
-            purchasesPrefetcher.enqueuePrefetch(skuKey, 3 + index, async () => {
-              const skuRes = await getPurchasesSalesSeries({
-                supplierId: selectedSupplierId,
-                cutoffDate: appliedCutoff,
-                sku: item.sku,
-              })
-              if (!skuRes.ok) throw new Error(skuRes.error)
-              return skuRes.data
-            })
-          })
-        }
-        return res.data
-      })
-    }, 450)
-    return () => {
-      cancelled = true
-      clearTimeout(timer)
-    }
-  }, [
-    isCommercialIntelligence,
-    activeTab,
-    canViewSales,
-    selectedSupplierId,
-    appliedCutoff,
-    cacheScope,
-    purchasesPrefetcher,
-  ])
-
-  function updateQuery(updates: Record<string, string | null>) {
-    const params = new URLSearchParams(searchParams.toString())
+  function replaceQuery(updates: Record<string, string | null>) {
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
     Object.entries(updates).forEach(([key, value]) => {
       if (!value) {
         params.delete(key)
@@ -174,15 +201,27 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
       }
     })
     const query = params.toString()
-    router.replace(query ? `${pathname}?${query}` : pathname, { scroll: false })
+    window.history.replaceState(
+      window.history.state,
+      '',
+      query ? `${window.location.pathname}?${query}` : window.location.pathname,
+    )
+    setLocationSearch(query)
+  }
+
+  function handleRefresh() {
+    prefetcher.cancelPending()
+    if (activeCachePrefix) prefetcher.invalidatePrefix(activeCachePrefix)
+    if (sharedOverviewPrefix) prefetcher.invalidatePrefix(sharedOverviewPrefix)
+    setRefreshNonce(value => value + 1)
   }
 
   function handleSupplierChange(supplierId: string) {
-    updateQuery({ proveedor: supplierId || null })
+    replaceQuery({ proveedor: supplierId || null })
   }
 
   function handlePeriodChange(mode: PortalPeriodMode) {
-    updateQuery({ periodo: mode })
+    replaceQuery({ periodo: mode })
   }
 
   function handleCutoffSubmit(event: React.FormEvent<HTMLFormElement>) {
@@ -258,6 +297,18 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
                   Aplicar
                 </button>
               </form>
+              <span className="hidden whitespace-nowrap text-[10.5px] font-medium text-theme-text-muted/75 sm:inline">
+                {updatedLabel}
+              </span>
+              <button
+                type="button"
+                onClick={handleRefresh}
+                title="Actualizar datos de esta vista"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-theme-border bg-theme-surface px-2.5 text-xs font-semibold text-theme-text-muted transition-colors hover:bg-theme-text/5 hover:text-theme-text"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                Actualizar
+              </button>
             </div>
           </div>
         </div>
@@ -308,6 +359,18 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
                 {resolvedPeriod.from} — {resolvedPeriod.to}
               </span>
             </div>
+            <span className="hidden whitespace-nowrap text-[10.5px] font-medium text-theme-text-muted/75 sm:inline">
+              {updatedLabel}
+            </span>
+            <button
+              type="button"
+              onClick={handleRefresh}
+              title="Actualizar datos de esta vista"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-theme-border bg-theme-surface px-2.5 text-xs font-semibold text-theme-text-muted transition-colors hover:bg-theme-text/5 hover:text-theme-text"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              Actualizar
+            </button>
           </div>
         </div>
       )}
@@ -331,6 +394,8 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
                 hideHeader
                 isVisible={activeTab === 'crecimiento-comercial'}
                 cacheScope={cacheScope}
+                prefetcher={prefetcher}
+                refreshNonce={refreshNonce}
               />
             </div>
             <div
@@ -348,7 +413,8 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
                 canViewSales={canViewSales}
                 isVisible={activeTab === 'compras-stock'}
                 cacheScope={cacheScope}
-                prefetcher={purchasesPrefetcher}
+                prefetcher={prefetcher}
+                refreshNonce={refreshNonce}
               />
             </div>
           </>
@@ -359,6 +425,9 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
             dateFrom={resolvedPeriod.from}
             dateTo={resolvedPeriod.to}
             canViewSales={canViewSales}
+            cacheScope={cacheScope}
+            prefetcher={prefetcher}
+            refreshNonce={refreshNonce}
           />
         ) : activeSection.id === 'inventario-quiebres' ? (
           <ContinuityPanel
@@ -366,6 +435,9 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
             dateFrom={resolvedPeriod.from}
             dateTo={resolvedPeriod.to}
             canViewSales={canViewSales}
+            cacheScope={cacheScope}
+            prefetcher={prefetcher}
+            refreshNonce={refreshNonce}
           />
         ) : (
           <section className="flex flex-1 flex-col justify-center rounded-xl border border-dashed border-theme-border bg-theme-surface/50 p-6">

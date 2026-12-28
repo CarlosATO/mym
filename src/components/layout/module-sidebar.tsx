@@ -13,6 +13,7 @@ import {
   type ModuleNavGroup,
   type ModuleNavItem,
 } from './module-shell-types'
+import type { ModuleSubItemSelectHandler } from './module-shell-subnav-context'
 
 type ModuleSidebarProps = {
   identity: ModuleIdentity
@@ -26,6 +27,7 @@ type ModuleSidebarProps = {
   onToggle: () => void
   onNavigate: () => void
   onItemClick?: (item: ModuleNavItem) => void
+  onSubItemSelect?: ModuleSubItemSelectHandler
 }
 
 function cleanShortLabel(label: string): string {
@@ -45,6 +47,7 @@ export function ModuleSidebar({
   onToggle,
   onNavigate,
   onItemClick,
+  onSubItemSelect,
 }: ModuleSidebarProps) {
   const pathname = usePathname()
   const searchParams = useSearchParams()
@@ -107,6 +110,7 @@ export function ModuleSidebar({
             variant={variant}
             onNavigate={onNavigate}
             onItemClick={onItemClick}
+            onSubItemSelect={onSubItemSelect}
           />
         )}
 
@@ -129,6 +133,7 @@ export function ModuleSidebar({
                 variant={variant}
                 onNavigate={onNavigate}
                 onItemClick={onItemClick}
+                onSubItemSelect={onSubItemSelect}
               />
             ))}
           </div>
@@ -162,6 +167,7 @@ function SidebarItem({
   variant,
   onNavigate,
   onItemClick,
+  onSubItemSelect,
   depth = 0,
 }: {
   item: ModuleNavItem
@@ -172,6 +178,7 @@ function SidebarItem({
   variant: 'default' | 'financial'
   onNavigate: () => void
   onItemClick?: (item: ModuleNavItem) => void
+  onSubItemSelect?: ModuleSubItemSelectHandler
   depth?: number
 }) {
   const [mobileSubItemsOpen, setMobileSubItemsOpen] = useState(false)
@@ -298,7 +305,18 @@ function SidebarItem({
                 <Link
                   key={subItem.id}
                   href={subHref}
-                  onClick={onNavigate}
+                  onClick={(event) => {
+                    const isPlainLeftClick =
+                      event.button === 0 &&
+                      !event.metaKey &&
+                      !event.ctrlKey &&
+                      !event.shiftKey &&
+                      !event.altKey
+                    const intercepted = isPlainLeftClick
+                      && Boolean(onSubItemSelect?.({ subItem, href: subHref, pathname: location.pathname }))
+                    onNavigate()
+                    if (intercepted) event.preventDefault()
+                  }}
                   className={cn(
                     'block rounded-lg px-2 py-1.5 text-[11px] transition-colors',
                     subActive

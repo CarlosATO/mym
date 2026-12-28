@@ -5,6 +5,11 @@ import { AlertCircle, LoaderCircle, PackageCheck } from 'lucide-react'
 import { getGrowthTerritory } from '@/app/actions/proveedores/growth-territory'
 import { getSupplierContinuity } from '@/app/actions/proveedores/continuity'
 import type { SupplierContinuityResult, SupplierContinuityStatus } from '@/modules/proveedores/lib/supplier-continuity'
+import {
+  buildProviderCacheKey,
+  buildProviderPeriodRangeKey,
+  type GrowthPrefetchController,
+} from '@/modules/proveedores/lib/growth-prefetch'
 import { cn } from '@/lib/utils'
 
 const number = new Intl.NumberFormat('es-CL', { maximumFractionDigits: 2 })
@@ -16,49 +21,96 @@ type ContinuityPanelProps = {
   dateFrom: string
   dateTo: string
   canViewSales: boolean
+  cacheScope: string
+  prefetcher: GrowthPrefetchController
+  refreshNonce?: number
 }
 
 function percentage(value: number, total: number): number {
   return total ? (value / total) * 100 : 0
 }
 
-export function ContinuityPanel({ supplierId, dateFrom, dateTo, canViewSales }: ContinuityPanelProps) {
+export function ContinuityPanel({
+  supplierId,
+  dateFrom,
+  dateTo,
+  canViewSales,
+  cacheScope,
+  prefetcher,
+  refreshNonce = 0,
+}: ContinuityPanelProps) {
   const [state, setState] = useState<{ key: string; data: SupplierContinuityResult | null; error: string | null } | null>(null)
   const [selectedStatus, setSelectedStatus] = useState<SupplierContinuityStatus | null>(null)
   const requestSeq = useRef(0)
   const key = canViewSales && supplierId ? `${supplierId}|${dateFrom}|${dateTo}` : ''
   const loading = Boolean(key && state?.key !== key)
+  const periodKey = buildProviderPeriodRangeKey(dateFrom, dateTo)
+  const overviewCacheKey = key
+    ? buildProviderCacheKey({
+        cacheScope,
+        supplierId,
+        periodKey,
+        view: 'comercial',
+        subkey: 'growth-overview',
+      })
+    : ''
+  const continuityCacheKey = key
+    ? buildProviderCacheKey({
+        cacheScope,
+        supplierId,
+        periodKey,
+        view: 'inventario-quiebres',
+        subkey: 'supplier-continuity',
+      })
+    : ''
 
   useEffect(() => {
-    if (!key) return
+    if (!key || !overviewCacheKey || !continuityCacheKey) return
     const sequence = ++requestSeq.current
     let cancelled = false
 
-    void getGrowthTerritory({ supplierId, dateFrom, dateTo }).then(async (salesResponse) => {
-      if (cancelled || sequence !== requestSeq.current) return
-      if (!salesResponse.ok) {
-        setState({ key, data: null, error: salesResponse.error })
-        return
-      }
-
-      const continuityResponse = await getSupplierContinuity({
-        supplierId,
-        commercialSkus: salesResponse.data.AMBOS.skuCodes,
-      })
-      if (cancelled || sequence !== requestSeq.current) return
-      setState(
-        continuityResponse.ok
-          ? { key, data: continuityResponse.data, error: null }
-          : { key, data: null, error: continuityResponse.error }
+    void prefetcher
+      .fetchWithReuse(
+        overviewCacheKey,
+        async () => {
+          const salesResponse = await getGrowthTerritory({ supplierId, dateFrom, dateTo })
+          if (!salesResponse.ok) throw new Error(salesResponse.error)
+          return salesResponse.data
+        },
+        'direct',
       )
-    }).catch(() => {
-      if (!cancelled && sequence === requestSeq.current) {
-        setState({ key, data: null, error: 'No se pudo consultar la continuidad de abastecimiento.' })
-      }
-    })
+      .then(({ value: salesData }) => {
+        if (cancelled || sequence !== requestSeq.current) return
+        return prefetcher
+          .fetchWithReuse(
+            continuityCacheKey,
+            async () => {
+              const continuityResponse = await getSupplierContinuity({
+                supplierId,
+                commercialSkus: salesData.AMBOS.skuCodes,
+              })
+              if (!continuityResponse.ok) throw new Error(continuityResponse.error)
+              return continuityResponse.data
+            },
+            'direct',
+          )
+          .then(({ value: continuityData }) => {
+            if (cancelled || sequence !== requestSeq.current) return
+            setState({ key, data: continuityData, error: null })
+          })
+      })
+      .catch((error: unknown) => {
+        if (!cancelled && sequence === requestSeq.current) {
+          setState({
+            key,
+            data: null,
+            error: error instanceof Error ? error.message : 'No se pudo consultar la continuidad de abastecimiento.',
+          })
+        }
+      })
 
     return () => { cancelled = true }
-  }, [key, supplierId, dateFrom, dateTo])
+  }, [key, supplierId, dateFrom, dateTo, overviewCacheKey, continuityCacheKey, cacheScope, prefetcher, refreshNonce])
 
   if (!canViewSales) {
     return (
@@ -93,7 +145,7 @@ export function ContinuityPanel({ supplierId, dateFrom, dateTo, canViewSales }: 
   if (state?.error) {
     return (
       <section className="rounded-xl border border-red-500/30 bg-red-500/10 p-5 text-xs text-red-700 dark:text-red-300">
-        <div className="flex items-start gap-2.5"><AlertCircle className="mt-0.5 h-4 w-4 shrink-0" /><div><p className="font-semibold">No se pudo cargar Continuidad de abastecimiento</p><p className="mt-1 opacity-90">{state.error}</p></div></div>
+        <div className="flex items-start gap-2.5"><AlertCircle className="mt-0.5 h-4 w-4 shrink-0" /><div><p className="font-semibold">No se pudo cargar Inventario y quiebres</p><p className="mt-1 opacity-90">{state.error}</p></div></div>
       </section>
     )
   }
@@ -116,7 +168,7 @@ export function ContinuityPanel({ supplierId, dateFrom, dateTo, canViewSales }: 
     <div className="flex min-h-0 flex-1 flex-col gap-3">
       <div className="rounded-xl border border-theme-border bg-theme-surface/75 px-3.5 py-3">
         <div className="flex items-start justify-between gap-3">
-          <div><h1 className="text-sm font-bold text-theme-text">Continuidad de abastecimiento</h1><p className="mt-0.5 text-[11px] text-theme-text-muted">Disponibilidad actual de SKU comercializados en el período seleccionado</p></div>
+          <div><h1 className="text-sm font-bold text-theme-text">Inventario y quiebres</h1><p className="mt-0.5 text-[11px] text-theme-text-muted">Disponibilidad actual de SKU comercializados en el período seleccionado</p></div>
           <PackageCheck className="h-4 w-4 shrink-0 text-theme-text-muted" />
         </div>
       </div>
