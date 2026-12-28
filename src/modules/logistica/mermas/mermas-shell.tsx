@@ -1,8 +1,7 @@
 "use client";
 
-import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { Plus, RefreshCw } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { syncMermasFromBsale } from "@/app/actions/logistica/mermas";
 import { useMermasModule } from "./mermas-module-provider";
@@ -17,10 +16,14 @@ export function MermasShell({ children }: { children: React.ReactNode }) {
   const [syncError, setSyncError] = useState("");
 
   useEffect(() => {
-    if (pathname === "/dashboard/logistica/mermas" && searchParams.get("view") === "authorization" && !bootstrap.canViewAuthorization) {
+    if (pathname !== "/dashboard/logistica/mermas") return;
+    const view = searchParams.get("view");
+    if (view === "authorization" && !bootstrap.canViewAuthorization) {
+      router.replace("/dashboard/logistica/mermas");
+    } else if (view === "configuration" && !bootstrap.canViewSettings) {
       router.replace("/dashboard/logistica/mermas");
     }
-  }, [bootstrap.canViewAuthorization, pathname, router, searchParams]);
+  }, [bootstrap.canViewAuthorization, bootstrap.canViewSettings, pathname, router, searchParams]);
 
   async function sync() {
     setSyncing(true);
@@ -48,26 +51,21 @@ export function MermasShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-[calc(100vh-7.5rem)] bg-theme-bg">
-        <header className="border-b border-theme-border/70 bg-theme-surface/60 px-1 py-3 sm:py-4">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-theme-accent">Mermas / Operación</p>
-              <h1 className="mt-1 text-lg font-semibold text-theme-text">Mermas</h1>
-              <p className="mt-0.5 text-xs text-theme-text-muted">Gestión, control y disposición de productos en Merma</p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {pathname === "/dashboard/logistica/mermas" && bootstrap.canCreateRequest && (
-                <Link href="/dashboard/logistica/mermas/nueva" className="inline-flex items-center gap-2 rounded-xl bg-theme-accent px-3 py-2 text-xs font-semibold text-white hover:bg-theme-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent/50">
-                  <Plus className="h-4 w-4" /> Nueva solicitud
-                </Link>
-              )}
-              {bootstrap.canSync && <button type="button" onClick={() => void sync()} disabled={syncing} className="inline-flex items-center gap-2 rounded-xl border border-theme-border px-3 py-2 text-xs font-semibold text-theme-text-muted hover:bg-theme-text/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent/50 disabled:opacity-50">
-                <RefreshCw className={syncing ? "h-4 w-4 animate-spin" : "h-4 w-4"} /> Sincronizar Bsale
-              </button>}
-            </div>
+        {bootstrap.canSync && (
+          <div className="flex justify-end px-2 pt-1">
+            <button
+              type="button"
+              onClick={() => void sync()}
+              disabled={syncing}
+              title="Sincronizar Bsale"
+              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium text-theme-text-muted transition-colors hover:bg-theme-text/5 hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-theme-accent/50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
+              <span>Sincronizar Bsale</span>
+            </button>
           </div>
-        </header>
-        {(syncMessage || syncError) && <div className={`px-1 pt-3 text-sm ${syncError ? "text-red-600" : "text-emerald-700 dark:text-emerald-300"}`}>{syncError || syncMessage}</div>}
+        )}
+        {(syncMessage || syncError) && <div className={`px-2 pt-1 text-xs ${syncError ? "text-red-600" : "text-emerald-700 dark:text-emerald-300"}`}>{syncError || syncMessage}</div>}
         {children}
     </div>
   );

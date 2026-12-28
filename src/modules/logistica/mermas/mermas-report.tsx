@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { BarChart3, ChevronRight, CircleAlert, Download, Eye, Loader2, RefreshCw, Users, X } from "lucide-react";
+import { useSearchParams } from "next/navigation";
+import { ChevronRight, CircleAlert, Download, Eye, Loader2, RefreshCw, X } from "lucide-react";
 import {
   getMermasAnalytics,
   getWorkerMonthlyAccountReport,
@@ -66,8 +67,10 @@ function movementClass(type: string) {
   return "bg-theme-accent/10 text-theme-accent";
 }
 
-export function MermasReport() {
-  const [tab, setTab] = useState<"analysis" | "debt">("analysis");
+export function MermasReport({ canViewWorkerAccounts = false }: { canViewWorkerAccounts?: boolean }) {
+  const searchParams = useSearchParams();
+  const requestedTab = searchParams.get("tab") ?? searchParams.get("view");
+  const activeTab: "analysis" | "debt" = canViewWorkerAccounts && requestedTab === "debt" ? "debt" : "analysis";
   const from = useMemo(() => defaultFrom(), []);
   const to = useMemo(() => civilDate(new Date()), []);
   const [analytics, setAnalytics] = useState<MermasAnalytics | null>(null);
@@ -92,6 +95,7 @@ export function MermasReport() {
   }
 
   async function loadDebt(nextYear = year, nextMonth = month) {
+    if (!canViewWorkerAccounts) return;
     setDebtLoading(true);
     setDebtError("");
     const result = await getWorkerMonthlyAccountReport(nextYear, nextMonth);
@@ -130,11 +134,11 @@ export function MermasReport() {
   }, [previewUrl]);
 
   useEffect(() => {
-    if (tab !== "debt" || debt || debtLoading) return;
+    if (!canViewWorkerAccounts || activeTab !== "debt" || debt || debtLoading) return;
     const timer = window.setTimeout(() => void loadDebt(), 0);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab]);
+  }, [activeTab, canViewWorkerAccounts]);
 
   const [showAllProducts, setShowAllProducts] = useState(false);
   const [selectedProduct, setSelectedProduct] = useState<MermasAnalytics["products"][number] | null>(null);
@@ -143,18 +147,14 @@ export function MermasReport() {
   const salesProducts = useMemo(() => [...(analytics?.sales.lines ?? [])].sort((a, b) => b.value - a.value), [analytics]);
   const salesBySku = useMemo(() => new Map(salesProducts.map((row) => [row.sku, row])), [salesProducts]);
   return (
-    <div className="mermas-report min-h-[calc(100vh-7.5rem)] bg-theme-bg p-2 sm:p-3">
+    <div className="mermas-report min-h-[calc(100vh-7.5rem)] bg-theme-bg p-1 sm:p-2">
       <div className="mermas-report-screen mx-auto max-w-[1500px] overflow-hidden">
-        <header className="flex min-h-12 flex-wrap items-center gap-2 border-b border-theme-border/70 px-1 py-1">
-          <h1 className="shrink-0 text-sm font-semibold tracking-tight text-theme-text">Informe de Mermas</h1>
-          <div className="print-hide inline-flex rounded-lg border border-theme-border bg-theme-bg p-0.5" role="tablist" aria-label="Vistas del informe">
-            <button type="button" role="tab" aria-selected={tab === "analysis"} onClick={() => setTab("analysis")} className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${tab === "analysis" ? "bg-theme-surface text-theme-text shadow-sm" : "text-theme-text-muted hover:text-theme-text"}`}><BarChart3 className="mr-1 inline h-3 w-3" /> Análisis de Mermas</button>
-            <button type="button" role="tab" aria-selected={tab === "debt"} onClick={() => setTab("debt")} className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${tab === "debt" ? "bg-theme-surface text-theme-text shadow-sm" : "text-theme-text-muted hover:text-theme-text"}`}><Users className="mr-1 inline h-3 w-3" /> Deuda trabajadores</button>
-          </div>
-          {tab === "analysis" ? <div className="print-hide ml-auto flex items-center gap-2"><span className="text-[10px] text-theme-text-muted">Últimos 180 días</span><button type="button" onClick={() => void loadAnalytics()} disabled={analyticsLoading} className="inline-flex h-7 items-center gap-1 rounded-lg bg-theme-accent px-2 text-[10px] font-semibold text-white hover:bg-theme-accent-hover disabled:opacity-50"><RefreshCw className={analyticsLoading ? "h-3 w-3 animate-spin" : "h-3 w-3"} /> Actualizar</button></div> : debt && <button type="button" onClick={() => void handlePreviewPdf()} disabled={previewLoading} className="print-hide ml-auto inline-flex h-7 items-center gap-1 rounded-lg border border-theme-border px-2 text-[10px] font-semibold text-theme-text hover:bg-theme-text/5 disabled:opacity-50"><Eye className="h-3 w-3" /> {previewLoading ? "Generando..." : "Vista previa PDF"}</button>}
+        <header className="flex min-h-8 flex-wrap items-center gap-2 border-b border-theme-border/70 px-0.5 py-0.5">
+          <h1 className="shrink-0 text-xs font-semibold tracking-tight text-theme-text">Informe de Mermas</h1>
+          {activeTab === "analysis" ? <div className="print-hide ml-auto flex items-center gap-2"><span className="text-[10px] text-theme-text-muted">Últimos 180 días</span><button type="button" onClick={() => void loadAnalytics()} disabled={analyticsLoading} className="inline-flex h-7 items-center gap-1 rounded-lg bg-theme-accent px-2 text-[10px] font-semibold text-white hover:bg-theme-accent-hover disabled:opacity-50"><RefreshCw className={analyticsLoading ? "h-3 w-3 animate-spin" : "h-3 w-3"} /> Actualizar</button></div> : debt && <button type="button" onClick={() => void handlePreviewPdf()} disabled={previewLoading} className="print-hide ml-auto inline-flex h-7 items-center gap-1 rounded-lg border border-theme-border px-2 text-[10px] font-semibold text-theme-text hover:bg-theme-text/5 disabled:opacity-50"><Eye className="h-3 w-3" /> {previewLoading ? "Generando..." : "Vista previa PDF"}</button>}
         </header>
 
-        {tab === "analysis" ? (
+        {activeTab === "analysis" ? (
           <section className="space-y-1 p-2 sm:p-3" aria-label="Análisis de Mermas">
             {analyticsError && <ErrorMessage message={analyticsError} />}
             {analyticsLoading && !analytics ? <LoadingMessage text="Cargando análisis de Mermas..." /> : analytics && <>
@@ -166,9 +166,9 @@ export function MermasReport() {
               {(analytics.totals.uncosted_lines > 0 || analytics.totals.inconsistencies.length > 0) && <DataQuality totals={analytics.totals} />}
             </>}
           </section>
-        ) : (
+        ) : canViewWorkerAccounts ? (
           <DebtReport year={year} month={month} setYear={setYear} setMonth={setMonth} onRefresh={() => void loadDebt()} debt={debt} loading={debtLoading} error={debtError} selectedWorker={selectedWorker} onSelectWorker={setSelectedWorker} />
-      )}
+        ) : null}
       {previewUrl && <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-3 backdrop-blur-sm sm:p-5" role="dialog" aria-modal="true" aria-label="Vista previa PDF" onClick={closePreview}>
         <div className="flex h-[92vh] w-[96vw] max-w-6xl flex-col overflow-hidden rounded-2xl border border-theme-border bg-theme-surface shadow-2xl sm:h-[90vh] sm:w-[90vw]" onClick={(event) => event.stopPropagation()}>
           <div className="flex shrink-0 items-center justify-between gap-3 border-b border-theme-border px-4 py-3 sm:px-5">

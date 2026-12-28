@@ -1,7 +1,14 @@
-import type { ActiveMatcher, ModuleNavigation, NavigationLocation } from '@/components/layout/module-shell-types'
-import { Archive, ArrowLeft, ArrowLeftRight, ClipboardList, FileBarChart, History, Layers3, Map, PackageOpen, ShieldCheck, ShoppingCart, SlidersHorizontal, Warehouse, Trash2, WalletCards } from 'lucide-react'
+import { isVisible, type ActiveMatcher, type ModuleNavigation, type NavigationLocation, type ModuleNavItem } from '@/components/layout/module-shell-types'
+import { ClipboardList, FileBarChart, History, Layers3, Map, PackageOpen, SlidersHorizontal, Warehouse, WalletCards } from 'lucide-react'
 
 const logisticaPath = '/dashboard/logistica'
+const mermasPath = '/dashboard/logistica/mermas'
+const mermasChildPath = `${mermasPath}/`
+const mermasStaticSegments = new Set(['nueva', 'salidas', 'venta-trabajadores', 'cuenta-corriente', 'revision-pagos', 'informes'])
+
+// Marca de rol (no es un permiso RBAC de BD) inyectada por WmsShell cuando el usuario
+// autenticado tiene rol SUPER_USUARIO, el mismo criterio de portal.is_super_usuario.
+export const MERMAS_SUPER_USUARIO_TOKEN = 'SUPER_USUARIO'
 
 function actionTarget(tab: string, action: string) {
   return { pathname: logisticaPath, query: { tab, action } }
@@ -11,20 +18,41 @@ function actionMatcher(action: string): ActiveMatcher {
   return ({ searchParams }: NavigationLocation) => searchParams.get('action') === action
 }
 
-function mermasViewMatcher(view?: string): ActiveMatcher {
-  return ({ pathname, searchParams }: NavigationLocation) => {
-    const basePath = '/dashboard/logistica/mermas'
-    if (view !== undefined || pathname === basePath) {
-      if (pathname !== basePath) return false
-    } else if (!pathname.startsWith(`${basePath}/`) || ['/salidas', '/venta-trabajadores', '/cuenta-corriente', '/revision-pagos', '/informes'].some((suffix) => pathname.startsWith(`${basePath}${suffix}`))) {
-      return false
-    }
-    return (searchParams.get('view') ?? 'requests') === (view ?? 'requests')
-  }
+function isMermasView(location: NavigationLocation, view: string): boolean {
+  return location.pathname === mermasPath && (location.searchParams.get('view') ?? 'requests') === view
 }
 
-function mermasPathMatcher(pathname: string): ActiveMatcher {
-  return ({ pathname: currentPath }: NavigationLocation) => currentPath === pathname || currentPath.startsWith(`${pathname}/`)
+function isMermasPath(location: NavigationLocation, pathname: string): boolean {
+  return location.pathname === pathname || location.pathname.startsWith(`${pathname}/`)
+}
+
+function isMermasDetailLocation(location: NavigationLocation): boolean {
+  if (!location.pathname.startsWith(mermasChildPath)) return false
+  const remainder = location.pathname.slice(mermasChildPath.length).replace(/\/$/, '')
+  return remainder.length > 0 && !remainder.includes('/') && !mermasStaticSegments.has(remainder)
+}
+
+const mermasSolicitudListActive: ActiveMatcher = (location) =>
+  isMermasView(location, 'requests') || isMermasDetailLocation(location)
+
+const mermasSolicitudesBranchActive: ActiveMatcher = (location) =>
+  isMermasView(location, 'requests')
+  || isMermasDetailLocation(location)
+  || isMermasView(location, 'authorization')
+  || isMermasView(location, 'archived')
+  || isMermasPath(location, `${mermasPath}/nueva`)
+
+const mermasBodegaBranchActive: ActiveMatcher = (location) =>
+  isMermasView(location, 'warehouse') || isMermasPath(location, `${mermasPath}/salidas`)
+
+const mermasTrabajadoresBranchActive: ActiveMatcher = (location) =>
+  ['venta-trabajadores', 'cuenta-corriente', 'revision-pagos'].some((segment) =>
+    isMermasPath(location, `${mermasPath}/${segment}`),
+  )
+
+function isMermasReportDebt(location: NavigationLocation): boolean {
+  const tab = location.searchParams.get('tab') ?? location.searchParams.get('view')
+  return tab === 'debt'
 }
 
 export const wmsNavigation: ModuleNavigation = {
@@ -124,51 +152,194 @@ export const wmsNavigation: ModuleNavigation = {
 }
 
 export const mermasNavigation: ModuleNavigation = {
-  home: {
-    id: 'mermas_back',
-    label: 'Volver a Gestión de Bodega',
-    icon: ArrowLeft,
-    target: { href: '/dashboard/logistica' },
-    active: () => false,
-    visibility: { allOf: ['module.logistica.view'] },
-  },
   groups: [
     {
       id: 'mermas_operacion',
       label: 'Operación',
       items: [
-        { id: 'mermas_solicitud', label: 'Solicitud de merma', icon: Trash2, target: { href: '/dashboard/logistica/mermas' }, active: mermasViewMatcher(), visibility: { allOf: ['logistica.mermas.view'] } },
-        { id: 'mermas_bodega', label: 'Bodega de Mermas', icon: Warehouse, target: { pathname: '/dashboard/logistica/mermas', query: { view: 'warehouse' } }, active: mermasViewMatcher('warehouse'), visibility: { allOf: ['logistica.mermas.warehouse.view'] } },
-        { id: 'mermas_salidas', label: 'Salidas', icon: ArrowLeftRight, target: { href: '/dashboard/logistica/mermas/salidas' }, active: mermasPathMatcher('/dashboard/logistica/mermas/salidas'), visibility: { anyOf: ['logistica.mermas.stock_exit.view', 'system.admin'] } },
-        { id: 'mermas_venta_trabajadores', label: 'Venta a trabajadores', icon: ShoppingCart, target: { href: '/dashboard/logistica/mermas/venta-trabajadores' }, active: mermasPathMatcher('/dashboard/logistica/mermas/venta-trabajadores'), visibility: { allOf: ['logistica.mermas.internal_sale.create'] } },
-      ],
-    },
-    {
-      id: 'mermas_control',
-      label: 'Control',
-      items: [
-        { id: 'mermas_autorizacion', label: 'Pendientes de autorización', icon: ShieldCheck, target: { pathname: '/dashboard/logistica/mermas', query: { view: 'authorization' } }, active: mermasViewMatcher('authorization'), visibility: { anyOf: ['logistica.mermas.authorization.view', 'logistica.mermas.authorize'] } },
-        { id: 'mermas_cuenta', label: 'Cuenta corriente', icon: WalletCards, target: { href: '/dashboard/logistica/mermas/cuenta-corriente' }, active: mermasPathMatcher('/dashboard/logistica/mermas/cuenta-corriente'), visibility: { allOf: ['logistica.mermas.account.view'] } },
-        { id: 'mermas_archivadas', label: 'Archivadas', icon: Archive, target: { pathname: '/dashboard/logistica/mermas', query: { view: 'archived' } }, active: mermasViewMatcher('archived'), visibility: { allOf: ['logistica.mermas.view'] } },
-      ],
-    },
-    {
-      id: 'mermas_analisis',
-      label: 'Análisis',
-      items: [
-        { id: 'mermas_informe', label: 'Informe de Mermas', icon: FileBarChart, target: { href: '/dashboard/logistica/mermas/informes' }, active: mermasPathMatcher('/dashboard/logistica/mermas/informes'), visibility: { allOf: ['logistica.mermas.view'] } },
-      ],
-    },
-    {
-      id: 'mermas_configuracion',
-      label: 'Configuración',
-      items: [
-        { id: 'mermas_config', label: 'Configuración de Mermas', icon: SlidersHorizontal, target: { pathname: '/dashboard/logistica/mermas', query: { view: 'configuration' } }, active: mermasViewMatcher('configuration'), visibility: { anyOf: ['logistica.mermas.settings.view', 'system.admin'] } },
+        {
+          id: 'mermas_informe',
+          label: 'Informes',
+          icon: FileBarChart,
+          target: { href: `${mermasPath}/informes` },
+          active: (location) => isMermasPath(location, `${mermasPath}/informes`),
+          visibility: {
+            anyOf: ['logistica.mermas.view', 'logistica.mermas.account.view'],
+          },
+          subPanelTitle: 'Informes',
+          subItems: [
+            {
+              id: 'mermas_informe_analisis',
+              label: 'Análisis de Mermas',
+              target: { href: `${mermasPath}/informes` },
+              active: (location) =>
+                isMermasPath(location, `${mermasPath}/informes`)
+                && !isMermasReportDebt(location),
+              visibility: { allOf: ['logistica.mermas.view'] },
+            },
+            {
+              id: 'mermas_informe_deuda',
+              label: 'Deuda trabajadores',
+              target: { pathname: `${mermasPath}/informes`, query: { tab: 'debt' } },
+              active: (location) =>
+                isMermasPath(location, `${mermasPath}/informes`)
+                && isMermasReportDebt(location),
+              visibility: {
+                allOf: ['logistica.mermas.view', 'logistica.mermas.account.view'],
+              },
+            },
+          ],
+        },
+        {
+          id: 'mermas_solicitudes',
+          label: 'Solicitudes',
+          icon: ClipboardList,
+          target: { href: mermasPath },
+          active: mermasSolicitudesBranchActive,
+          visibility: {
+            anyOf: [
+              'logistica.mermas.view',
+              'logistica.mermas.request.create',
+              'logistica.mermas.authorization.view',
+              'logistica.mermas.authorize',
+            ],
+          },
+          subPanelTitle: 'Solicitudes',
+          subItems: [
+            {
+              id: 'mermas_solicitud',
+              label: 'Solicitudes',
+              target: { href: mermasPath },
+              active: mermasSolicitudListActive,
+              visibility: { allOf: ['logistica.mermas.view'] },
+            },
+            {
+              id: 'mermas_nueva',
+              label: 'Nueva solicitud',
+              target: { href: `${mermasPath}/nueva` },
+              active: (location) => isMermasPath(location, `${mermasPath}/nueva`),
+              visibility: { allOf: ['logistica.mermas.request.create'] },
+            },
+            {
+              id: 'mermas_autorizacion',
+              label: 'Pendientes autorización',
+              target: { pathname: mermasPath, query: { view: 'authorization' } },
+              active: (location) => isMermasView(location, 'authorization'),
+              visibility: { anyOf: ['logistica.mermas.authorization.view', 'logistica.mermas.authorize'] },
+            },
+            {
+              id: 'mermas_archivadas',
+              label: 'Archivadas',
+              target: { pathname: mermasPath, query: { view: 'archived' } },
+              active: (location) => isMermasView(location, 'archived'),
+              visibility: { allOf: ['logistica.mermas.view'] },
+            },
+          ],
+        },
+        {
+          id: 'mermas_bodega',
+          label: 'Bodega de Mermas',
+          icon: Warehouse,
+          target: { pathname: mermasPath, query: { view: 'warehouse' } },
+          active: mermasBodegaBranchActive,
+          visibility: {
+            anyOf: [
+              'logistica.mermas.warehouse.view',
+              'logistica.mermas.stock_exit.view',
+              MERMAS_SUPER_USUARIO_TOKEN,
+            ],
+          },
+          subPanelTitle: 'Bodega de Mermas',
+          subItems: [
+            {
+              id: 'mermas_bodega_stock',
+              label: 'Bodega',
+              target: { pathname: mermasPath, query: { view: 'warehouse' } },
+              active: (location) => isMermasView(location, 'warehouse'),
+              visibility: { allOf: ['logistica.mermas.warehouse.view'] },
+            },
+            {
+              id: 'mermas_salidas',
+              label: 'Salidas',
+              target: { href: `${mermasPath}/salidas` },
+              active: (location) => isMermasPath(location, `${mermasPath}/salidas`),
+              visibility: { anyOf: ['logistica.mermas.stock_exit.view', MERMAS_SUPER_USUARIO_TOKEN] },
+            },
+          ],
+        },
+        {
+          id: 'mermas_trabajadores',
+          label: 'Trabajadores',
+          icon: WalletCards,
+          target: { href: `${mermasPath}/venta-trabajadores` },
+          active: mermasTrabajadoresBranchActive,
+          visibility: {
+            anyOf: [
+              'logistica.mermas.internal_sale.create',
+              'logistica.mermas.account.view',
+              MERMAS_SUPER_USUARIO_TOKEN,
+            ],
+          },
+          subPanelTitle: 'Trabajadores',
+          subItems: [
+            {
+              id: 'mermas_venta_trabajadores',
+              label: 'Venta a trabajadores',
+              target: { href: `${mermasPath}/venta-trabajadores` },
+              active: (location) => isMermasPath(location, `${mermasPath}/venta-trabajadores`),
+              visibility: { allOf: ['logistica.mermas.internal_sale.create'] },
+            },
+            {
+              id: 'mermas_cuenta',
+              label: 'Cuenta corriente',
+              target: { href: `${mermasPath}/cuenta-corriente` },
+              active: (location) => isMermasPath(location, `${mermasPath}/cuenta-corriente`),
+              visibility: { allOf: ['logistica.mermas.account.view'] },
+            },
+            {
+              id: 'mermas_revision_pagos',
+              label: 'Revisión de pagos',
+              target: { href: `${mermasPath}/revision-pagos` },
+              active: (location) => isMermasPath(location, `${mermasPath}/revision-pagos`),
+              visibility: { allOf: ['logistica.mermas.view', MERMAS_SUPER_USUARIO_TOKEN] },
+            },
+          ],
+        },
+        {
+          id: 'mermas_config',
+          label: 'Configuración',
+          icon: SlidersHorizontal,
+          target: { pathname: mermasPath, query: { view: 'configuration' } },
+          active: (location) => isMermasView(location, 'configuration'),
+          visibility: { allOf: ['logistica.mermas.view', MERMAS_SUPER_USUARIO_TOKEN] },
+        },
       ],
     },
   ],
 }
 
-export function getWmsNavigation(pathname: string): ModuleNavigation {
-  return pathname.startsWith('/dashboard/logistica/mermas') ? mermasNavigation : wmsNavigation
+function resolveOverlayItems(items: ModuleNavItem[], permissions: string[]): ModuleNavItem[] {
+  return items.flatMap((item) => {
+    if (!isVisible(item, permissions)) return []
+    if (!item.subItems) return [item]
+    const visibleSubItems = item.subItems.filter((subItem) => isVisible(subItem, permissions))
+    if (visibleSubItems.length === 0) return []
+    return [{ ...item, target: visibleSubItems[0].target, subItems: visibleSubItems }]
+  })
+}
+
+export function getMermasNavigation(permissions: string[]): ModuleNavigation {
+  return {
+    ...mermasNavigation,
+    groups: mermasNavigation.groups
+      .map((group) => ({ ...group, items: resolveOverlayItems(group.items, permissions) }))
+      .filter((group) => group.items.length > 0),
+  }
+}
+
+export function getWmsNavigation(pathname: string, permissions?: string[]): ModuleNavigation {
+  if (pathname.startsWith(mermasPath)) {
+    return permissions ? getMermasNavigation(permissions) : mermasNavigation
+  }
+  return wmsNavigation
 }

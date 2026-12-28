@@ -1087,7 +1087,6 @@ export async function getMermasBootstrap(): Promise<MermasBootstrap> {
     "logistica.mermas.pending.view",
     "logistica.mermas.authorization.view",
     "logistica.mermas.stock_exit.view",
-    "logistica.mermas.settings.view",
   ] as const;
   const permissionResults = await Promise.all(
     permissionCodes.map(async (permissionCode) => {
@@ -1102,7 +1101,6 @@ export async function getMermasBootstrap(): Promise<MermasBootstrap> {
     boolean
   >;
   const canViewAuthorization = permissions["logistica.mermas.authorization.view"] || permissions["logistica.mermas.authorize"];
-  const canViewSettingsPermission = permissions["logistica.mermas.settings.view"];
   const canViewStockExitsPermission = permissions["logistica.mermas.stock_exit.view"];
   const [{ data: isSuperUser, error: superUserError }, { data: setting, error: settingError }] =
     await Promise.all([
@@ -1114,7 +1112,9 @@ export async function getMermasBootstrap(): Promise<MermasBootstrap> {
         .maybeSingle(),
     ]);
   const superUser = !superUserError && isSuperUser === true;
-  const canViewSettings = canViewSettingsPermission || superUser;
+  // getMermasPricingSettings y saveMermasPricingSettings exigen SUPER_USUARIO;
+  // la UI alinea su visibilidad a ese mismo criterio (settings.view no habilita acciones).
+  const canViewSettings = superUser;
   const canViewStockExits = canViewStockExitsPermission || superUser;
   const canViewPendingCount = permissions["logistica.mermas.pending.view"];
   const { count: pendingCount } = canViewPendingCount

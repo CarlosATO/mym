@@ -1,7 +1,7 @@
 'use client'
 
 import { ModuleShell } from '@/components/layout/module-shell'
-import { getWmsNavigation } from './wms-navigation'
+import { getWmsNavigation, MERMAS_SUPER_USUARIO_TOKEN } from './wms-navigation'
 import { usePathname, useSearchParams } from 'next/navigation'
 
 interface WmsShellProps {
@@ -27,14 +27,16 @@ export function WmsShell({ children, profile, permissions, pageTitle, breadcrumb
     || isDefaultPreparationLanding
   )
   const isMermasContext = pathname.startsWith('/dashboard/logistica/mermas')
-  const navigationPermissions = canAccessPreparation
-    ? [...permissions, 'logistica.preparation.access']
-    : permissions
+  const navigationPermissions = [
+    ...permissions,
+    ...(profile.roles?.name === 'SUPER_USUARIO' ? [MERMAS_SUPER_USUARIO_TOKEN] : []),
+    ...(canAccessPreparation ? ['logistica.preparation.access'] : []),
+  ]
 
   return (
     <ModuleShell
       identity={isMermasContext ? { id: 'mermas', label: 'MERMAS' } : { id: 'logistica', label: 'WMS', subtitle: 'Gestión de Bodega' }}
-      navigation={getWmsNavigation(pathname)}
+      navigation={getWmsNavigation(pathname, navigationPermissions)}
       profile={profile}
       permissions={navigationPermissions}
       pageTitle={pageTitle}
