@@ -442,32 +442,6 @@ export type CommercialCustomerReceivables = {
   invoices: CommercialCustomerReceivablesInvoice[]
 }
 
-export type CommercialReceivablesDashboardRow = CommercialCustomerReceivablesSummary & {
-  city: string | null
-  commune: string | null
-  seller_name: string | null
-}
-
-export type CommercialReceivablesAgingBucket = {
-  label: string
-  amount: number
-  invoices: number
-}
-
-export type CommercialReceivablesDashboard = {
-  rows: CommercialReceivablesDashboardRow[]
-  monthly: {
-    all: CommercialCustomerReceivablesMonthly[]
-    external: CommercialCustomerReceivablesMonthly[]
-    internal: CommercialCustomerReceivablesMonthly[]
-  }
-  aging: {
-    all: CommercialReceivablesAgingBucket[]
-    external: CommercialReceivablesAgingBucket[]
-    internal: CommercialReceivablesAgingBucket[]
-  }
-}
-
 type BehaviorDocumentRow = {
   bsale_id: number | string
   number: number | string | null
@@ -558,20 +532,6 @@ type CustomerReceivablesInvoiceRow = {
   receivable_status: string | null
   last_payment_date: string | null
   payments_count: number | string | null
-}
-
-type DashboardAgingInvoiceRow = {
-  pending_amount: number | string | null
-  days_overdue: number | string | null
-  is_internal_account: boolean | null
-  exclude_from_external_reports: boolean | null
-}
-
-type ReceivablesCustomerContextRow = {
-  bsale_client_id: number | string
-  city: string | null
-  commune: string | null
-  main_seller_name: string | null
 }
 
 type BsaleVariantRow = {
@@ -709,24 +669,6 @@ function receivableStatusRank(status: string) {
     case 'PAGADA': return 4
     default: return 5
   }
-}
-
-function emptyAgingBuckets(): CommercialReceivablesAgingBucket[] {
-  return [
-    { label: 'Por vencer', amount: 0, invoices: 0 },
-    { label: 'Vencido 1-30', amount: 0, invoices: 0 },
-    { label: 'Vencido 31-60', amount: 0, invoices: 0 },
-    { label: 'Vencido 61-90', amount: 0, invoices: 0 },
-    { label: 'Vencido +90', amount: 0, invoices: 0 },
-  ]
-}
-
-function agingBucketIndex(daysOverdue: number) {
-  if (daysOverdue <= 0) return 0
-  if (daysOverdue <= 30) return 1
-  if (daysOverdue <= 60) return 2
-  if (daysOverdue <= 90) return 3
-  return 4
 }
 
 function sellerMapFromRows(rows: DocumentSellerRow[]) {
@@ -1222,98 +1164,6 @@ export async function getCommercialCustomerReceivables(params: {
   } catch (error) {
     console.error('getCommercialCustomerReceivables error:', error)
     return { error: 'No se pudo cargar la cobranza del cliente' }
-  }
-}
-
-export async function getCommercialReceivablesDashboard(): Promise<CommercialReceivablesDashboard | { error: string }> {
-  const companyId = await getActiveCompanyId()
-  if (!companyId) return { error: 'No autorizado' }
-
-  try {
-    const [receivablesResult, monthlyResult, agingResult, contextResult] = await Promise.all([
-      comAdmin()
-        .from('vw_customer_receivables')
-        .select('company_id,bsale_client_id,customer_id,client_name,total_invoiced,total_paid,total_pending,overdue_amount,pending_invoices_count,overdue_invoices_count,paid_invoices_count,partial_payment_invoices_count,last_invoice_date,last_payment_date,avg_days_to_pay,max_days_overdue,risk_status,payment_behavior_label,customer_classification,commercial_group_id,commercial_group_name,commercial_group_code,commercial_relationship_type,account_type,relationship_type,reporting_channel,reporting_seller_name,is_internal_account,is_commissionable,exclude_from_external_reports')
-        .eq('company_id', companyId),
-      comAdmin()
-        .from('vw_customer_payment_monthly_behavior')
-        .select('month,invoiced_amount,paid_amount,net_cash_gap,exclude_from_external_reports,is_internal_account')
-        .eq('company_id', companyId)
-        .order('month', { ascending: true }),
-      comAdmin()
-        .from('vw_customer_invoice_receivables')
-        .select('pending_amount,days_overdue,is_internal_account,exclude_from_external_reports')
-        .eq('company_id', companyId)
-        .gt('pending_amount', 0),
-      comAdmin()
-        .from('vw_client_360')
-        .select('bsale_client_id,city,commune,main_seller_name')
-        .eq('company_id', companyId),
-    ])
-
-    if (receivablesResult.error) throw receivablesResult.error
-    if (monthlyResult.error) throw monthlyResult.error
-    if (agingResult.error) throw agingResult.error
-    if (contextResult.error) throw contextResult.error
-
-    const context = new Map<number, ReceivablesCustomerContextRow>()
-    for (const row of (contextResult.data || []) as ReceivablesCustomerContextRow[]) context.set(Number(row.bsale_client_id), row)
-
-    const rows = ((receivablesResult.data || []) as CustomerReceivablesSummaryRow[]).map(row => {
-      const summary = mapReceivablesSummary(row)
-      const extra = context.get(summary.bsale_client_id)
-      return {
-        ...summary,
-        city: extra?.city || null,
-        commune: extra?.commune || null,
-        seller_name: summary.reporting_seller_name || extra?.main_seller_name || null,
-      }
-    })
-
-    const createMonthlyMap = () => new Map<string, CommercialCustomerReceivablesMonthly>()
-    const monthlyAll = createMonthlyMap()
-    const monthlyExternal = createMonthlyMap()
-    const monthlyInternal = createMonthlyMap()
-    const addMonthly = (map: Map<string, CommercialCustomerReceivablesMonthly>, row: CustomerReceivablesMonthlyRow) => {
-      const current = map.get(row.month) || { month: row.month, monthLabel: receivableMonthLabel(row.month), invoiced_amount: 0, paid_amount: 0, net_cash_gap: 0 }
-      current.invoiced_amount += asNumber(row.invoiced_amount)
-      current.paid_amount += asNumber(row.paid_amount)
-      current.net_cash_gap += asNumber(row.net_cash_gap)
-      map.set(row.month, current)
-    }
-
-    for (const row of (monthlyResult.data || []) as Array<CustomerReceivablesMonthlyRow & { exclude_from_external_reports: boolean | null; is_internal_account: boolean | null }>) {
-      addMonthly(monthlyAll, row)
-      if (row.exclude_from_external_reports === true || row.is_internal_account === true) addMonthly(monthlyInternal, row)
-      else addMonthly(monthlyExternal, row)
-    }
-
-    const agingAll = emptyAgingBuckets()
-    const agingExternal = emptyAgingBuckets()
-    const agingInternal = emptyAgingBuckets()
-    const addAging = (buckets: CommercialReceivablesAgingBucket[], row: DashboardAgingInvoiceRow) => {
-      const amount = asNumber(row.pending_amount)
-      if (amount <= 0) return
-      const bucket = buckets[agingBucketIndex(asNumber(row.days_overdue))]
-      bucket.amount += amount
-      bucket.invoices++
-    }
-
-    for (const row of (agingResult.data || []) as DashboardAgingInvoiceRow[]) {
-      addAging(agingAll, row)
-      if (row.exclude_from_external_reports === true || row.is_internal_account === true) addAging(agingInternal, row)
-      else addAging(agingExternal, row)
-    }
-
-    const sorted = (map: Map<string, CommercialCustomerReceivablesMonthly>) => Array.from(map.values()).sort((a, b) => a.month.localeCompare(b.month))
-    return {
-      rows,
-      monthly: { all: sorted(monthlyAll), external: sorted(monthlyExternal), internal: sorted(monthlyInternal) },
-      aging: { all: agingAll, external: agingExternal, internal: agingInternal },
-    }
-  } catch (error) {
-    console.error('getCommercialReceivablesDashboard error:', error)
-    return { error: 'No se pudo cargar la cobranza de clientes' }
   }
 }
 

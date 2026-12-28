@@ -3,7 +3,7 @@
 import { Suspense } from 'react'
 import { BriefcaseBusiness } from 'lucide-react'
 import { ModuleShell } from '@/components/layout/module-shell'
-import { comercialNavigation, getComercialBreadcrumb } from '@/modules/comercial/lib/navigation'
+import { getComercialBreadcrumb, getComercialNavigation } from '@/modules/comercial/lib/navigation'
 
 interface ComercialLayoutClientProps {
   children: React.ReactNode
@@ -16,7 +16,7 @@ export function ComercialLayoutClient({ profile, permissions, children }: Comerc
     <Suspense fallback={null}>
       <ModuleShell
         identity={{ id: 'comercial', label: 'Clientes y Ventas', subtitle: 'Gestión Comercial', icon: BriefcaseBusiness }}
-        navigation={comercialNavigation}
+        navigation={getComercialNavigation(permissions)}
         profile={profile}
         permissions={permissions}
         pageTitle="Clientes y Ventas"

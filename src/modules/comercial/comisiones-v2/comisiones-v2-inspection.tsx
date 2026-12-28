@@ -107,6 +107,15 @@ function sectionFromQuery(value: string | null): InspectionSection {
     : "LINES";
 }
 
+const SECTION_HEADINGS: Record<InspectionSection, string> = {
+  LINES: "Bono de producción · Vista general",
+  SELLERS: "Vendedores",
+  PLANS: "Reglas",
+  CUSTOMERS: "Clientes no comisionables",
+  DRAFTS: "Borradores",
+  ISSUED: "Emitidas",
+};
+
 const COLUMNS: OperationalTableColumn[] = [
   {
     id: "invoice",
@@ -2701,7 +2710,7 @@ export function ComisionesV2Inspection({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-lg font-bold text-theme-text">
-                Comisiones
+                {SECTION_HEADINGS[section]}
               </h1>
             </div>
             <p className="mt-1 max-w-2xl text-xs leading-5 text-theme-text-muted/75">
@@ -2748,74 +2757,6 @@ export function ComisionesV2Inspection({
                 <span className="text-amber-600">
                   {simulationRefreshNotice}
                 </span>
-              )}
-            </div>
-            <div
-              className="mt-2 inline-flex rounded-lg border border-theme-border bg-theme-surface p-1"
-              role="tablist"
-               aria-label="Secciones de Comisiones"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={section === "LINES"}
-                onClick={() => selectSection("LINES")}
-                className={`rounded-md px-3 py-1.5 text-xs font-semibold ${section === "LINES" ? "bg-theme-accent text-white" : "text-theme-text-muted hover:text-theme-text"}`}
-              >
-                Bono de producción
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={section === "SELLERS"}
-                onClick={() => selectSection("SELLERS")}
-                className={`rounded-md px-3 py-1.5 text-xs font-semibold ${section === "SELLERS" ? "bg-theme-accent text-white" : "text-theme-text-muted hover:text-theme-text"}`}
-              >
-                Vendedores
-              </button>
-              {canManage && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={section === "PLANS"}
-                  onClick={() => selectSection("PLANS")}
-                  className={`rounded-md px-3 py-1.5 text-xs font-semibold ${section === "PLANS" ? "bg-theme-accent text-white" : "text-theme-text-muted hover:text-theme-text"}`}
-                >
-                  Reglas
-                </button>
-              )}
-              {canManage && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={section === "CUSTOMERS"}
-                  onClick={() => selectSection("CUSTOMERS")}
-                  className={`rounded-md px-3 py-1.5 text-xs font-semibold ${section === "CUSTOMERS" ? "bg-theme-accent text-white" : "text-theme-text-muted hover:text-theme-text"}`}
-                >
-                  Clientes no comisionables
-                </button>
-              )}
-              {canManage && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={section === "DRAFTS"}
-                  onClick={() => selectSection("DRAFTS")}
-                  className={`rounded-md px-3 py-1.5 text-xs font-semibold ${section === "DRAFTS" ? "bg-theme-accent text-white" : "text-theme-text-muted hover:text-theme-text"}`}
-                >
-                  Borradores
-                </button>
-              )}
-              {canIssue && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={section === "ISSUED"}
-                  onClick={() => selectSection("ISSUED")}
-                  className={`rounded-md px-3 py-1.5 text-xs font-semibold ${section === "ISSUED" ? "bg-theme-accent text-white" : "text-theme-text-muted hover:text-theme-text"}`}
-                >
-                  Emitidas
-                </button>
               )}
             </div>
           </div>
