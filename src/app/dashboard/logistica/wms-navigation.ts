@@ -1,8 +1,7 @@
 import type { ActiveMatcher, ModuleNavigation, NavigationLocation } from '@/components/layout/module-shell-types'
-import { Archive, ArrowLeft, ArrowLeftRight, ChartNoAxesCombined, ClipboardList, FileBarChart, GitMerge, History, House, Layers3, Map, PackageOpen, ShieldCheck, ShoppingCart, SlidersHorizontal, Warehouse, Trash2, WalletCards } from 'lucide-react'
+import { Archive, ArrowLeft, ArrowLeftRight, ClipboardList, FileBarChart, History, Layers3, Map, PackageOpen, ShieldCheck, ShoppingCart, SlidersHorizontal, Warehouse, Trash2, WalletCards } from 'lucide-react'
 
 const logisticaPath = '/dashboard/logistica'
-const actionIds = new Set(['resumen', 'bodegas', 'ubicaciones', 'productos', 'calendario_despacho', 'preparacion_pedidos', 'recepciones', 'traspasos', 'ajustes', 'guias_ruta', 'stock', 'kardex', 'trazabilidad', 'reportes_log'])
 
 function actionTarget(tab: string, action: string) {
   return { pathname: logisticaPath, query: { tab, action } }

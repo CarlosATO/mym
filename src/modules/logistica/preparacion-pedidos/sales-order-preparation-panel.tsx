@@ -2776,7 +2776,7 @@ export function SalesOrderPreparationPanel({
         <div className="flex min-w-0 items-center gap-1 sm:gap-2">
           
           <div className="flex shrink-0 items-center gap-1 sm:gap-2">
-            <Link href="/dashboard/logistica?tab=inicio&action=resumen" aria-label="Volver a Bodega" title="Volver a Bodega" className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#D1C7BD]/60 px-1.5 py-1 text-[10px] font-medium text-[#6B625C] hover:bg-[#F5F0EA]">
+            <Link href="/dashboard" aria-label="Volver a Bodega" title="Volver a Bodega" className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#D1C7BD]/60 px-1.5 py-1 text-[10px] font-medium text-[#6B625C] hover:bg-[#F5F0EA]">
               <ArrowLeft className="h-3 w-3" aria-hidden="true" />
               <span className="hidden whitespace-nowrap sm:inline">Volver a Bodega</span>
             </Link>

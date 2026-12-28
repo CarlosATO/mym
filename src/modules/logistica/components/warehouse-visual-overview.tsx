@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react'
 import { WarehouseMapView } from './warehouse-map-view'
-import { LayoutGrid, Map as MapIcon, ArrowLeft, Building2, ArrowRight } from 'lucide-react'
+import { LayoutGrid, ArrowLeft, Building2 } from 'lucide-react'
 import { type Warehouse } from '@/app/actions/adquisiciones/warehouses'
 import { type WarehouseStats } from '@/app/actions/logistica/location-layouts'
 
@@ -109,9 +109,6 @@ export function WarehouseVisualOverview({ warehouses, stats = [], onWarehouseSel
                     <CompactMetric label="Vacías" value={emptyLocs} />
                   </div>
 
-                  <button type="button" className="mt-2 inline-flex items-center justify-center gap-1 text-xs font-semibold text-theme-text-accent transition-colors hover:text-theme-accent-hover">
-                    <MapIcon className="h-3.5 w-3.5" /> Abrir bodega <ArrowRight className="h-3.5 w-3.5 opacity-60" />
-                  </button>
                 </div>
               )
             })}

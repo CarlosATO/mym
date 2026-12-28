@@ -2020,7 +2020,7 @@ export function SalesOrderPreparationV2Panel({
       <div className="flex-none border-b border-[#D1C7BD] bg-[#FCFBF9] shadow-xs">
         <div className="flex min-h-9 min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-2.5 py-1 sm:px-3">
           <Link
-            href="/dashboard/logistica?tab=inicio&action=resumen"
+            href="/dashboard"
             aria-label="Volver a Bodega"
             title="Volver a Bodega"
             className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-transparent px-1.5 text-[11px] font-medium text-[#6B625C] transition-colors hover:border-[#D1C7BD]/70 hover:bg-[#F5F0EA] hover:text-[#322D29]"

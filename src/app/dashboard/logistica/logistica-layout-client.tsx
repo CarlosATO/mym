@@ -7,22 +7,15 @@ import { LocationsPanel } from '@/modules/logistica/ubicaciones/locations-panel'
 import { KardexPanel } from '@/modules/logistica/kardex/kardex-panel'
 import { StockPanel } from '@/modules/logistica/stock/stock-panel'
 import { WarehousesPanel } from '@/modules/logistica/bodegas/warehouses-panel'
-import { ProductsPanel } from '@/modules/logistica/productos/products-panel'
 import { TransfersPanel } from '@/modules/logistica/traspasos/transfers-panel'
-import { AdjustmentsPanel } from '@/modules/logistica/ajustes/adjustments-panel'
 import { SalesOrderPreparationPanel } from '@/modules/logistica/preparacion-pedidos/sales-order-preparation-panel'
 import { RouteGuidesPanel } from '@/modules/logistica/guias-ruta/route-guides-panel'
 import { DispatchCalendarSettings } from '@/modules/logistica/parametros/dispatch-calendar-settings'
 import { AccessDenied } from '@/components/access-denied'
 
-// pageHeaders are only used in 'contained' mode views (e.g. Inicio).
+// pageHeaders are only used in 'contained' mode views.
 // Workspace/operational panels do NOT render these headers — they manage their own title area.
 const pageHeaders: Record<string, { title: string; breadcrumb: string[]; description: string }> = {
-  resumen: {
-    title: 'WMS · Warehouse Management System',
-    breadcrumb: ['WMS', 'Inicio'],
-    description: 'Gestión de bodegas, rutas, despachos, movimientos e inventario.',
-  },
   ubicaciones: {
     title: 'Ubicaciones',
     breadcrumb: ['WMS', 'Parámetros', 'Ubicaciones'],
@@ -32,11 +25,6 @@ const pageHeaders: Record<string, { title: string; breadcrumb: string[]; descrip
     title: 'Bodegas',
     breadcrumb: ['WMS', 'Parámetros', 'Bodegas'],
     description: 'Administración de bodegas operativas.',
-  },
-  productos: {
-    title: 'Productos',
-    breadcrumb: ['WMS', 'Parámetros', 'Productos'],
-    description: 'Catálogo logístico de productos y atributos operacionales.',
   },
   calendario_despacho: {
     title: 'Calendario de Despacho',
@@ -58,11 +46,6 @@ const pageHeaders: Record<string, { title: string; breadcrumb: string[]; descrip
     breadcrumb: ['WMS', 'Movimientos', 'Traspasos'],
     description: 'Movimiento de stock entre bodegas y ubicaciones con trazabilidad por lote.',
   },
-  ajustes: {
-    title: 'Ajustes',
-    breadcrumb: ['WMS', 'Movimientos', 'Ajustes'],
-    description: 'Ajustes operativos de inventario.',
-  },
   guias_ruta: {
     title: 'Guías de Ruta',
     breadcrumb: ['WMS', 'Movimientos', 'Guías de Ruta'],
@@ -78,17 +61,9 @@ const pageHeaders: Record<string, { title: string; breadcrumb: string[]; descrip
     breadcrumb: ['WMS', 'Consultas', 'Kardex'],
     description: 'Consulta cronológica de entradas, salidas, ajustes y traspasos de inventario.',
   },
-  trazabilidad: {
-    title: 'Trazabilidad',
-    breadcrumb: ['WMS', 'Consultas', 'Trazabilidad'],
-    description: 'Seguimiento histórico de movimientos y lotes.',
-  },
-  reportes_log: {
-    title: 'Reportes de Almacén',
-    breadcrumb: ['WMS', 'Reportes'],
-    description: 'Reportería operacional del módulo de logística.',
-  },
 }
+
+const fallbackPageHeader = { title: 'Gestión de Bodega', breadcrumb: ['WMS'], description: '' }
 
 interface LogisticaLayoutClientProps {
   children: React.ReactNode
@@ -122,17 +97,13 @@ export function LogisticaLayoutClient({ children, profile, permissions, canAcces
   const actionPermissions: Record<string, string> = {
     bodegas: 'adquisiciones.warehouses.view',
     ubicaciones: 'logistica.locations.view',
-    productos: 'adquisiciones.products.view',
     calendario_despacho: 'system.admin',
     preparacion_pedidos: 'logistica.preparation.manage',
     recepciones: 'logistica.receptions.create',
     traspasos: 'system.admin',
-    ajustes: 'system.admin',
     guias_ruta: 'logistica.route_guides.view',
     stock: 'logistica.stock.view',
     kardex: 'logistica.kardex.view',
-    trazabilidad: 'system.admin',
-    reportes_log: 'system.admin',
   }
   const requiredPermission = actionPermissions[activeActionId]
   const canViewAction = !requiredPermission
@@ -144,25 +115,11 @@ export function LogisticaLayoutClient({ children, profile, permissions, canAcces
 
   if (!canViewAction) {
     content = <AccessDenied />
-  } else if (activeTab === 'inicio') {
-    content = (
-        <div className="min-h-[300px] border border-[#D1C7BD] bg-[#FCFBF9] p-4 shadow-[0_8px_24px_rgba(50,45,41,0.05)] lg:p-5">
-        <div className="max-w-xl">
-          <h2 className="text-lg font-semibold text-theme-text">WMS · Warehouse Management System</h2>
-          <p className="text-sm text-theme-text-muted/60 mt-2">
-            Gestión de bodegas, rutas, despachos, movimientos e inventario.
-          </p>
-        </div>
-        {children}
-      </div>
-    )
   } else if (activeTab === 'catalogos') {
     if (activeActionId === 'ubicaciones') {
       content = <LocationsPanel permissions={permissions} />
     } else if (activeActionId === 'bodegas') {
       content = <WarehousesPanel permissions={permissions} />
-    } else if (activeActionId === 'productos') {
-      content = <ProductsPanel />
     } else if (activeActionId === 'calendario_despacho') {
       content = <DispatchCalendarSettings isSuperUser={profile.roles?.name === 'SUPER_USUARIO'} />
     } else {
@@ -183,8 +140,6 @@ export function LogisticaLayoutClient({ children, profile, permissions, canAcces
       content = <RecepcionesPanel companyId={companyId} userKey={profile.email || profile.id} canViewEconomics={permissions.includes('adquisiciones.po.view') || permissions.includes('system.admin')} />
     } else if (activeActionId === 'traspasos') {
       content = <TransfersPanel />
-    } else if (activeActionId === 'ajustes') {
-      content = <AdjustmentsPanel />
     } else if (activeActionId === 'guias_ruta') {
       content = <RouteGuidesPanel />
     } else {
@@ -214,18 +169,6 @@ export function LogisticaLayoutClient({ children, profile, permissions, canAcces
       content = <StockPanel />
     } else if (activeActionId === 'kardex') {
       content = <KardexPanel />
-    } else {
-      content = (
-        <div className="flex min-h-[300px] flex-col justify-between border border-[#D1C7BD] bg-[#FCFBF9] p-4 shadow-[0_8px_24px_rgba(50,45,41,0.05)] lg:p-5">
-          <div>
-            <h2 className="text-lg font-semibold text-theme-text">Consulta de Trazabilidad</h2>
-            <p className="text-sm text-theme-text-muted/60 mt-2">Trazabilidad histórica de stock.</p>
-          </div>
-          <div className="mt-6 inline-flex items-center gap-2 text-xs font-semibold text-theme-accent/70 uppercase tracking-wider border border-theme-accent/20 bg-theme-accent-hover/8 px-3 py-1.5 rounded-lg w-fit">
-            <span>⏳</span> Próximamente
-          </div>
-        </div>
-      )
     }
   } else {
     content = (
@@ -255,7 +198,7 @@ export function LogisticaLayoutClient({ children, profile, permissions, canAcces
     )
   }
 
-  const currentPage = pageHeaders[activeActionId] ?? pageHeaders.resumen
+  const currentPage = pageHeaders[activeActionId] ?? fallbackPageHeader
 
   return (
     <WmsShell pageTitle={currentPage.title} breadcrumb={currentPage.breadcrumb} profile={profile} permissions={permissions} canAccessPreparation={canAccessPreparation}>
