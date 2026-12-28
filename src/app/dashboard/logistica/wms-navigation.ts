@@ -1,5 +1,5 @@
 import type { ActiveMatcher, ModuleNavigation, NavigationLocation } from '@/components/layout/module-shell-types'
-import { Archive, ArrowLeft, ArrowLeftRight, ChartNoAxesCombined, ClipboardList, FileBarChart, GitMerge, History, House, Layers3, Map, Package, PackageOpen, ShieldCheck, ShoppingCart, SlidersHorizontal, Warehouse, Trash2, WalletCards } from 'lucide-react'
+import { Archive, ArrowLeft, ArrowLeftRight, ChartNoAxesCombined, ClipboardList, FileBarChart, GitMerge, History, House, Layers3, Map, PackageOpen, ShieldCheck, ShoppingCart, SlidersHorizontal, Warehouse, Trash2, WalletCards } from 'lucide-react'
 
 const logisticaPath = '/dashboard/logistica'
 const actionIds = new Set(['resumen', 'bodegas', 'ubicaciones', 'productos', 'calendario_despacho', 'preparacion_pedidos', 'recepciones', 'traspasos', 'ajustes', 'guias_ruta', 'stock', 'kardex', 'trazabilidad', 'reportes_log'])
@@ -34,16 +34,80 @@ export const wmsNavigation: ModuleNavigation = {
       id: 'parametros',
       label: 'Parámetros',
       items: [
-        { id: 'bodegas', label: 'Bodegas', icon: Warehouse, target: actionTarget('catalogos', 'bodegas'), active: actionMatcher('bodegas'), visibility: { allOf: ['adquisiciones.warehouses.view'] } },
-        { id: 'productos', label: 'Productos', icon: Package, target: actionTarget('catalogos', 'productos'), active: actionMatcher('productos'), visibility: { allOf: ['adquisiciones.products.view'] } },
+        {
+          id: 'bodegas',
+          label: 'Bodegas',
+          icon: Warehouse,
+          target: actionTarget('catalogos', 'bodegas'),
+          active: actionMatcher('bodegas'),
+          visibility: { allOf: ['adquisiciones.warehouses.view'] },
+          subPanelTitle: 'Bodegas',
+          subItems: [
+            {
+              id: 'bodegas-listado',
+              label: 'Bodegas',
+              target: { pathname: logisticaPath, query: { tab: 'catalogos', action: 'bodegas' } },
+              active: ({ pathname, searchParams }: NavigationLocation) =>
+                pathname === logisticaPath
+                && searchParams.get('action') === 'bodegas'
+                && searchParams.get('modal') !== 'nueva',
+            },
+            {
+              id: 'bodegas-nueva',
+              label: 'Nueva bodega',
+              target: { pathname: logisticaPath, query: { tab: 'catalogos', action: 'bodegas', modal: 'nueva' } },
+              active: ({ pathname, searchParams }: NavigationLocation) =>
+                pathname === logisticaPath
+                && searchParams.get('action') === 'bodegas'
+                && searchParams.get('modal') === 'nueva',
+              visibility: { allOf: ['adquisiciones.warehouses.create'] },
+            },
+          ],
+        },
       ],
     },
     {
       id: 'movimientos',
       label: 'Movimientos',
       items: [
-        { id: 'recepciones', label: 'Recepciones', icon: PackageOpen, target: actionTarget('movimientos', 'recepciones'), active: ({ pathname, searchParams }: NavigationLocation) => pathname.startsWith('/dashboard/logistica/recepciones/') && !searchParams.has('action') || searchParams.get('action') === 'recepciones', visibility: { anyOf: ['logistica.receptions.create', 'system.admin'] } },
-        { id: 'ajustes', label: 'Ajustes', icon: SlidersHorizontal, target: actionTarget('movimientos', 'ajustes'), active: actionMatcher('ajustes'), visibility: { allOf: ['system.admin'] } },
+        {
+          id: 'recepciones',
+          label: 'Recepciones',
+          icon: PackageOpen,
+          target: actionTarget('movimientos', 'recepciones'),
+          active: ({ pathname, searchParams }: NavigationLocation) => pathname.startsWith('/dashboard/logistica/recepciones/') && !searchParams.has('action') || searchParams.get('action') === 'recepciones',
+          visibility: { anyOf: ['logistica.receptions.create', 'system.admin'] },
+          subPanelTitle: 'Recepciones',
+          subItems: [
+            {
+              id: 'recepciones-pendientes',
+              label: 'Pendientes',
+              target: { pathname: logisticaPath, query: { tab: 'movimientos', action: 'recepciones', estado: 'pendientes' } },
+              active: ({ pathname, searchParams }: NavigationLocation) =>
+                pathname === logisticaPath
+                && searchParams.get('action') === 'recepciones'
+                && searchParams.get('estado') === 'pendientes',
+            },
+            {
+              id: 'recepciones-parciales',
+              label: 'Parciales',
+              target: { pathname: logisticaPath, query: { tab: 'movimientos', action: 'recepciones', estado: 'parciales' } },
+              active: ({ pathname, searchParams }: NavigationLocation) =>
+                pathname === logisticaPath
+                && searchParams.get('action') === 'recepciones'
+                && searchParams.get('estado') === 'parciales',
+            },
+            {
+              id: 'recepciones-recibidos',
+              label: 'Recibidos',
+              target: { pathname: logisticaPath, query: { tab: 'movimientos', action: 'recepciones', estado: 'recibidos' } },
+              active: ({ pathname, searchParams }: NavigationLocation) =>
+                pathname === logisticaPath
+                && searchParams.get('action') === 'recepciones'
+                && searchParams.get('estado') === 'recibidos',
+            },
+          ],
+        },
          { id: 'preparacion_pedidos', label: 'Preparación de Pedidos', icon: ClipboardList, target: actionTarget('preparacion_pedidos', 'preparacion_pedidos'), active: ({ pathname, searchParams }: NavigationLocation) => searchParams.get('action') === 'preparacion_pedidos' || (pathname === logisticaPath && !searchParams.has('action')), visibility: { anyOf: ['logistica.preparation.manage', 'logistica.preparation.access'] } },
         { id: 'preparacion_pedidos_v2', label: 'Preparación V2', icon: ClipboardList, target: { href: '/dashboard/logistica/preparacion-v2' }, active: ({ pathname }: NavigationLocation) => pathname === '/dashboard/logistica/preparacion-v2' || pathname.startsWith('/dashboard/logistica/preparacion-v2/'), visibility: { anyOf: ['logistica.preparation.manage', 'logistica.preparation.access'] } },
         { id: 'guias_ruta', label: 'Guías de Ruta', icon: Map, target: actionTarget('movimientos', 'guias_ruta'), active: ({ pathname, searchParams }: NavigationLocation) => pathname === '/dashboard/logistica/guias-ruta' && !searchParams.has('action') || searchParams.get('action') === 'guias_ruta', visibility: { allOf: ['logistica.route_guides.view'] } },

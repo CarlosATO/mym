@@ -1,6 +1,7 @@
 'use client'
 
 import { useState, useEffect, useCallback, useRef } from 'react'
+import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { getWarehouses, createWarehouse, updateWarehouse, deactivateWarehouse, importWarehouses, type Warehouse } from '@/app/actions/adquisiciones/warehouses'
 import { getWarehouseLocationStats, type WarehouseStats } from '@/app/actions/logistica/location-layouts'
 import { getRegions, getCommunes } from '@/app/actions/geography'
@@ -9,6 +10,11 @@ import { ArrowLeft, Download, FileSpreadsheet, Filter, Grid2X2, List, MoreHorizo
 import { WarehouseSummary, WarehouseVisualOverview } from '../components/warehouse-visual-overview'
 
 export function WarehousesPanel({ permissions }: { permissions: string[] }) {
+  const router = useRouter()
+  const pathname = usePathname()
+  const searchParams = useSearchParams()
+  const modalNueva = searchParams.get('modal') === 'nueva'
+  const modalHandledRef = useRef(false)
   const canCreate = permissions.includes('adquisiciones.warehouses.create')
   const canUpdate = permissions.includes('adquisiciones.warehouses.update')
   const canViewLayout = permissions.includes('logistica.locations.layout.view')
@@ -60,10 +66,39 @@ export function WarehousesPanel({ permissions }: { permissions: string[] }) {
   }
 
   function m(t: string) { setMsg(t); setTimeout(() => setMsg(''), 3500) }
-  function resetForm() {
+  const resetForm = useCallback(() => {
     setForm({ code: '', name: '', warehouse_type: 'CENTRAL', manager_name: '', manager_email: '', manager_phone: '', address: '', city: '', commune: '', region: '', region_name: '', capacity_m2: '', capacity_pallets: '', is_default: 'false', notes: '', status: 'ACTIVE' })
     setEditId(null)
-  }
+  }, [])
+  const clearModalQuery = useCallback(() => {
+    if (searchParams.get('modal') !== 'nueva') return
+    const params = new URLSearchParams(searchParams.toString())
+    params.delete('modal')
+    const qs = params.toString()
+    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false })
+  }, [pathname, router, searchParams])
+  const closeForm = useCallback(() => {
+    setShowForm(false)
+    resetForm()
+    clearModalQuery()
+  }, [clearModalQuery, resetForm])
+
+  /* eslint-disable react-hooks/set-state-in-effect -- URL query modal=nueva opens the existing local form */
+  useEffect(() => {
+    if (!modalNueva) {
+      modalHandledRef.current = false
+      return
+    }
+    if (modalHandledRef.current) return
+    modalHandledRef.current = true
+    if (canCreate) {
+      resetForm()
+      setShowForm(true)
+    } else {
+      clearModalQuery()
+    }
+  }, [canCreate, clearModalQuery, modalNueva, resetForm])
+  /* eslint-enable react-hooks/set-state-in-effect */
   function openEdit(w: Warehouse) {
     setForm({
       code: w.code, name: w.name, warehouse_type: w.warehouse_type,
@@ -87,7 +122,7 @@ export function WarehousesPanel({ permissions }: { permissions: string[] }) {
     e.preventDefault(); const fd = new FormData(e.target as HTMLFormElement)
     if (editId) { const r = await updateWarehouse(editId, fd); if (r.error) { m(r.error); return } m('Bodega actualizada') }
     else { const r = await createWarehouse(fd); if (r.error) { m(r.error); return } m('Bodega creada') }
-    setShowForm(false); resetForm(); load()
+    closeForm(); load()
   }
 
   async function handleDeactivate(w: Warehouse) {
@@ -162,13 +197,13 @@ export function WarehousesPanel({ permissions }: { permissions: string[] }) {
         <form onSubmit={handleSubmit} className="flex-1 overflow-auto">
           <div className="px-6 py-4 border-b border-theme-border bg-theme-text/5 flex items-center justify-between sticky top-0 z-10">
             <div className="flex items-center gap-4">
-              <button type="button" onClick={() => { setShowForm(false); resetForm() }} className="p-2 rounded-lg hover:bg-theme-text/10 text-theme-text-muted transition-colors">
+              <button type="button" onClick={closeForm} className="p-2 rounded-lg hover:bg-theme-text/10 text-theme-text-muted transition-colors">
                 <ArrowLeft className="w-5 h-5" />
               </button>
               <h2 className="text-lg font-bold text-theme-text">{editId ? 'Editar bodega' : 'Nueva bodega'}</h2>
             </div>
             <div className="flex gap-3">
-              <button type="button" onClick={() => { setShowForm(false); resetForm() }} className="px-4 py-2 rounded-xl border border-theme-border text-theme-text-muted hover:text-theme-text hover:bg-theme-text/10 text-sm font-semibold transition-colors">
+              <button type="button" onClick={closeForm} className="px-4 py-2 rounded-xl border border-theme-border text-theme-text-muted hover:text-theme-text hover:bg-theme-text/10 text-sm font-semibold transition-colors">
                 Cancelar
               </button>
               <button type="submit" className="px-5 py-2 rounded-xl bg-theme-accent hover:bg-theme-accent-hover text-white text-sm font-bold transition-colors shadow-lg shadow-theme-accent/20">

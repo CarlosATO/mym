@@ -4,7 +4,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/set-state-in-effect, react-hooks/refs */
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
-import { useRouter } from 'next/navigation'
+import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import {
   getPendingReceivablePOs,
   getPurchaseOrderForReceipt,
@@ -55,6 +55,19 @@ import { ReceiptConsultationView } from './receipt-consultation-view'
 
 type FilterTab = 'ALL' | 'PENDING' | 'PARTIAL' | 'RECEIVED'
 type ReceptionCategory = Exclude<FilterTab, 'ALL'> | null
+
+const ESTADO_QUERY_TO_FILTER: Record<string, FilterTab> = {
+  pendientes: 'PENDING',
+  parciales: 'PARTIAL',
+  recibidos: 'RECEIVED',
+}
+
+const FILTER_TO_ESTADO_QUERY: Record<FilterTab, string | null> = {
+  ALL: null,
+  PENDING: 'pendientes',
+  PARTIAL: 'parciales',
+  RECEIVED: 'recibidos',
+}
 
 const [PENDING_STATUS, PARTIAL_STATUS] = ['CONFIRMADA', 'RECEPCION_PARCIAL'] as const
 
@@ -890,6 +903,10 @@ function CompactList({
 
 export function RecepcionesPanel({ canViewEconomics, userKey, companyId }: { canViewEconomics: boolean; userKey?: string; companyId?: string | null }) {
   const router = useRouter()
+  const pathname = usePathname()
+  const searchParams = useSearchParams()
+  const estadoQuery = searchParams.get('estado')
+  const queryFilterTab: FilterTab | undefined = estadoQuery ? ESTADO_QUERY_TO_FILTER[estadoQuery] : undefined
   const cacheScope = useMemo(
     () => buildReceiptCacheScope({ companyId, userKey, canViewEconomics }),
     [companyId, userKey, canViewEconomics],
@@ -900,7 +917,7 @@ export function RecepcionesPanel({ canViewEconomics, userKey, companyId }: { can
   const [pos, setPos] = useState<PurchaseOrderPending[]>(() => initialTray ?? [])
   const [loading, setLoading] = useState(() => initialTray == null)
   const [search, setSearch] = useState(() => initialUi?.search ?? '')
-  const [filterTab, setFilterTab] = useState<FilterTab>(() => initialUi?.filterTab ?? 'ALL')
+  const [filterTab, setFilterTab] = useState<FilterTab>(() => queryFilterTab ?? initialUi?.filterTab ?? 'ALL')
   const prefetchedScopeRef = useRef<string | null>(null)
 
   const [receivingId, setReceivingId] = useState<string | null>(null)
@@ -976,6 +993,23 @@ export function RecepcionesPanel({ canViewEconomics, userKey, companyId }: { can
       scrollY: typeof window !== 'undefined' ? window.scrollY : (initialUi?.scrollY ?? 0),
     })
   }, [cacheScope, search, filterTab, initialUi?.scrollY])
+
+  useEffect(() => {
+    const nextFilter = estadoQuery ? ESTADO_QUERY_TO_FILTER[estadoQuery] : undefined
+    if (!nextFilter) return
+    setFilterTab(current => current === nextFilter ? current : nextFilter)
+  }, [estadoQuery])
+
+  const handleFilterTabChange = useCallback((next: FilterTab) => {
+    setFilterTab(next)
+    const nextEstado = FILTER_TO_ESTADO_QUERY[next]
+    if (searchParams.get('estado') === nextEstado) return
+    const params = new URLSearchParams(searchParams.toString())
+    if (nextEstado) params.set('estado', nextEstado)
+    else params.delete('estado')
+    const qs = params.toString()
+    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false })
+  }, [pathname, router, searchParams])
 
   // Restore scroll position when returning to tray
   useEffect(() => {
@@ -1068,7 +1102,7 @@ export function RecepcionesPanel({ canViewEconomics, userKey, companyId }: { can
           search={search}
           setSearch={setSearch}
           filterTab={filterTab}
-          setFilterTab={setFilterTab}
+          setFilterTab={handleFilterTabChange}
           counts={counts}
           filteredPOs={filteredPOs}
           onOpenDetail={openDetail}
