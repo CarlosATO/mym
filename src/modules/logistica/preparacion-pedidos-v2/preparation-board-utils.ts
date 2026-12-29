@@ -27,6 +27,7 @@ export type PreparationSearchableCard = {
   total_quantity?: number | null
   total_amount?: number | null
   gross_amount?: number | null
+  invoice_folio?: string | number | null
 }
 
 export type PreparationFilterOption = {
@@ -269,6 +270,27 @@ export function sortPreparationCards<T extends PreparationSearchableCard>(
   })
 }
 
+function parseInvoiceNumber(value: string | number | null | undefined): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : null
+  }
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  const parsed = Number(trimmed)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+}
+
+function getPreparationInvoiceNumber(
+  card: PreparationSearchableCard,
+  invoiceNumberByCardId: ReadonlyMap<string, number | null>,
+): number | null {
+  if (invoiceNumberByCardId.has(card.card_id)) {
+    return parseInvoiceNumber(invoiceNumberByCardId.get(card.card_id))
+  }
+  return parseInvoiceNumber(card.invoice_folio)
+}
+
 export function sortPreparationColumnCards<T extends PreparationSearchableCard>(
   cards: T[],
   sort: PreparationColumnSort,
@@ -293,7 +315,10 @@ export function sortPreparationColumnCards<T extends PreparationSearchableCard>(
     if (sort === 'comunaAsc') comparison = compareText(getPreparationComuna(a), getPreparationComuna(b))
     if (sort === 'amountAsc' || sort === 'amountDesc') comparison = compareNumber(getPreparationCardAmount(a), getPreparationCardAmount(b))
     if (sort === 'invoiceAsc' || sort === 'invoiceDesc') {
-      comparison = compareNumber(invoiceNumberByCardId.get(a.card_id), invoiceNumberByCardId.get(b.card_id))
+      comparison = compareNumber(
+        getPreparationInvoiceNumber(a, invoiceNumberByCardId),
+        getPreparationInvoiceNumber(b, invoiceNumberByCardId),
+      )
     }
 
     return comparison !== 0 ? comparison : compareFolio(a, b)
@@ -321,8 +346,8 @@ export function compareRoutePreparationCards<T extends PreparationSearchableCard
   const clientComparison = clientA.localeCompare(clientB, 'es')
   if (clientComparison !== 0) return clientComparison
 
-  const invA = invoiceNumberByCardId.get(a.card_id)
-  const invB = invoiceNumberByCardId.get(b.card_id)
+  const invA = getPreparationInvoiceNumber(a, invoiceNumberByCardId)
+  const invB = getPreparationInvoiceNumber(b, invoiceNumberByCardId)
   if (invA != null && invB != null && invA !== invB) {
     return invA - invB
   }
