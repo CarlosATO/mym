@@ -58,7 +58,7 @@ jobs:
             exit 1
           fi
 
-          max_attempts=3
+          max_attempts=1
           for attempt in $(seq 1 "$max_attempts"); do
             response_file="$(mktemp)"
             started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -78,6 +78,10 @@ jobs:
 
             if [ "$http_code" = "200" ]; then
               echo "Sync completed."
+              exit 0
+            fi
+            if [ "$http_code" = "202" ]; then
+              echo "Sync queued for background processing."
               exit 0
             fi
             if [ "$http_code" = "409" ] && echo "$body" | grep -q 'SKIPPED_LOCKED'; then

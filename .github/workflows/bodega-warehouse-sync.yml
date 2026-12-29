@@ -3,7 +3,6 @@ name: Bodega Warehouse Sync
 on:
   schedule:
     - cron: '*/5 * * * *'
-    - cron: '0,30 * * * *'
   workflow_dispatch:
     inputs:
       sync_type:
@@ -25,7 +24,7 @@ concurrency:
 
 jobs:
   incremental:
-    if: (github.event_name == 'workflow_dispatch' && (inputs.sync_type == 'all' || inputs.sync_type == 'incremental')) || (github.event_name == 'schedule' && github.event.schedule == '*/5 * * * *')
+    if: (github.event_name == 'workflow_dispatch' && (inputs.sync_type == 'all' || inputs.sync_type == 'incremental')) || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -45,11 +44,32 @@ jobs:
             -H 'Content-Type: application/json'
 
   operational:
-    if: (github.event_name == 'workflow_dispatch' && (inputs.sync_type == 'all' || inputs.sync_type == 'operational')) || (github.event_name == 'schedule' && github.event.schedule == '0,30 * * * *')
+    needs: incremental
+    if: always() && ((github.event_name == 'workflow_dispatch' && (inputs.sync_type == 'all' || inputs.sync_type == 'operational')) || (github.event_name == 'schedule' && needs.incremental.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
+      - name: Check 30-minute schedule window
+        id: schedule-gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # GitHub puede retrasar el schedule algunos minutos: redondeamos al
+          # slot de 5 minutos para identificar si corresponde el corte de 30 min.
+          minute=$((10#$(date -u +%M)))
+          slot_minute=$((minute - (minute % 5)))
+          if [ $((slot_minute % 30)) -eq 0 ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping operational refresh: slot minute=${slot_minute} is not a 30-minute boundary"
+          fi
       - name: Trigger Bodega operational refresh
+        if: steps.schedule-gate.outputs.run == 'true'
         env:
           SYNC_URL: ${{ secrets.PRODUCTION_SYNC_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}

@@ -19,6 +19,7 @@ const cronRoutes = [
   '/api/integraciones/bsale/product-types/sync',
   '/api/integraciones/bsale/products/sync',
   '/api/cron/sync-replenishment',
+  '/api/cron/bsale-receptions',
   '/api/cron/warehouse-incremental',
   '/api/cron/warehouse-operational',
   '/api/cron/receivables-snapshot',
