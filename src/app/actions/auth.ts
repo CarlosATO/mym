@@ -4,6 +4,7 @@ import { createClient } from '@/lib/supabase/server'
 import { createClient as createSupabaseClient } from '@supabase/supabase-js'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { APP_AUTH_EPOCH } from '@/lib/app-version'
+import { APP_LAST_ACTIVITY_COOKIE } from '@/lib/session-idle'
 import { cookies } from 'next/headers'
 import { redirect } from 'next/navigation'
 
@@ -35,6 +36,13 @@ export async function login(formData: FormData) {
 
   const cookieStore = await cookies()
   cookieStore.set('app_auth_epoch', APP_AUTH_EPOCH, {
+    path: '/',
+    maxAge: 60 * 60 * 24 * 30,
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+  })
+  cookieStore.set(APP_LAST_ACTIVITY_COOKIE, String(Date.now()), {
     path: '/',
     maxAge: 60 * 60 * 24 * 30,
     httpOnly: true,
@@ -192,7 +200,7 @@ export async function changeOwnPassword(formData: FormData) {
   return { success: true }
 }
 
-export async function logout() {
+export async function logout(formData?: FormData) {
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
 
@@ -206,5 +214,17 @@ export async function logout() {
   }
 
   await supabase.auth.signOut()
-  redirect('/login')
+  const cookieStore = await cookies()
+  cookieStore.set(APP_LAST_ACTIVITY_COOKIE, '', {
+    path: '/',
+    maxAge: 0,
+    expires: new Date(0),
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+  })
+
+  if (formData) {
+    redirect('/login')
+  }
 }

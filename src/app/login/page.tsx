@@ -8,7 +8,9 @@ export default async function LoginPage({
   searchParams: Promise<{ reason?: string | string[] }>
 }) {
   const params = await searchParams
-  const showUpdatedNotice = params?.reason === 'updated'
+  const reason = Array.isArray(params?.reason) ? params.reason[0] : params?.reason
+  const showUpdatedNotice = reason === 'updated'
+  const showIdleNotice = reason === 'idle'
 
   return (
     <div className="min-h-screen flex relative overflow-hidden">
@@ -112,6 +114,15 @@ export default async function LoginPage({
               className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-center text-sm font-medium text-amber-700 dark:text-amber-300"
             >
               Publicamos una nueva versión del sistema. Inicia sesión nuevamente para continuar.
+            </div>
+          )}
+
+          {showIdleNotice && (
+            <div
+              role="alert"
+              className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-center text-sm font-medium text-rose-700 dark:text-rose-300"
+            >
+              Tu sesión expiró por 3 horas de inactividad. Inicia sesión nuevamente.
             </div>
           )}
 

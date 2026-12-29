@@ -1,6 +1,7 @@
 import { type NextRequest, NextResponse } from 'next/server'
 import { createServerClient } from '@supabase/ssr'
 import { APP_AUTH_EPOCH } from '@/lib/app-version'
+import { APP_LAST_ACTIVITY_COOKIE, isActivityCookieExpired } from '@/lib/session-idle'
 
 const publicRoutes = ['/login', '/change-password']
 
@@ -64,14 +65,41 @@ export async function middleware(request: NextRequest) {
     return NextResponse.redirect(new URL('/login', request.url))
   }
 
+  const isDashboardHtml = isDashboardHtmlRequest(request, path)
+
   if (
-    isDashboardHtmlRequest(request, path) &&
+    isDashboardHtml &&
     request.cookies.get('app_auth_epoch')?.value !== APP_AUTH_EPOCH
   ) {
     const redirectResponse = NextResponse.redirect(new URL('/login?reason=updated', request.url))
     for (const cookie of request.cookies.getAll()) {
       if (!cookie.name.startsWith('sb-')) continue
       redirectResponse.cookies.set(cookie.name, '', {
+        path: '/',
+        maxAge: 0,
+        expires: new Date(0),
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: process.env.NODE_ENV === 'production',
+      })
+    }
+    return redirectResponse
+  }
+
+  if (
+    isDashboardHtml &&
+    isActivityCookieExpired(
+      request.cookies.get(APP_LAST_ACTIVITY_COOKIE)?.value,
+      Date.now()
+    )
+  ) {
+    const redirectResponse = NextResponse.redirect(new URL('/login?reason=idle', request.url))
+    const cookiesToClear = new Set<string>([APP_LAST_ACTIVITY_COOKIE])
+    for (const cookie of request.cookies.getAll()) {
+      if (cookie.name.startsWith('sb-')) cookiesToClear.add(cookie.name)
+    }
+    for (const cookieName of cookiesToClear) {
+      redirectResponse.cookies.set(cookieName, '', {
         path: '/',
         maxAge: 0,
         expires: new Date(0),

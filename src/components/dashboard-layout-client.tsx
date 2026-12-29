@@ -7,6 +7,7 @@ import * as LucideIcons from 'lucide-react'
 import type { Profile } from '@/lib/types'
 import { AppTopbar } from '@/components/layout/app-topbar'
 import { CompanySwitcher } from '@/components/company-switcher'
+import { IdleWatcher } from '@/components/idle-watcher'
 import { VersionWatcher } from '@/components/version-watcher'
 import type { Company } from '@/app/actions/companies'
 
@@ -39,6 +40,7 @@ export function DashboardLayoutClient({ children, profile, permissions, activeCo
     return (
       <>
         <VersionWatcher />
+        <IdleWatcher />
         <div className="min-h-screen relative text-foreground flex items-center justify-center p-4">
         <div className="fixed inset-0 bg-gradient-to-br from-theme-bg-gradient-start via-theme-bg-gradient-mid to-theme-bg-gradient-end -z-10" />
         <div className="w-full max-w-md bg-theme-surface/90 border border-white/10 backdrop-blur-md rounded-2xl p-6 shadow-2xl text-center space-y-6">
@@ -69,6 +71,7 @@ export function DashboardLayoutClient({ children, profile, permissions, activeCo
   return (
     <>
       <VersionWatcher />
+      <IdleWatcher />
       <div className="min-h-screen relative text-foreground">
       {/* Fondo decorativo — siempre presente */}
       <div className="fixed inset-0 bg-gradient-to-br from-theme-bg-gradient-start via-theme-bg-gradient-mid to-theme-bg-gradient-end -z-10" />
