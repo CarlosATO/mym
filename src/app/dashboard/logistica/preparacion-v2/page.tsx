@@ -14,6 +14,7 @@ export default async function PreparacionV2Page() {
       initialCards={result.data}
       initialError={result.error}
       initialIsOperatorBodega={result.isOperatorBodega}
+      initialIsSuperUsuario={result.isSuperUsuario}
       initialCanManagePreparation={result.canManagePreparation}
       initialCanManageExclusions={result.canManageExclusions}
       initialCanViewExclusions={result.canViewExclusions}

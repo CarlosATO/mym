@@ -247,9 +247,11 @@ export function SalesOrderDetailV2({
   onVerifyCommercialVerification,
   onCreditNote,
   isOpeningCreditNote = false,
+  isSuperUsuario = false,
 }: {
   card: SalesOrderPreparationCardV2
   detail: PreparationCardDetailV2 | null
+  isSuperUsuario?: boolean
   loadingDetail: boolean
   detailError: string | null
   onClose: () => void
@@ -330,6 +332,7 @@ export function SalesOrderDetailV2({
   const isPreparationReadOnly = Boolean(
     isPreparation
     && detail
+    && !isSuperUsuario
     && (!card.locked_by_user_id || !viewerUserId || card.locked_by_user_id !== viewerUserId),
   )
   const auditViewerId = auditDetail?.viewer_user_id ?? null

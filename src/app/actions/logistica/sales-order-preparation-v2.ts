@@ -71,9 +71,18 @@ export type PreparationV2Access = {
   companyId: string | null
   effectiveRole: string | null
   isOperatorBodega: boolean
+  isSuperUsuario: boolean
   canManagePreparation: boolean
   canManageExclusions: boolean
   canViewExclusions: boolean
+}
+
+function puedeOperarPreparacionV2(
+  access: Pick<PreparationV2Access, 'user' | 'isSuperUsuario'>,
+  card: { locked_by_user_id: string | null },
+): boolean {
+  return card.locked_by_user_id === access.user.id
+    || (access.isSuperUsuario && Boolean(card.locked_by_user_id))
 }
 
 export type SalesOrderPreparationCardV2 = {
@@ -133,6 +142,7 @@ export type PreparationBoardV2Result = {
   data: SalesOrderPreparationCardV2[]
   error: string | null
   isOperatorBodega: boolean
+  isSuperUsuario: boolean
   canManagePreparation: boolean
   canManageExclusions: boolean
   canViewExclusions: boolean
@@ -267,7 +277,7 @@ export type PreparationCardDetailV2 = {
 
 export type PreparationCardOpenV2Result = {
   ok: boolean
-  status: 'OWNED' | 'LOCKED_BY_OTHER' | 'NOT_IN_PREPARATION' | 'UNAUTHORIZED' | 'ERROR'
+  status: 'OWNED' | 'SUPERVISOR' | 'LOCKED_BY_OTHER' | 'NOT_IN_PREPARATION' | 'UNAUTHORIZED' | 'ERROR'
   error: string | null
   cardId: string
   lockedByUserId: string | null
@@ -405,6 +415,7 @@ export async function requirePreparationV2Access(): Promise<PreparationV2Access>
     companyId,
     effectiveRole,
     isOperatorBodega,
+    isSuperUsuario: isSuperUser,
     canManagePreparation: canManage,
     canManageExclusions,
     canViewExclusions,
@@ -3960,7 +3971,7 @@ async function loadPreparationV2EditableCard(
   if (!card.locked_by_user_id) {
     return { card: null, error: 'Abre la nota para registrarla como responsable antes de editar cantidades.' }
   }
-  if (card.locked_by_user_id !== access.user.id) {
+  if (!puedeOperarPreparacionV2(access, card)) {
     return { card: null, error: 'Esta preparación está asignada a otro usuario.' }
   }
   return { card, error: null }
@@ -4362,6 +4373,17 @@ export async function openPreparationCardV2(cardId: string): Promise<Preparation
 
     if (card.locked_by_user_id && card.locked_by_user_id !== access.user.id) {
       const lockedByName = await getUserName(card.locked_by_user_id)
+      if (access.isSuperUsuario) {
+        return {
+          ok: true,
+          status: 'SUPERVISOR',
+          error: null,
+          cardId: card.id,
+          lockedByUserId: card.locked_by_user_id,
+          lockedByUserName: lockedByName,
+          lockedAt: card.locked_at,
+        }
+      }
       return {
         ok: false,
         status: 'LOCKED_BY_OTHER',
@@ -6184,6 +6206,13 @@ async function movePreparationCardV2WithAccess(
       return makeError('ERROR', cardError?.message ?? 'Tarjeta no encontrada.')
     }
     const card = cardData as MovementCardRecord
+    const isSuperuserOverride = Boolean(
+      access.isSuperUsuario
+      && card.status === 'IN_PREPARATION'
+      && card.locked_by_user_id
+      && card.locked_by_user_id !== access.user.id,
+    )
+    const previousLockedByUserId = card.locked_by_user_id
     if (access.companyId && card.company_id !== access.companyId) {
       return makeError('ERROR', 'Tarjeta no disponible.', { fromStatus: card.status })
     }
@@ -6255,7 +6284,7 @@ async function movePreparationCardV2WithAccess(
           { fromStatus: card.status },
         )
       }
-      if (card.locked_by_user_id !== access.user.id) {
+      if (!puedeOperarPreparacionV2(access, card)) {
         return makeError(
           'ERROR',
           'Esta preparación está asignada a otro usuario.',
@@ -6388,6 +6417,30 @@ async function movePreparationCardV2WithAccess(
       .eq('company_id', card.company_id)
     if (updateError) {
       return makeError('ERROR', `No se pudo mover la tarjeta: ${updateError.message}`, { fromStatus: card.status, hasBsaleChange })
+    }
+
+    const { error: movementError } = await db
+      .schema('logistica')
+      .from('sales_order_preparation_movements')
+      .insert({
+        company_id: card.company_id,
+        card_id: card.id,
+        from_status: card.status,
+        to_status: persistedTarget,
+        moved_by: access.user.id,
+        movement_source: 'USER',
+        observation: null,
+        metadata: {
+          event: 'PREPARATION_CARD_MOVED',
+          source: 'PREPARATION_V2',
+          target_status: targetStatus,
+          superuser_override: isSuperuserOverride,
+          original_locked_by_user_id: isSuperuserOverride ? previousLockedByUserId : null,
+        },
+        created_at: nowIso,
+      })
+    if (movementError) {
+      console.error('[movePreparationCardV2WithAccess] movement log error:', movementError)
     }
 
     // Al pasar a PENDING_ROUTE_PREP o INVOICED_READY_FOR_ROUTE, el trigger
@@ -8207,6 +8260,7 @@ export async function getPreparationBoardV2(): Promise<PreparationBoardV2Result>
       data: [],
       error: error instanceof Error ? error.message : 'No autorizado',
       isOperatorBodega: false,
+      isSuperUsuario: false,
       canManagePreparation: false,
       canManageExclusions: false,
       canViewExclusions: false,
@@ -8241,6 +8295,7 @@ export async function getPreparationBoardV2(): Promise<PreparationBoardV2Result>
         data: [],
         error: 'No se pudo cargar el tablero de Preparación V2.',
         isOperatorBodega: access.isOperatorBodega,
+        isSuperUsuario: access.isSuperUsuario,
         canManagePreparation: access.canManagePreparation,
         canManageExclusions: access.canManageExclusions,
         canViewExclusions: access.canViewExclusions,
@@ -8405,6 +8460,7 @@ export async function getPreparationBoardV2(): Promise<PreparationBoardV2Result>
       data: visibleCards,
       error: null,
       isOperatorBodega: access.isOperatorBodega,
+      isSuperUsuario: access.isSuperUsuario,
       canManagePreparation: access.canManagePreparation,
       canManageExclusions: access.canManageExclusions,
       canViewExclusions: access.canViewExclusions,
@@ -8417,6 +8473,7 @@ export async function getPreparationBoardV2(): Promise<PreparationBoardV2Result>
       data: [],
       error: 'No se pudo cargar el tablero de Preparación V2.',
       isOperatorBodega: access.isOperatorBodega,
+      isSuperUsuario: access.isSuperUsuario,
       canManagePreparation: access.canManagePreparation,
       canManageExclusions: access.canManageExclusions,
       canViewExclusions: access.canViewExclusions,

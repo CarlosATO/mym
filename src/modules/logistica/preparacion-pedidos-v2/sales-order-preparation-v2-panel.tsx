@@ -229,6 +229,7 @@ function applyPreparationCardDetailToBoardCards(
 type BoardCacheEntry = {
   cards: SalesOrderPreparationCardV2[]
   isOperatorBodega: boolean
+  isSuperUsuario: boolean
   canManagePreparation: boolean
   canManageExclusions: boolean
   canViewExclusions: boolean
@@ -475,6 +476,7 @@ function KanbanColumnV2({
   onMoveCard,
   movingCardIds,
   viewerUserId,
+  isSuperUsuario,
   profitabilityByNv,
   canVerifyClientCommercial,
   onClientCommercialStatusChange,
@@ -502,6 +504,7 @@ function KanbanColumnV2({
   onMoveCard: (card: SalesOrderPreparationCardV2, targetStatus: string) => void | Promise<void>
   movingCardIds: Set<string>
   viewerUserId: string | null
+  isSuperUsuario: boolean
   profitabilityByNv: Record<string, PreparationProfitabilitySummaryV1>
   canVerifyClientCommercial: boolean
   onClientCommercialStatusChange: (cardId: string, result: {
@@ -671,6 +674,7 @@ function KanbanColumnV2({
                 onMoveCard={onMoveCard}
                 isMoving={movingCardIds.has(card.card_id)}
                 viewerUserId={viewerUserId}
+                isSuperUsuario={isSuperUsuario}
                 costStatus={profitabilityByNv[String(card.nv_bsale_id)]?.cost_status ?? null}
                 canVerifyClientCommercial={canVerifyClientCommercial}
                 onClientCommercialStatusChange={onClientCommercialStatusChange}
@@ -696,6 +700,7 @@ export function SalesOrderPreparationV2Panel({
   initialCards = null,
   initialError = null,
   initialIsOperatorBodega = false,
+  initialIsSuperUsuario = false,
   initialCanManagePreparation = false,
   initialCanManageExclusions = false,
   initialCanViewExclusions = false,
@@ -704,6 +709,7 @@ export function SalesOrderPreparationV2Panel({
   initialCards?: SalesOrderPreparationCardV2[] | null
   initialError?: string | null
   initialIsOperatorBodega?: boolean
+  initialIsSuperUsuario?: boolean
   initialCanManagePreparation?: boolean
   initialCanManageExclusions?: boolean
   initialCanViewExclusions?: boolean
@@ -712,6 +718,7 @@ export function SalesOrderPreparationV2Panel({
   const hasInitialCards = Array.isArray(initialCards)
   const [cards, setCards] = useState<SalesOrderPreparationCardV2[]>(() => uniquePreparationCardsById(initialCards ?? []))
   const [isOperatorBodega, setIsOperatorBodega] = useState(initialIsOperatorBodega)
+  const [isSuperUsuario, setIsSuperUsuario] = useState(initialIsSuperUsuario)
   const [canManagePreparation, setCanManagePreparation] = useState(initialCanManagePreparation)
   const [canManageExclusions, setCanManageExclusions] = useState(initialCanManageExclusions)
   const [canViewExclusions, setCanViewExclusions] = useState(initialCanViewExclusions)
@@ -851,6 +858,7 @@ export function SalesOrderPreparationV2Panel({
           if (!isBoardResponseCurrent()) return
           setCards(uniquePreparationCardsById(cached.cards))
           setIsOperatorBodega(cached.isOperatorBodega)
+          setIsSuperUsuario(cached.isSuperUsuario)
           setCanManagePreparation(cached.canManagePreparation)
           setCanManageExclusions(cached.canManageExclusions)
           setCanViewExclusions(cached.canViewExclusions)
@@ -864,6 +872,7 @@ export function SalesOrderPreparationV2Panel({
       const result = await getPreparationBoardV2()
       if (!isBoardResponseCurrent()) return
       setIsOperatorBodega(result.isOperatorBodega)
+      setIsSuperUsuario(result.isSuperUsuario)
       setCanManagePreparation(result.canManagePreparation)
       setCanManageExclusions(result.canManageExclusions)
       setCanViewExclusions(result.canViewExclusions)
@@ -890,6 +899,7 @@ export function SalesOrderPreparationV2Panel({
       cache.set(BOARD_CACHE_KEY, {
         cards: normalizedCards,
         isOperatorBodega: result.isOperatorBodega,
+        isSuperUsuario: result.isSuperUsuario,
         canManagePreparation: result.canManagePreparation,
         canManageExclusions: result.canManageExclusions,
         canViewExclusions: result.canViewExclusions,
@@ -971,6 +981,7 @@ export function SalesOrderPreparationV2Panel({
       cache.set(BOARD_CACHE_KEY, {
         cards: uniquePreparationCardsById(initialCards ?? []),
         isOperatorBodega: initialIsOperatorBodega,
+        isSuperUsuario: initialIsSuperUsuario,
         canManagePreparation: initialCanManagePreparation,
         canManageExclusions: initialCanManageExclusions,
         canViewExclusions: initialCanViewExclusions,
@@ -2726,6 +2737,7 @@ export function SalesOrderPreparationV2Panel({
                       onMoveCard={handleMoveCard}
                       movingCardIds={movingCardIds}
                       viewerUserId={viewerUserId}
+                      isSuperUsuario={isSuperUsuario}
                       profitabilityByNv={profitabilityByNv}
                       canVerifyClientCommercial={canVerifyClientCommercial}
                       onClientCommercialStatusChange={handleClientCommercialStatusChange}
@@ -2755,6 +2767,7 @@ export function SalesOrderPreparationV2Panel({
                     onOpen={() => {}}
                     isMoving={movingCardIds.has(activeDragCard.card_id)}
                     viewerUserId={viewerUserId}
+                    isSuperUsuario={isSuperUsuario}
                     costStatus={profitabilityByNv[String(activeDragCard.nv_bsale_id)]?.cost_status ?? null}
                     canInvoice={false}
                   />
@@ -2778,6 +2791,7 @@ export function SalesOrderPreparationV2Panel({
           onReviewBsaleChange={onReviewBsaleChange}
           onRefreshDetail={refreshCardDetailAfterLineChange}
           onAuditFinalized={handleAuditFinalized}
+          isSuperUsuario={isSuperUsuario}
           canInvoice={canInvoice}
           onInvoice={card => { void openInvoiceReviewV2(card) }}
           onViewInvoice={card => { void openInvoiceDocumentsV2(card) }}

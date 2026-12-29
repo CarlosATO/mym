@@ -96,10 +96,12 @@ export function SalesOrderCardV2({
   isDragOverlay = false,
   dragDisabled = false,
   viewerUserId = null,
+  isSuperUsuario = false,
   costStatus = null,
 }: {
   card: SalesOrderPreparationCardV2
   viewerUserId?: string | null
+  isSuperUsuario?: boolean
   costStatus?: 'COMPLETE' | 'PARTIAL' | 'UNAVAILABLE' | null
   onOpen: () => void
   onReviewBsaleChange?: (card: SalesOrderPreparationCardV2) => void
@@ -134,6 +136,7 @@ export function SalesOrderCardV2({
     && Boolean(card.locked_by_user_id)
     && Boolean(viewerUserId)
     && card.locked_by_user_id !== viewerUserId
+    && !isSuperUsuario
   const isAuditLockedByOther = card.status === 'IN_AUDIT'
     && Boolean(card.audit_locked_by_user_id)
     && Boolean(viewerUserId)

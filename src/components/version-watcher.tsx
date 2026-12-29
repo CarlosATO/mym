@@ -10,52 +10,32 @@ type VersionPayload = {
   authEpoch?: string
 }
 
-type OverlayState = {
-  mode: 'auto' | 'manual'
+type NoticeState = {
   targetBuildId: string
 }
 
 const VERSION_ENDPOINT = '/api/version'
-const RELOAD_GUARD_PREFIX = 'datix_reload_'
-const AUTO_RELOAD_DELAY_MS = 800
+const DISMISSED_STORAGE_PREFIX = 'datix_version_dismissed_'
 const POLL_INTERVAL_MS = 5 * 60 * 1000
 const RECOVERABLE_ERROR_PATTERN =
   /ChunkLoadError|Failed to find Server Action|Loading chunk .* failed/i
 const AUTO_UPDATE_ENABLED =
   APP_BUILD_ID !== 'dev' && process.env.NODE_ENV !== 'development'
 
-function hasAutoReloadGuard(buildId: string) {
+function hasDismissedVersion(buildId: string) {
   try {
-    return window.sessionStorage.getItem(`${RELOAD_GUARD_PREFIX}${buildId}`) === '1'
+    return window.sessionStorage.getItem(`${DISMISSED_STORAGE_PREFIX}${buildId}`) === '1'
   } catch {
-    // Sin sessionStorage no se puede garantizar el guard: solo recarga manual.
-    return true
+    return false
   }
 }
 
-function markAutoReloadGuard(buildId: string) {
+function markVersionDismissed(buildId: string) {
   try {
-    window.sessionStorage.setItem(`${RELOAD_GUARD_PREFIX}${buildId}`, '1')
+    window.sessionStorage.setItem(`${DISMISSED_STORAGE_PREFIX}${buildId}`, '1')
   } catch {
-    // Si sessionStorage no está disponible, se continúa con la recarga única.
+    // Sin sessionStorage el aviso se oculta solo en el estado local de esta vista.
   }
-}
-
-function cleanVersionQueryParam() {
-  const url = new URL(window.location.href)
-  if (!url.searchParams.has('_v')) return
-  url.searchParams.delete('_v')
-  window.history.replaceState(
-    window.history.state,
-    '',
-    `${url.pathname}${url.search}${url.hash}`
-  )
-}
-
-function buildManualReloadUrl(buildId: string) {
-  const url = new URL(window.location.href)
-  url.searchParams.set('_v', buildId)
-  return url.toString()
 }
 
 function getErrorText(value: unknown): string {
@@ -71,37 +51,24 @@ function getErrorText(value: unknown): string {
 }
 
 export function VersionWatcher() {
-  const [overlay, setOverlay] = useState<OverlayState | null>(null)
-  const overlayRef = useRef<OverlayState | null>(null)
+  const [notice, setNotice] = useState<NoticeState | null>(null)
+  const noticeRef = useRef<NoticeState | null>(null)
   const checkingRef = useRef(false)
-  const reloadTimeoutRef = useRef<number | null>(null)
 
-  const updateOverlay = useCallback((next: OverlayState | null) => {
-    overlayRef.current = next
-    setOverlay(next)
+  const updateNotice = useCallback((next: NoticeState | null) => {
+    noticeRef.current = next
+    setNotice(next)
   }, [])
 
-  const triggerUpdateFlow = useCallback(
-    (targetBuildId: string) => {
-      if (!AUTO_UPDATE_ENABLED || overlayRef.current) return
-
-      const normalizedTarget = targetBuildId || APP_BUILD_ID || 'unknown'
-      if (hasAutoReloadGuard(normalizedTarget)) {
-        updateOverlay({ mode: 'manual', targetBuildId: normalizedTarget })
-        return
-      }
-
-      markAutoReloadGuard(normalizedTarget)
-      updateOverlay({ mode: 'auto', targetBuildId: normalizedTarget })
-      reloadTimeoutRef.current = window.setTimeout(() => {
-        window.location.reload()
-      }, AUTO_RELOAD_DELAY_MS)
-    },
-    [updateOverlay]
-  )
+  const showNotice = useCallback((targetBuildId: string) => {
+    if (!AUTO_UPDATE_ENABLED || noticeRef.current) return
+    const normalizedTarget = targetBuildId || APP_BUILD_ID || 'unknown'
+    if (hasDismissedVersion(normalizedTarget)) return
+    updateNotice({ targetBuildId: normalizedTarget })
+  }, [updateNotice])
 
   const checkVersion = useCallback(async () => {
-    if (!AUTO_UPDATE_ENABLED || checkingRef.current || overlayRef.current) return
+    if (!AUTO_UPDATE_ENABLED || checkingRef.current || noticeRef.current) return
     checkingRef.current = true
     try {
       const response = await fetch(VERSION_ENDPOINT, { cache: 'no-store' })
@@ -115,17 +82,17 @@ export function VersionWatcher() {
       const epochMismatch = server.authEpoch !== APP_AUTH_EPOCH
 
       if (buildMismatch || epochMismatch) {
-        triggerUpdateFlow(serverBuildId || APP_BUILD_ID)
+        showNotice(serverBuildId || APP_BUILD_ID)
       }
     } catch {
       // Error transitorio de red: se reintenta en el siguiente evento o poll.
     } finally {
       checkingRef.current = false
     }
-  }, [triggerUpdateFlow])
+  }, [showNotice])
 
   const recoverFromRuntimeError = useCallback(async () => {
-    if (!AUTO_UPDATE_ENABLED || overlayRef.current) return
+    if (!AUTO_UPDATE_ENABLED || noticeRef.current) return
 
     let targetBuildId = APP_BUILD_ID
     try {
@@ -137,14 +104,13 @@ export function VersionWatcher() {
         }
       }
     } catch {
-      // Si /api/version no responde, se usa el build actual como target del guard.
+      // Si /api/version no responde, se usa el build actual como target del aviso.
     }
 
-    triggerUpdateFlow(targetBuildId)
-  }, [triggerUpdateFlow])
+    showNotice(targetBuildId)
+  }, [showNotice])
 
   useEffect(() => {
-    cleanVersionQueryParam()
     if (!AUTO_UPDATE_ENABLED) return
 
     const initialCheckId = window.setTimeout(() => {
@@ -181,9 +147,6 @@ export function VersionWatcher() {
     return () => {
       window.clearTimeout(initialCheckId)
       window.clearInterval(pollId)
-      if (reloadTimeoutRef.current !== null) {
-        window.clearTimeout(reloadTimeoutRef.current)
-      }
       document.removeEventListener('visibilitychange', handleVisibilityChange)
       window.removeEventListener('focus', handleFocus)
       window.removeEventListener('error', handleWindowError)
@@ -191,45 +154,37 @@ export function VersionWatcher() {
     }
   }, [checkVersion, recoverFromRuntimeError])
 
-  if (!overlay) return null
+  if (!notice) return null
 
   return (
     <div
-      role="alertdialog"
-      aria-modal="true"
-      aria-live="assertive"
-      className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-950/75 px-4 backdrop-blur-sm"
+      role="status"
+      aria-live="polite"
+      className="pointer-events-none fixed bottom-4 right-4 z-50 max-w-[calc(100vw-2rem)] px-4 sm:px-0"
     >
-      <div className="w-full max-w-sm rounded-2xl border border-white/10 bg-slate-900 px-6 py-5 text-center shadow-2xl">
-        {overlay.mode === 'auto' ? (
-          <>
-            <div
-              className="mx-auto mb-3 h-6 w-6 animate-spin rounded-full border-2 border-sky-400/30 border-t-sky-400"
-              aria-hidden="true"
-            />
-            <p className="text-sm font-medium text-white">
-              Actualizando a la nueva versión del sistema…
-            </p>
-          </>
-        ) : (
-          <>
-            <p className="text-sm font-semibold text-white">
-              Hay una nueva versión disponible
-            </p>
-            <p className="mt-1 text-xs leading-relaxed text-slate-300">
-              El sistema se actualizó. Recarga para continuar usando la versión más reciente.
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                window.location.replace(buildManualReloadUrl(overlay.targetBuildId))
-              }}
-              className="mt-4 inline-flex h-9 items-center justify-center rounded-xl bg-sky-500 px-4 text-xs font-semibold text-white transition-colors hover:bg-sky-400"
-            >
-              Actualizar ahora
-            </button>
-          </>
-        )}
+      <div className="pointer-events-auto flex items-start gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-slate-900 shadow-xl dark:border-slate-700 dark:bg-slate-900 dark:text-white">
+        <div className="min-w-0 flex-1">
+          <p className="text-xs font-semibold">Nueva versión disponible</p>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="inline-flex h-7 items-center justify-center rounded-lg bg-sky-600 px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-sky-500"
+          >
+            Actualizar ahora
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              markVersionDismissed(notice.targetBuildId)
+              updateNotice(null)
+            }}
+            className="inline-flex h-7 items-center justify-center rounded-lg px-2 text-[11px] font-medium text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-800 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+          >
+            Más tarde
+          </button>
+        </div>
       </div>
     </div>
   )
