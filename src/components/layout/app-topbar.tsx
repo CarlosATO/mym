@@ -234,7 +234,7 @@ export function AppTopbar({ profile, activeCompany, permissions }: AppTopbarProp
               className="flex items-center gap-1 text-[9px] font-normal leading-none whitespace-nowrap text-slate-400 dark:text-slate-500"
             >
               <span>by Datix</span>
-              <span aria-hidden="true" className="opacity-70">·</span>
+              <span aria-hidden="true">·</span>
               <span className="tabular-nums">v{APP_VERSION}</span>
             </p>
           </div>
