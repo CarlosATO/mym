@@ -1,6 +1,7 @@
 'use client'
 
-import { usePathname, useSearchParams } from 'next/navigation'
+import { useEffect } from 'react'
+import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { WmsShell } from './wms-shell'
 import { RecepcionesPanel } from '@/modules/logistica/recepciones/recepciones-panel'
 import { LocationsPanel } from '@/modules/logistica/ubicaciones/locations-panel'
@@ -75,11 +76,25 @@ interface LogisticaLayoutClientProps {
 
 export function LogisticaLayoutClient({ children, profile, permissions, canAccessPreparation, companyId }: LogisticaLayoutClientProps) {
   const pathname = usePathname()
+  const router = useRouter()
   const searchParams = useSearchParams()
   const isReceiptRoute = pathname.startsWith('/dashboard/logistica/recepciones/')
   const isRouteGuidesRoute = pathname === '/dashboard/logistica/guias-ruta'
   const isMermasRoute = pathname.startsWith('/dashboard/logistica/mermas')
   const isPreparationV2Route = pathname === '/dashboard/logistica/preparacion-v2' || pathname.startsWith('/dashboard/logistica/preparacion-v2/')
+  const isRootPreparationLanding = pathname === '/dashboard/logistica'
+    && canAccessPreparation
+    && (
+      (!searchParams.get('tab') && !searchParams.get('action'))
+      || searchParams.get('tab') === 'preparacion_pedidos'
+      || searchParams.get('action') === 'preparacion_pedidos'
+    )
+
+  useEffect(() => {
+    if (isRootPreparationLanding) {
+      router.replace('/dashboard/logistica/preparacion-v2')
+    }
+  }, [isRootPreparationLanding, router])
 
   const defaultLanding = (canAccessPreparation || permissions.includes('system.admin') || permissions.includes('logistica.preparation.manage'))
     ? { tab: 'preparacion_pedidos', action: 'preparacion_pedidos' }
@@ -184,11 +199,11 @@ export function LogisticaLayoutClient({ children, profile, permissions, canAcces
     )
   }
 
-  if (isReceiptRoute || isRouteGuidesRoute || isMermasRoute || isPreparationV2Route) {
+  if (isReceiptRoute || isRouteGuidesRoute || isMermasRoute || isPreparationV2Route || isRootPreparationLanding) {
     return (
       <WmsShell
-        pageTitle={isPreparationV2Route ? 'Preparación de Pedidos V2' : isReceiptRoute ? 'Recepción' : isRouteGuidesRoute ? 'Guías de Ruta' : 'Mermas'}
-        breadcrumb={isPreparationV2Route ? ['WMS', 'Preparación de Pedidos V2'] : isReceiptRoute ? ['WMS', 'Movimientos', 'Recepciones'] : isRouteGuidesRoute ? ['WMS', 'Movimientos', 'Guías de Ruta'] : ['WMS', 'Movimientos', 'Mermas']}
+        pageTitle={isPreparationV2Route || isRootPreparationLanding ? 'Preparación de Pedidos V2' : isReceiptRoute ? 'Recepción' : isRouteGuidesRoute ? 'Guías de Ruta' : 'Mermas'}
+        breadcrumb={isPreparationV2Route || isRootPreparationLanding ? ['WMS', 'Preparación de Pedidos V2'] : isReceiptRoute ? ['WMS', 'Movimientos', 'Recepciones'] : isRouteGuidesRoute ? ['WMS', 'Movimientos', 'Guías de Ruta'] : ['WMS', 'Movimientos', 'Mermas']}
         profile={profile}
         permissions={permissions}
         canAccessPreparation={canAccessPreparation}
