@@ -7,6 +7,7 @@ import * as LucideIcons from 'lucide-react'
 import type { Profile } from '@/lib/types'
 import { AppTopbar } from '@/components/layout/app-topbar'
 import { CompanySwitcher } from '@/components/company-switcher'
+import { VersionWatcher } from '@/components/version-watcher'
 import type { Company } from '@/app/actions/companies'
 
 interface DashboardLayoutClientProps {
@@ -36,7 +37,9 @@ export function DashboardLayoutClient({ children, profile, permissions, activeCo
   // Sin empresa activa: bloquear y pedir selección
   if (!activeCompany) {
     return (
-      <div className="min-h-screen relative text-foreground flex items-center justify-center p-4">
+      <>
+        <VersionWatcher />
+        <div className="min-h-screen relative text-foreground flex items-center justify-center p-4">
         <div className="fixed inset-0 bg-gradient-to-br from-theme-bg-gradient-start via-theme-bg-gradient-mid to-theme-bg-gradient-end -z-10" />
         <div className="w-full max-w-md bg-theme-surface/90 border border-white/10 backdrop-blur-md rounded-2xl p-6 shadow-2xl text-center space-y-6">
           <div className="w-16 h-16 mx-auto rounded-2xl bg-theme-accent/20 flex items-center justify-center text-theme-accent shadow-lg shadow-theme-accent/10">
@@ -59,11 +62,14 @@ export function DashboardLayoutClient({ children, profile, permissions, activeCo
           </div>
         </div>
       </div>
+      </>
     )
   }
 
   return (
-    <div className="min-h-screen relative text-foreground">
+    <>
+      <VersionWatcher />
+      <div className="min-h-screen relative text-foreground">
       {/* Fondo decorativo — siempre presente */}
       <div className="fixed inset-0 bg-gradient-to-br from-theme-bg-gradient-start via-theme-bg-gradient-mid to-theme-bg-gradient-end -z-10" />
       <div className="fixed inset-0 opacity-[0.025] -z-10" style={{
@@ -91,6 +97,7 @@ export function DashboardLayoutClient({ children, profile, permissions, activeCo
           <div className="max-w-6xl mx-auto p-5 lg:p-8">{children}</div>
         </main>
       )}
-    </div>
+      </div>
+    </>
   )
 }

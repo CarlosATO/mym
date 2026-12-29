@@ -16,6 +16,7 @@ import {
 import { CompanyLogo } from '@/components/company-logo'
 import { UserMenu } from '@/components/layout/user-menu'
 import { BsaleReplenishmentTopbarControl } from '@/components/integraciones/bsale-replenishment-topbar-control'
+import { APP_BUILD_ID, APP_BUILD_TIME, APP_VERSION } from '@/lib/app-version'
 import type { Profile } from '@/lib/types'
 import type { Company } from '@/app/actions/companies'
 import { cn } from '@/lib/utils'
@@ -193,7 +194,9 @@ export function AppTopbar({ profile, activeCompany, permissions }: AppTopbarProp
       <div className="flex h-full w-full items-center justify-between gap-3 px-3 sm:px-5">
         {/* ── Izquierda bien al borde: Botón ☰ (en módulos, estilo Bsale) + Logo Caylo ── */}
         <div className="flex items-center gap-2.5 shrink-0">
-          {!isAtPortalRoot && (
+          {isAtPortalRoot ? (
+            <span aria-hidden="true" className="h-9 w-9 shrink-0" />
+          ) : (
             <button
               type="button"
               onClick={handleToggleModuleSidebar}
@@ -210,21 +213,29 @@ export function AppTopbar({ profile, activeCompany, permissions }: AppTopbarProp
             </button>
           )}
 
-          <Link href="/dashboard" className="group flex items-center gap-2 shrink-0">
-            <CompanyLogo
-              logoUrl={activeCompany.logo_url}
-              size={28}
-              className="rounded-lg transition-transform duration-200 group-hover:scale-105"
-            />
-            <div className="leading-tight">
-              <p className="text-[14px] font-bold tracking-tight text-theme-text">
-                Caylo
-              </p>
-              <p className="text-[9.5px] font-medium text-theme-text-muted/75 leading-none">
-                PetGroup
-              </p>
-            </div>
-          </Link>
+          <div className="relative shrink-0">
+            <Link href="/dashboard" className="group flex items-center gap-2 shrink-0">
+              <CompanyLogo
+                logoUrl={activeCompany.logo_url}
+                size={28}
+                className="rounded-lg transition-transform duration-200 group-hover:scale-105"
+              />
+              <div className="leading-tight">
+                <p className="text-[14px] font-bold tracking-tight text-theme-text">
+                  Caylo
+                </p>
+                <p className="text-[9.5px] font-medium text-theme-text-muted/75 leading-none">
+                  PetGroup
+                </p>
+              </div>
+            </Link>
+            <p
+              title={`Versión ${APP_VERSION} · Build ${APP_BUILD_ID} · ${APP_BUILD_TIME}`}
+              className="absolute left-0 top-full text-[9px] font-normal leading-none text-slate-400 whitespace-nowrap tabular-nums dark:text-slate-500"
+            >
+              by Datix <span className="mx-0.5 opacity-70">·</span> V.{APP_BUILD_ID}
+            </p>
+          </div>
         </div>
 
         {/* ── Centro: Navegación global alfabética estilo Bsale ── */}
@@ -235,10 +246,10 @@ export function AppTopbar({ profile, activeCompany, permissions }: AppTopbarProp
           <Link
             href="/dashboard"
             className={cn(
-              'rounded-lg px-2 py-1.5 text-[12.5px] transition-all duration-150 whitespace-nowrap 2xl:px-3',
+              'rounded-lg px-2 py-1.5 text-[12.5px] font-medium transition-colors duration-150 whitespace-nowrap 2xl:px-3',
               isAtPortalRoot
-                ? 'bg-sky-600/12 font-semibold text-sky-700 dark:bg-sky-400/15 dark:text-sky-300'
-                : 'font-medium text-theme-text-muted hover:bg-theme-text/5 hover:text-theme-text'
+                ? 'bg-sky-600/12 text-sky-700 dark:bg-sky-400/15 dark:text-sky-300'
+                : 'text-theme-text-muted hover:bg-theme-text/5 hover:text-theme-text'
             )}
           >
             Inicio
@@ -251,10 +262,10 @@ export function AppTopbar({ profile, activeCompany, permissions }: AppTopbarProp
                 key={mod.id}
                 href={mod.href}
                 className={cn(
-                  'rounded-lg px-2 py-1.5 text-[12.5px] transition-all duration-150 whitespace-nowrap 2xl:px-3',
+                  'rounded-lg px-2 py-1.5 text-[12.5px] font-medium transition-colors duration-150 whitespace-nowrap 2xl:px-3',
                   isActive
-                    ? 'bg-sky-600/12 font-semibold text-sky-700 dark:bg-sky-400/15 dark:text-sky-300'
-                    : 'font-medium text-theme-text-muted hover:bg-theme-text/5 hover:text-theme-text'
+                    ? 'bg-sky-600/12 text-sky-700 dark:bg-sky-400/15 dark:text-sky-300'
+                    : 'text-theme-text-muted hover:bg-theme-text/5 hover:text-theme-text'
                 )}
               >
                 {mod.label}
@@ -265,13 +276,15 @@ export function AppTopbar({ profile, activeCompany, permissions }: AppTopbarProp
 
         {/* ── Derecha: Sincronizar elegante + Engranaje Popover + Usuario ── */}
         <div className="flex items-center gap-2 shrink-0">
-          {!isPreparationV2Surface && (
-            <BsaleReplenishmentTopbarControl
-              isSuperUsuario={profile.roles?.name === 'SUPER_USUARIO'}
-              roleName={profile.roles?.name}
-              permissions={permissions}
-            />
-          )}
+          <div className="flex shrink-0 items-center justify-end md:w-[128px]">
+            {!isPreparationV2Surface && (
+              <BsaleReplenishmentTopbarControl
+                isSuperUsuario={profile.roles?.name === 'SUPER_USUARIO'}
+                roleName={profile.roles?.name}
+                permissions={permissions}
+              />
+            )}
+          </div>
 
           {/* Botón de engranaje con Popover estilo Imagen 4 (Operaciones + Mi cuenta y vista) */}
           <div ref={gearRef} className="relative">

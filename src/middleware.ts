@@ -1,7 +1,17 @@
 import { type NextRequest, NextResponse } from 'next/server'
 import { createServerClient } from '@supabase/ssr'
+import { APP_AUTH_EPOCH } from '@/lib/app-version'
 
 const publicRoutes = ['/login', '/change-password']
+
+function isDashboardHtmlRequest(request: NextRequest, path: string) {
+  if (request.method !== 'GET') return false
+  if (path !== '/dashboard' && !path.startsWith('/dashboard/')) return false
+  if (request.headers.get('next-action')) return false
+  if (request.headers.get('rsc')) return false
+  if (request.headers.get('next-router-prefetch')) return false
+  return true
+}
 
 const cronRoutes = [
   '/api/integraciones/bsale/clients/sync',
@@ -16,7 +26,9 @@ const cronRoutes = [
 ]
 
 export async function middleware(request: NextRequest) {
-  if (request.nextUrl.pathname === '/dev/logistica/invoice-flow-preview') {
+  const path = request.nextUrl.pathname
+
+  if (path === '/dev/logistica/invoice-flow-preview' || path === '/api/version') {
     return NextResponse.next()
   }
 
@@ -41,7 +53,6 @@ export async function middleware(request: NextRequest) {
   )
 
   const { data: { user } } = await supabase.auth.getUser()
-  const path = request.nextUrl.pathname
 
   if (!user) {
     if (publicRoutes.includes(path) || path === '/' || cronRoutes.includes(path)) {
@@ -51,6 +62,25 @@ export async function middleware(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
     return NextResponse.redirect(new URL('/login', request.url))
+  }
+
+  if (
+    isDashboardHtmlRequest(request, path) &&
+    request.cookies.get('app_auth_epoch')?.value !== APP_AUTH_EPOCH
+  ) {
+    const redirectResponse = NextResponse.redirect(new URL('/login?reason=updated', request.url))
+    for (const cookie of request.cookies.getAll()) {
+      if (!cookie.name.startsWith('sb-')) continue
+      redirectResponse.cookies.set(cookie.name, '', {
+        path: '/',
+        maxAge: 0,
+        expires: new Date(0),
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: process.env.NODE_ENV === 'production',
+      })
+    }
+    return redirectResponse
   }
 
   if (path === '/' || path === '/login') {

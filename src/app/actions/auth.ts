@@ -3,6 +3,7 @@
 import { createClient } from '@/lib/supabase/server'
 import { createClient as createSupabaseClient } from '@supabase/supabase-js'
 import { createAdminClient } from '@/lib/supabase/admin'
+import { APP_AUTH_EPOCH } from '@/lib/app-version'
 import { cookies } from 'next/headers'
 import { redirect } from 'next/navigation'
 
@@ -30,6 +31,15 @@ export async function login(formData: FormData) {
     p_success: true,
     p_user_id: data.user.id,
     p_email: email,
+  })
+
+  const cookieStore = await cookies()
+  cookieStore.set('app_auth_epoch', APP_AUTH_EPOCH, {
+    path: '/',
+    maxAge: 60 * 60 * 24 * 30,
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
   })
 
   const { data: profile } = await supabase
@@ -61,7 +71,6 @@ export async function login(formData: FormData) {
 
   if (companies.length === 1) {
     // Auto-set active company cookie
-    const cookieStore = await cookies()
     cookieStore.set('active_company_id', companies[0].company_id, {
       path: '/',
       maxAge: 60 * 60 * 24 * 30,

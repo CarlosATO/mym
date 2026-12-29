@@ -2,7 +2,14 @@ import Image from 'next/image'
 import { LoginForm } from '@/components/login-form'
 import { CompanyLogo } from '@/components/company-logo'
 
-export default function LoginPage() {
+export default async function LoginPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ reason?: string | string[] }>
+}) {
+  const params = await searchParams
+  const showUpdatedNotice = params?.reason === 'updated'
+
   return (
     <div className="min-h-screen flex relative overflow-hidden">
       {/* Fondo degradado */}
@@ -98,6 +105,15 @@ export default function LoginPage() {
             </div>
             <span className="text-lg font-bold text-theme-text/80 tracking-widest uppercase">PetGroup</span>
           </div>
+
+          {showUpdatedNotice && (
+            <div
+              role="alert"
+              className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-center text-sm font-medium text-amber-700 dark:text-amber-300"
+            >
+              Publicamos una nueva versión del sistema. Inicia sesión nuevamente para continuar.
+            </div>
+          )}
 
           <LoginForm />
         </div>
