@@ -143,14 +143,19 @@ export function SalesOrderCardV2({
     && !isMoving
     && !isLockedByOther
     && !isAuditLockedByOther
+    && card.status !== 'AUDITED'
+    && card.status !== 'READY_TO_INVOICE'
     && card.status !== 'INVOICED_READY_FOR_ROUTE'
     && card.invoice_cancelled_by_credit_note !== true
     && Boolean(previousMove || nextMove)
-  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
+  const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({
     id: isDragOverlay ? `preparation-v2-overlay-${card.card_id}` : `preparation-v2-card-${card.card_id}`,
     data: { card },
     disabled: !canDrag || isLockedByOther || isAuditLockedByOther,
   })
+  const style = transform && !isDragOverlay ? {
+    transform: `translate3d(${transform.x}px, ${transform.y}px, 0)`,
+  } : undefined
   const routeDate = formatShortDate(card.route_date)
   const routeFullDate = formatFullDate(card.route_date)
   const emissionDate = formatShortDate(card.nv_emission_date)
@@ -202,10 +207,11 @@ export function SalesOrderCardV2({
       : 'text-[#806238]'
 
   const handleClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    if ((event.target as HTMLElement).closest('[data-card-action]')) return
     const start = pointerStartRef.current
     if (start) {
       const moved = Math.abs(event.clientX - start.x) + Math.abs(event.clientY - start.y)
-      if (moved > 8) return
+      if (moved > 6) return
     }
     onOpen()
   }
@@ -277,18 +283,21 @@ export function SalesOrderCardV2({
       ? 'pointer-events-none z-[9999] cursor-grabbing border-[#72383D]/60 bg-white shadow-2xl ring-2 ring-[#72383D]/30 scale-[1.02]'
       : isDragging
         ? 'cursor-grabbing border-dashed border-[#72383D]/35 bg-white opacity-20 shadow-none'
-        : selected
-          ? 'cursor-pointer border-[#72383D] bg-[#FCF8F5] ring-1 ring-[#72383D]/40 shadow-xs'
-          : hasBsaleChange
-            ? 'cursor-pointer border-red-300 bg-[#FFF7F5] shadow-xs hover:border-red-400 hover:shadow-sm'
-            : isFinalized
-              ? 'cursor-pointer border-emerald-200 bg-[#F7FBF7] shadow-xs hover:border-emerald-300 hover:shadow-sm'
-              : `${canDrag ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} border-[#D8CFC5] shadow-xs hover:border-[#72383D]/70 hover:shadow-sm`
+        : isMoving
+          ? 'cursor-wait opacity-60 border-[#D8CFC5] shadow-xs'
+          : selected
+            ? 'cursor-pointer border-[#72383D] bg-[#FCF8F5] ring-1 ring-[#72383D]/40 shadow-xs'
+            : hasBsaleChange
+              ? 'cursor-pointer border-red-300 bg-[#FFF7F5] shadow-xs hover:border-red-400 hover:shadow-sm'
+              : isFinalized
+                ? 'cursor-pointer border-emerald-200 bg-[#F7FBF7] shadow-xs hover:border-emerald-300 hover:shadow-sm'
+                : `${canDrag ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} border-[#D8CFC5] shadow-xs hover:border-[#72383D]/70 hover:shadow-sm`
   }`
 
   return (
     <div
       ref={!isDragOverlay ? setNodeRef : undefined}
+      style={style}
       {...(!isDragOverlay && canDrag ? listeners : {})}
       {...(!isDragOverlay && canDrag ? attributes : {})}
       onPointerDownCapture={event => {

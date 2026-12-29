@@ -60,7 +60,6 @@ import {
   DndContext,
   DragOverlay,
   PointerSensor,
-  pointerWithin,
   useDroppable,
   useSensor,
   useSensors,
@@ -321,10 +320,22 @@ function getMoveTargetLabel(targetStatus: string): string {
 function getPreparationV2DropTargets(card: SalesOrderPreparationCardV2 | null): Set<string> {
   const targets = new Set<string>()
   if (!card) return targets
-  if (card.status === 'INVOICED_READY_FOR_ROUTE' || card.invoice_cancelled_by_credit_note === true) return targets
+  if (
+    card.status === 'AUDITED'
+    || card.status === 'READY_TO_INVOICE'
+    || card.status === 'INVOICED_READY_FOR_ROUTE'
+    || card.invoice_cancelled_by_credit_note === true
+  ) return targets
   for (const direction of [-1, 1] as const) {
     const move = getPreparationV2AdjacentMoveTarget(card.status, direction)
-    if (move && move.target !== 'INVOICED_READY_FOR_ROUTE') targets.add(move.target)
+    if (!move) continue
+    // Facturado sólo se alcanza emitiendo factura; Pendientes de facturación
+    // (persisted AUDITED) tampoco se mueve por arrastre (backend V2 lo bloquea).
+    if (
+      move.target === 'INVOICED_READY_FOR_ROUTE'
+      || move.target === 'READY_TO_INVOICE'
+    ) continue
+    targets.add(move.target)
   }
   return targets
 }
@@ -2477,7 +2488,6 @@ export function SalesOrderPreparationV2Panel({
         ) : (
           <DndContext
             sensors={dndSensors}
-            collisionDetection={pointerWithin}
             onDragStart={handleDragStart}
             onDragEnd={handleDragEnd}
             onDragCancel={handleDragCancel}
