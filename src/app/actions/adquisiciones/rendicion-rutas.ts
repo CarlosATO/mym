@@ -1387,7 +1387,10 @@ export async function ensureRouteSettlementCustomerIdentities(
         return { status: 'BLOCKED', checked, resolved: 0, unresolved: [{ invoice_number: String(item.invoice_number), reason: 'CUSTOMER_AMBIGUOUS' }] }
       }
       if (guideItem.customer_bsale_id == null) {
-        const { error } = await logisticaDb.from('route_guide_items').update({ customer_bsale_id: customerId }).eq('id', guideItem.id).is('customer_bsale_id', null)
+        const { error } = await logisticaDb.rpc('update_route_guide_item_customer_bsale_id_v1', {
+          p_route_guide_item_id: guideItem.id,
+          p_customer_bsale_id: customerId,
+        })
         if (error) throw error
       }
       const { error } = await adquisicionesDb.from('route_settlement_items').update({ customer_bsale_id: customerId }).eq('id', item.id).is('customer_bsale_id', null)
