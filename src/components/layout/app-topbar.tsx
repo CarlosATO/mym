@@ -213,7 +213,7 @@ export function AppTopbar({ profile, activeCompany, permissions }: AppTopbarProp
             </button>
           )}
 
-          <div className="relative shrink-0">
+          <div className="flex shrink-0 flex-col items-start gap-1">
             <Link href="/dashboard" className="group flex items-center gap-2 shrink-0">
               <CompanyLogo
                 logoUrl={activeCompany.logo_url}
@@ -231,9 +231,11 @@ export function AppTopbar({ profile, activeCompany, permissions }: AppTopbarProp
             </Link>
             <p
               title={`Versión ${APP_VERSION} · Build ${APP_BUILD_ID} · ${APP_BUILD_TIME}`}
-              className="absolute left-0 top-full text-[9px] font-normal leading-none text-slate-400 whitespace-nowrap tabular-nums dark:text-slate-500"
+              className="flex items-center gap-1 text-[9px] font-normal leading-none whitespace-nowrap text-slate-400 dark:text-slate-500"
             >
-              by Datix <span className="mx-0.5 opacity-70">·</span> V.{APP_BUILD_ID}
+              <span>by Datix</span>
+              <span aria-hidden="true" className="opacity-70">·</span>
+              <span className="tabular-nums">v{APP_VERSION}</span>
             </p>
           </div>
         </div>

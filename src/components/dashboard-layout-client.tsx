@@ -1,7 +1,6 @@
 'use client'
 
 import { usePathname } from 'next/navigation'
-import { cn } from '@/lib/utils'
 import { logout } from '@/app/actions/auth'
 import * as LucideIcons from 'lucide-react'
 import type { Profile } from '@/lib/types'

@@ -133,7 +133,7 @@ export default async function LoginPage({
       {/* Footer corporativo y firma elegante */}
       <div className="absolute bottom-6 left-0 right-0 flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-2 text-[10px] tracking-widest text-theme-text-accent/30 uppercase font-semibold text-center px-4">
         <span>Realizado por</span>
-        <span className="text-theme-text-accent/50 font-bold">"Datix S.A."</span>
+        <span className="text-theme-text-accent/50 font-bold">&ldquo;Datix SpA&rdquo;</span>
         <span className="hidden sm:inline text-theme-text-accent/20">•</span>
         <span className="text-theme-text-accent/40">Carlos Alegría</span>
         <span className="hidden sm:inline text-theme-text-accent/20">•</span>
