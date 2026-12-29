@@ -209,9 +209,10 @@ jobs:
           snapshot_url="${SYNC_URL%/api/cron/sync-replenishment}/api/cron/receivables-snapshot"
           # Backend normalizes Retry-After to rateLimited.retryAfterSeconds.
           # Clamp it defensively so two retries cannot create an unbounded job.
-          max_snapshot_attempts=3
+          max_snapshot_attempts=12
           min_retry_after=5
           max_retry_after=180
+          sync_active_retry_seconds=20
 
           for snapshot_attempt in $(seq 1 "$max_snapshot_attempts"); do
             response_file="$(mktemp)"
@@ -251,6 +252,16 @@ jobs:
               fi
               echo "Snapshot CxC rate-limited. Retry in ${retry_after} seconds."
               sleep "$retry_after"
+              continue
+            fi
+
+            if [ "$http_code" = "409" ] && echo "$body" | grep -qE 'SYNC_ACTIVE|SNAPSHOT_LOCKED'; then
+              if [ "$snapshot_attempt" -ge "$max_snapshot_attempts" ]; then
+                echo "Snapshot CxC still blocked after ${max_snapshot_attempts} attempts."
+                exit 1
+              fi
+              echo "Sync CxC still active/locked. Retry in ${sync_active_retry_seconds} seconds."
+              sleep "$sync_active_retry_seconds"
               continue
             fi
 

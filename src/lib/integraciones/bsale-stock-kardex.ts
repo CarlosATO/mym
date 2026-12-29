@@ -1,4 +1,6 @@
 import { createClient } from '@supabase/supabase-js'
+// @ts-expect-error pg es dependencia runtime sin declaraciones de tipos locales
+import pg from 'pg'
 import { getBsaleConfigForCompany } from '@/lib/bsale/company-config'
 
 type BsalePage<T> = { count?: number; items?: T[] }
@@ -59,6 +61,49 @@ function db() {
   return createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, {
     auth: { autoRefreshToken: false, persistSession: false },
   })
+}
+
+async function refreshStockBreakReadModels(params: {
+  companyId: string
+  officeId: number
+  dateFrom: string
+  dateTo: string
+}): Promise<{ data: unknown; error: { message: string } | null }> {
+  const connectionString = process.env.DATABASE_RUNTIME_DSN?.trim()
+  if (connectionString) {
+    const client = new pg.Client({
+      connectionString,
+      ssl: { rejectUnauthorized: false },
+      connectionTimeoutMillis: 10_000,
+    })
+    try {
+      await client.connect()
+      await client.query('BEGIN')
+      await client.query("SET LOCAL statement_timeout = '30s'")
+      const result = await client.query(
+        'SELECT integraciones.refresh_bsale_stock_break_read_models($1::uuid, $2::integer, $3::date, $4::date) AS result',
+        [params.companyId, params.officeId, params.dateFrom, params.dateTo],
+      )
+      await client.query('COMMIT')
+      return { data: result.rows[0]?.result ?? null, error: null }
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined)
+      return {
+        data: null,
+        error: { message: error instanceof Error ? error.message : String(error) },
+      }
+    } finally {
+      await client.end().catch(() => undefined)
+    }
+  }
+
+  const { data, error } = await db().schema('integraciones').rpc('refresh_bsale_stock_break_read_models', {
+    p_company_id: params.companyId,
+    p_office_id: params.officeId,
+    p_date_from: params.dateFrom,
+    p_date_to: params.dateTo,
+  })
+  return { data, error: error ? { message: error.message } : null }
 }
 
 function dateRange(from: string, to: string) {
@@ -288,11 +333,11 @@ export async function syncBsaleStockKardex(options: KardexSyncOptions): Promise<
       if (error) throw new Error(`No se pudo upsert Kardex: ${error.message}`)
       result.upserted += chunk.length
     }
-    const { data: refreshed, error: refreshError } = await database.schema('integraciones').rpc('refresh_bsale_stock_break_read_models', {
-      p_company_id: options.companyId,
-      p_office_id: officeId,
-      p_date_from: options.dateFrom,
-      p_date_to: options.dateTo,
+    const { data: refreshed, error: refreshError } = await refreshStockBreakReadModels({
+      companyId: options.companyId,
+      officeId,
+      dateFrom: options.dateFrom,
+      dateTo: options.dateTo,
     })
     if (refreshError) throw new Error(`No se pudo refrescar read-model: ${refreshError.message}`)
     result.refreshed = refreshed

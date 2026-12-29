@@ -10,9 +10,22 @@ export async function POST(request: Request) {
   }
 
   try {
+    let body: unknown = null
+    try {
+      body = await request.json()
+    } catch {
+      body = null
+    }
+    const allowLargeBackfill = (
+      body !== null
+      && typeof body === 'object'
+      && (body as Record<string, unknown>).allowLargeBackfill === true
+    ) || new URL(request.url).searchParams.get('allowLargeBackfill') === 'true'
+
     const result = await syncBsaleReceptions({
       companyId: COMPANY_ID,
       trigger: 'SCHEDULED',
+      allowLargeBackfill,
     })
 
     if (result.status === 'FAILED') {
