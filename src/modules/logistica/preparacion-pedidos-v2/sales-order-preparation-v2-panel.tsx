@@ -9,6 +9,7 @@ import {
   getPreparationCardDetailV2,
   getPreparationPrintDataV2,
   getPreparationProfitabilitySummaryV2,
+  getPreparationV2SyncHealth,
   openPreparationCardV2,
   getInvoiceReviewPreviewV2,
   getInvoiceDocumentPreviewV2,
@@ -21,6 +22,7 @@ import {
   type PreparationInvoiceDocumentPreviewV2Document,
   type PreparationInvoiceReviewPreviewV2,
   type PreparationInvoiceReviewPreviewV2Result,
+  type PreparationV2SyncHealth,
   type SalesOrderPreparationCardV2,
 } from '@/app/actions/logistica/sales-order-preparation-v2'
 import { emitSalesOrderCreditNoteV2 } from '@/app/actions/logistica/sales-order-credit-notes-v2'
@@ -720,6 +722,7 @@ export function SalesOrderPreparationV2Panel({
   const [syncingBsale, setSyncingBsale] = useState(false)
   const [bsaleSyncNotice, setBsaleSyncNotice] = useState<string | null>(null)
   const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null)
+  const [syncHealth, setSyncHealth] = useState<PreparationV2SyncHealth | null>(null)
 
   const [searchTerm, setSearchTerm] = useState('')
   const [selectedComunas, setSelectedComunas] = useState<Set<string>>(new Set())
@@ -904,6 +907,27 @@ export function SalesOrderPreparationV2Panel({
     }
   }, [cache, detailCache, profitabilityCache, invoicePreviewCache, invoiceDocumentCache])
 
+  const loadSyncHealth = useCallback(async () => {
+    try {
+      const health = await getPreparationV2SyncHealth()
+      if (mountedRef.current) setSyncHealth(health)
+    } catch (error) {
+      console.error('[loadSyncHealth] error:', error)
+      if (mountedRef.current) {
+        setSyncHealth({
+          label: 'Atrasado',
+          tone: 'warning',
+          status: null,
+          trigger: null,
+          startedAt: null,
+          completedAt: null,
+          ageMinutes: null,
+          errorMessage: 'No se pudo consultar el estado del sync de Bsale.',
+        })
+      }
+    }
+  }, [])
+
   // Force-clear the board caches, reload the read model and re-run Bsale change detection.
   const handleManualRefresh = useCallback(async () => {
     if (manualSyncInFlightRef.current) return
@@ -924,6 +948,7 @@ export function SalesOrderPreparationV2Panel({
     } finally {
       try {
         await loadBoard({ force: true })
+        await loadSyncHealth()
       } finally {
         manualSyncInFlightRef.current = false
         if (mountedRef.current) {
@@ -935,10 +960,13 @@ export function SalesOrderPreparationV2Panel({
         }
       }
     }
-  }, [loadBoard])
+  }, [loadBoard, loadSyncHealth])
 
   useEffect(() => {
     mountedRef.current = true
+    const healthTimer = window.setTimeout(() => {
+      void loadSyncHealth()
+    }, 0)
     if (hasInitialCards) {
       cache.set(BOARD_CACHE_KEY, {
         cards: uniquePreparationCardsById(initialCards ?? []),
@@ -950,6 +978,7 @@ export function SalesOrderPreparationV2Panel({
         savedAt: Date.now(),
       })
       return () => {
+        window.clearTimeout(healthTimer)
         mountedRef.current = false
       }
     }
@@ -959,6 +988,7 @@ export function SalesOrderPreparationV2Panel({
     }, 0)
     return () => {
       window.clearTimeout(timer)
+      window.clearTimeout(healthTimer)
       mountedRef.current = false
     }
     // La carga inicial sólo debe ejecutarse al montar el panel.
@@ -2290,16 +2320,31 @@ export function SalesOrderPreparationV2Panel({
   const updatedTimeLabel = lastUpdatedAt
     ? new Date(lastUpdatedAt).toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' })
     : null
+  const syncHealthTimeLabel = syncHealth?.completedAt
+    ? new Date(syncHealth.completedAt).toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' })
+    : null
   const updatedLabel = boardError
     ? 'Con error'
-    : loading
+    : loading || !syncHealth
       ? '—'
-      : 'Al día'
-  const updatedTitle = updatedTimeLabel
-    ? `Última actualización ${updatedTimeLabel} · ${isOperatorBodega ? 'Operador Bodega · precios visibles' : 'Preparación de Pedidos V2'}`
-    : isOperatorBodega
-      ? 'Operador Bodega · precios visibles'
-      : 'Preparación de Pedidos V2'
+      : syncHealth.label
+  const roleLabel = isOperatorBodega ? 'Operador Bodega · precios visibles' : 'Preparación de Pedidos V2'
+  const updatedTitle = [
+    syncHealth
+      ? `Sync Bsale: ${syncHealth.label}${syncHealthTimeLabel ? ` (${syncHealthTimeLabel})` : ''}`
+      : null,
+    syncHealth?.errorMessage ? `Último error: ${syncHealth.errorMessage}` : null,
+    updatedTimeLabel ? `Tablero actualizado ${updatedTimeLabel}` : null,
+    roleLabel,
+  ].filter(Boolean).join(' · ')
+  const syncHealthTone = boardError ? 'error' : (syncHealth?.tone ?? 'warning')
+  const syncStatusDotClass = refreshing || syncingBsale
+    ? 'animate-spin border border-current border-t-transparent'
+    : syncHealthTone === 'error'
+      ? 'bg-red-500'
+      : syncHealthTone === 'warning'
+        ? 'bg-amber-500'
+        : 'bg-emerald-500'
 
   return (
     <div className="flex h-[calc(100vh-110px)] w-full flex-col overflow-hidden bg-[#EFE9E1] text-[#322D29]">
@@ -2322,7 +2367,7 @@ export function SalesOrderPreparationV2Panel({
             title={updatedTitle}
             className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap px-0.5 text-[11px] font-medium tabular-nums text-[#6B625C]"
           >
-            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${refreshing || syncingBsale ? 'animate-spin border border-current border-t-transparent' : boardError ? 'bg-red-500' : 'bg-emerald-500'}`} aria-hidden="true" />
+            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${syncStatusDotClass}`} aria-hidden="true" />
             <span>{syncingBsale ? 'Sincronizando Bsale...' : `Actu: ${updatedLabel}`}</span>
           </div>
 

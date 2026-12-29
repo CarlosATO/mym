@@ -500,6 +500,7 @@ export async function syncPreparationV2SalesOrdersFromBsale(): Promise<Preparati
               company_id: companyId,
               status: 'STARTED',
               trigger: 'MANUAL',
+              metrics: { source: 'PREPARATION_V2_MANUAL' },
             })
             .select('id')
             .single()
@@ -860,6 +861,33 @@ export async function syncPreparationV2SalesOrdersFromBsale(): Promise<Preparati
           }
 
           await Promise.all(Array.from({ length: concurrency }, () => worker()))
+
+          // Además de refrescar tarjetas existentes, descubre y materializa
+          // NVs nuevas que ya estén en el espejo local de Bsale.
+          const { data: reconciliationData, error: reconciliationError } = await admin
+            .schema('logistica')
+            .rpc('reconcile_bodega_preparation_cards', { p_company_id: companyId })
+          if (reconciliationError) {
+            throw new Error(`Error reconciliando Preparación V2 con Bsale: ${reconciliationError.message}`)
+          }
+          const reconciliation = (
+            reconciliationData
+            && typeof reconciliationData === 'object'
+            && !Array.isArray(reconciliationData)
+          )
+            ? reconciliationData as Record<string, unknown>
+            : {}
+          const reconciliationCounts = {
+            reconciled_relations_created: toFiniteNumberOrNull(reconciliation.relations_created) ?? 0,
+            reconciled_discovered: toFiniteNumberOrNull(reconciliation.discovered) ?? 0,
+            reconciled_skipped_invoiced: toFiniteNumberOrNull(reconciliation.skipped_invoiced) ?? 0,
+            reconciled_created: toFiniteNumberOrNull(reconciliation.created) ?? 0,
+            reconciled_closed_invoiced: toFiniteNumberOrNull(reconciliation.closed_invoiced) ?? 0,
+            reconciled_closed_cancelled: toFiniteNumberOrNull(reconciliation.closed_cancelled) ?? 0,
+            reconciled_closed_non_operational: toFiniteNumberOrNull(reconciliation.closed_non_operational) ?? 0,
+            reconciled_movements_created: toFiniteNumberOrNull(reconciliation.movements_created) ?? 0,
+          }
+
           const failureSummary = failures.length > 0
             ? `${failures.length} NV con error durante la sincronización V2: ${failures.map(item => `NV #${item.folio} (${item.cardId}): ${item.error}`).join(' | ')}`
             : null
@@ -889,6 +917,7 @@ export async function syncPreparationV2SalesOrdersFromBsale(): Promise<Preparati
             errors,
             skipped: cards.length - targetCards.length,
             duration_ms: Date.now() - startedAt,
+            ...reconciliationCounts,
           }
         } catch (error) {
           if (runId && !runFinished) {
@@ -956,6 +985,173 @@ export async function syncPreparationV2SalesOrdersFromBsale(): Promise<Preparati
         : `No se pudo sincronizar con Bsale: ${message}`,
       counts: null,
     }
+  }
+}
+
+export type PreparationV2SyncHealthTone = 'ok' | 'warning' | 'error'
+
+export type PreparationV2SyncHealth = {
+  label: 'Al día' | 'Parcial' | 'Con error' | 'Atrasado'
+  tone: PreparationV2SyncHealthTone
+  status: string | null
+  trigger: string | null
+  startedAt: string | null
+  completedAt: string | null
+  ageMinutes: number | null
+  errorMessage: string | null
+}
+
+type PreparationV2SyncRunRow = {
+  id: string
+  status: string | null
+  trigger: string | null
+  started_at: string | null
+  completed_at: string | null
+  error_message: string | null
+  documents_count: number | string | null
+  metrics: unknown
+}
+
+function emptyPreparationV2SyncHealth(errorMessage: string | null = null): PreparationV2SyncHealth {
+  return {
+    label: 'Atrasado',
+    tone: 'warning',
+    status: null,
+    trigger: null,
+    startedAt: null,
+    completedAt: null,
+    ageMinutes: null,
+    errorMessage,
+  }
+}
+
+function isPreparationV2OperationalMoment(now: Date): boolean {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Santiago',
+    weekday: 'short',
+    hour: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now)
+  const weekday = parts.find(part => part.type === 'weekday')?.value ?? ''
+  const hour = Number(parts.find(part => part.type === 'hour')?.value ?? '0')
+  return weekday !== 'Sun' && Number.isFinite(hour) && hour >= 8 && hour <= 20
+}
+
+function preparationV2SyncRunTimestamp(run: PreparationV2SyncRunRow): number {
+  const raw = run.completed_at ?? run.started_at
+  const parsed = raw ? Date.parse(raw) : NaN
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+function isRelevantPreparationV2SyncRun(run: PreparationV2SyncRunRow): boolean {
+  const trigger = String(run.trigger ?? '')
+  if (!['SCHEDULED', 'MANUAL', 'WAREHOUSE_INCREMENTAL', 'WAREHOUSE_OPERATIONAL', 'WAREHOUSE_FULL'].includes(trigger)) {
+    return false
+  }
+  const metrics = (
+    run.metrics
+    && typeof run.metrics === 'object'
+    && !Array.isArray(run.metrics)
+  )
+    ? run.metrics as Record<string, unknown>
+    : null
+  if (metrics?.source === 'PREPARATION_V2_MANUAL') return false
+  if (trigger === 'MANUAL') {
+    // Los runs históricos del botón Actualizar V2 refrescan solo tarjetas
+    // activas (<= 49 documentos) y no descubren NVs nuevas.
+    return (toFiniteNumberOrNull(run.documents_count) ?? 0) > 100
+  }
+  return true
+}
+
+/**
+ * Salud real de Preparación V2 a partir del último run relevante del espejo
+ * Bsale. Lectura con service_role autorizado, sin exponer JWT directo.
+ */
+export async function getPreparationV2SyncHealth(): Promise<PreparationV2SyncHealth> {
+  let access: PreparationV2Access
+  try {
+    access = await requirePreparationV2Access()
+  } catch {
+    return emptyPreparationV2SyncHealth()
+  }
+  if (!access.companyId) return emptyPreparationV2SyncHealth()
+
+  try {
+    const admin = createAdminClient()
+    const { data, error } = await admin
+      .schema('integraciones')
+      .from('bsale_sync_runs')
+      .select('id, status, trigger, started_at, completed_at, error_message, documents_count, metrics')
+      .eq('company_id', access.companyId)
+      .in('trigger', ['SCHEDULED', 'MANUAL', 'WAREHOUSE_INCREMENTAL', 'WAREHOUSE_OPERATIONAL', 'WAREHOUSE_FULL'])
+      .in('status', ['COMPLETED', 'PARTIAL', 'FAILED'])
+      .order('started_at', { ascending: false })
+      .limit(200)
+    if (error) {
+      console.error('[getPreparationV2SyncHealth] error:', error)
+      return emptyPreparationV2SyncHealth('No se pudo leer el estado del sync de Bsale.')
+    }
+
+    const runs = ((data ?? []) as PreparationV2SyncRunRow[])
+      .filter(isRelevantPreparationV2SyncRun)
+      .sort((a, b) => preparationV2SyncRunTimestamp(b) - preparationV2SyncRunTimestamp(a))
+    const latest = runs[0] ?? null
+    if (!latest) return emptyPreparationV2SyncHealth()
+
+    const lastAt = latest.completed_at ?? latest.started_at ?? null
+    const lastMs = lastAt ? Date.parse(lastAt) : NaN
+    const ageMinutes = Number.isFinite(lastMs)
+      ? Math.max(0, Math.round((Date.now() - lastMs) / 60_000))
+      : null
+    const rawError = typeof latest.error_message === 'string' && latest.error_message.trim()
+      ? latest.error_message.trim()
+      : null
+    const errorMessage = rawError && rawError.length > 240
+      ? `${rawError.slice(0, 237)}...`
+      : rawError
+
+    if (latest.status === 'FAILED') {
+      return {
+        label: 'Con error',
+        tone: 'error',
+        status: latest.status,
+        trigger: latest.trigger,
+        startedAt: latest.started_at,
+        completedAt: latest.completed_at,
+        ageMinutes,
+        errorMessage,
+      }
+    }
+    if (latest.status === 'PARTIAL') {
+      return {
+        label: 'Parcial',
+        tone: 'warning',
+        status: latest.status,
+        trigger: latest.trigger,
+        startedAt: latest.started_at,
+        completedAt: latest.completed_at,
+        ageMinutes,
+        errorMessage,
+      }
+    }
+
+    const isStale = ageMinutes !== null
+      && ageMinutes > 90
+      && isPreparationV2OperationalMoment(new Date())
+    return {
+      label: isStale ? 'Atrasado' : 'Al día',
+      tone: isStale ? 'warning' : 'ok',
+      status: latest.status,
+      trigger: latest.trigger,
+      startedAt: latest.started_at,
+      completedAt: latest.completed_at,
+      ageMinutes,
+      errorMessage,
+    }
+  } catch (error) {
+    console.error('[getPreparationV2SyncHealth] unexpected error:', error)
+    return emptyPreparationV2SyncHealth('No se pudo leer el estado del sync de Bsale.')
   }
 }
 
