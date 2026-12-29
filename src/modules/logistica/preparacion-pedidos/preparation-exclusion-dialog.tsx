@@ -7,13 +7,17 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
-import type { SalesOrderPreparationCardInfo } from '@/app/actions/logistica/sales-order-preparation'
-
 export type ExclusionConfirmInput = { reason: string; observation: string }
 export type ExclusionConfirmResult = { ok: boolean; error?: string; message?: string }
 
+export type PreparationExclusionDialogCard = {
+  nv_folio: string
+  status: string
+  client_name: string | null
+}
+
 interface PreparationExclusionDialogProps {
-  card: SalesOrderPreparationCardInfo | null
+  card: PreparationExclusionDialogCard | null
   open: boolean
   onOpenChange: (open: boolean) => void
   onConfirm: (input: ExclusionConfirmInput) => Promise<ExclusionConfirmResult>

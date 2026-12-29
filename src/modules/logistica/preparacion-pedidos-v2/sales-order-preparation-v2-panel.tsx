@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, Fragment } from 'react'
 import Link from 'next/link'
-import { AlertTriangle, ArrowLeft, ArrowUpDown, CheckCircle2, Flag, Loader2, RefreshCw, RotateCcw, Route, Search, SlidersHorizontal, X } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, ArrowUpDown, CheckCircle2, Flag, Loader2, RefreshCw, RotateCcw, Route, Search, ShieldCheck, SlidersHorizontal, X } from 'lucide-react'
 import { toast } from 'sonner'
 import {
   getPreparationBoardV2,
@@ -23,12 +23,22 @@ import {
   type SalesOrderPreparationCardV2,
 } from '@/app/actions/logistica/sales-order-preparation-v2'
 import { emitSalesOrderCreditNoteV2 } from '@/app/actions/logistica/sales-order-credit-notes-v2'
+import { excludeSalesOrderPreparationNv } from '@/app/actions/logistica/sales-order-preparation'
+import { getSalesOrderPreparationMissingCostLinesV1 } from '@/app/actions/logistica/sales-order-preparation-profitability'
 import {
   aggregatePreparationProfitability,
+  cacheMissingCostLinesForNvs,
   countPreparationNvsWithMissingCost,
   formatPreparationProfitabilityPercent,
+  getCachedMissingCostLinesForNvs,
+  getMissingCostLineNvsToLoad,
+  sumPreparationMissingCostNet,
+  type PreparationMissingCostLineV1,
   type PreparationProfitabilitySummaryV1,
 } from '@/modules/logistica/preparacion-pedidos/preparation-profitability'
+import { PreparationExclusionDialog, type ExclusionConfirmInput, type ExclusionConfirmResult } from '@/modules/logistica/preparacion-pedidos/preparation-exclusion-dialog'
+import { PreparationExclusionsDrawer } from '@/modules/logistica/preparacion-pedidos/preparation-exclusions-drawer'
+import { PreparationMissingCostDialog } from '@/modules/logistica/preparacion-pedidos/preparation-missing-cost-dialog'
 import {
   InvoiceReviewModal,
   InvoiceDocumentsDetail,
@@ -216,6 +226,8 @@ type BoardCacheEntry = {
   cards: SalesOrderPreparationCardV2[]
   isOperatorBodega: boolean
   canManagePreparation: boolean
+  canManageExclusions: boolean
+  canViewExclusions: boolean
   viewerUserId: string | null
   savedAt: number
 }
@@ -356,21 +368,43 @@ function InlineMetric({
   title,
   accent = false,
   loading = false,
+  onClick,
+  ariaLabel,
 }: {
   label: string
   value: string | number
   title?: string
   accent?: boolean
   loading?: boolean
+  onClick?: () => void
+  ariaLabel?: string
 }) {
-  return (
-    <span title={title} className="inline-flex shrink-0 items-baseline gap-1 whitespace-nowrap tabular-nums">
+  const content = (
+    <>
       <span className="text-[#6B625C]">{label}:</span>
       {loading ? (
         <span className="preparation-skeleton inline-block h-2.5 w-10 rounded align-middle" aria-hidden="true" />
       ) : (
         <span className={`font-semibold ${accent ? 'text-[#72383D]' : 'text-[#322D29]'}`}>{value}</span>
       )}
+    </>
+  )
+  if (onClick && !loading) {
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        title={title}
+        aria-label={ariaLabel}
+        className="inline-flex shrink-0 cursor-pointer items-baseline gap-1 whitespace-nowrap rounded text-left tabular-nums hover:text-[#72383D] hover:underline decoration-[#72383D]/40 underline-offset-2 focus:outline-none focus-visible:ring-1 focus-visible:ring-[#72383D]/40"
+      >
+        {content}
+      </button>
+    )
+  }
+  return (
+    <span title={title} className="inline-flex shrink-0 items-baseline gap-1 whitespace-nowrap tabular-nums">
+      {content}
     </span>
   )
 }
@@ -399,6 +433,9 @@ function KanbanColumnV2({
   canInvoice,
   onInvoice,
   onViewInvoice,
+  canManageExclusions,
+  onExclude,
+  onOpenMissingCost,
 }: {
   column: KanbanColumn
   cards: SalesOrderPreparationCardV2[]
@@ -427,6 +464,9 @@ function KanbanColumnV2({
   canInvoice: boolean
   onInvoice: (card: SalesOrderPreparationCardV2) => void
   onViewInvoice: (card: SalesOrderPreparationCardV2) => void
+  canManageExclusions: boolean
+  onExclude: (card: SalesOrderPreparationCardV2) => void
+  onOpenMissingCost?: () => void
 }) {
   const { setNodeRef, isOver } = useDroppable({ id: column.id })
   const isDragging = Boolean(activeDragCard)
@@ -586,6 +626,9 @@ function KanbanColumnV2({
                 canInvoice={canInvoice}
                 onInvoice={onInvoice}
                 onViewInvoice={onViewInvoice}
+                canManageExclusions={canManageExclusions}
+                onExclude={onExclude}
+                onMissingCostClick={onOpenMissingCost}
               />
             </Fragment>
           )
@@ -600,18 +643,24 @@ export function SalesOrderPreparationV2Panel({
   initialError = null,
   initialIsOperatorBodega = false,
   initialCanManagePreparation = false,
+  initialCanManageExclusions = false,
+  initialCanViewExclusions = false,
   initialViewerUserId = null,
 }: {
   initialCards?: SalesOrderPreparationCardV2[] | null
   initialError?: string | null
   initialIsOperatorBodega?: boolean
   initialCanManagePreparation?: boolean
+  initialCanManageExclusions?: boolean
+  initialCanViewExclusions?: boolean
   initialViewerUserId?: string | null
 } = {}) {
   const hasInitialCards = Array.isArray(initialCards)
   const [cards, setCards] = useState<SalesOrderPreparationCardV2[]>(() => uniquePreparationCardsById(initialCards ?? []))
   const [isOperatorBodega, setIsOperatorBodega] = useState(initialIsOperatorBodega)
   const [canManagePreparation, setCanManagePreparation] = useState(initialCanManagePreparation)
+  const [canManageExclusions, setCanManageExclusions] = useState(initialCanManageExclusions)
+  const [canViewExclusions, setCanViewExclusions] = useState(initialCanViewExclusions)
   const [viewerUserId, setViewerUserId] = useState<string | null>(initialViewerUserId ?? null)
   const [boardError, setBoardError] = useState<string | null>(initialError)
   const [loading, setLoading] = useState(!hasInitialCards)
@@ -643,6 +692,13 @@ export function SalesOrderPreparationV2Panel({
   const [profitabilityLoading, setProfitabilityLoading] = useState(false)
   const [profitabilityError, setProfitabilityError] = useState<string | null>(null)
   const [profitabilityVersion, setProfitabilityVersion] = useState(0)
+  const [missingCostOpen, setMissingCostOpen] = useState(false)
+  const [missingCostRows, setMissingCostRows] = useState<PreparationMissingCostLineV1[]>([])
+  const [missingCostLoading, setMissingCostLoading] = useState(false)
+  const [missingCostError, setMissingCostError] = useState<string | null>(null)
+  const [excludeCard, setExcludeCard] = useState<SalesOrderPreparationCardV2 | null>(null)
+  const [exclusionsOpen, setExclusionsOpen] = useState(false)
+  const [exclusionsVersion, setExclusionsVersion] = useState(0)
   const [invoiceReviewOpen, setInvoiceReviewOpen] = useState(false)
   const [invoiceConfirmationOpen, setInvoiceConfirmationOpen] = useState(false)
   const [invoiceReviewLoading, setInvoiceReviewLoading] = useState(false)
@@ -692,6 +748,7 @@ export function SalesOrderPreparationV2Panel({
   const detailRequestSeqRef = useRef(0)
   const profitabilitySeqRef = useRef(0)
   const profitabilityInFlightRef = useRef<Set<string>>(new Set())
+  const missingCostSeqRef = useRef(0)
   const invoicePreviewSeqRef = useRef(0)
   const invoiceDocumentSeqRef = useRef(0)
   const invoiceDocumentInFlightRef = useRef(new Map<string, Promise<PreparationInvoiceDocumentPreviewV2Document[]>>())
@@ -740,6 +797,8 @@ export function SalesOrderPreparationV2Panel({
           setCards(uniquePreparationCardsById(cached.cards))
           setIsOperatorBodega(cached.isOperatorBodega)
           setCanManagePreparation(cached.canManagePreparation)
+          setCanManageExclusions(cached.canManageExclusions)
+          setCanViewExclusions(cached.canViewExclusions)
           setViewerUserId(cached.viewerUserId ?? null)
           setLastUpdatedAt(cached.savedAt)
           setBoardError(null)
@@ -751,6 +810,8 @@ export function SalesOrderPreparationV2Panel({
       if (!isBoardResponseCurrent()) return
       setIsOperatorBodega(result.isOperatorBodega)
       setCanManagePreparation(result.canManagePreparation)
+      setCanManageExclusions(result.canManageExclusions)
+      setCanViewExclusions(result.canViewExclusions)
       setViewerUserId(result.viewer_user_id ?? null)
       const normalizedCards = uniquePreparationCardsById(result.data)
       if (result.error) {
@@ -771,6 +832,8 @@ export function SalesOrderPreparationV2Panel({
         cards: normalizedCards,
         isOperatorBodega: result.isOperatorBodega,
         canManagePreparation: result.canManagePreparation,
+        canManageExclusions: result.canManageExclusions,
+        canViewExclusions: result.canViewExclusions,
         viewerUserId: result.viewer_user_id ?? null,
         savedAt: now,
       })
@@ -825,6 +888,8 @@ export function SalesOrderPreparationV2Panel({
         cards: uniquePreparationCardsById(initialCards ?? []),
         isOperatorBodega: initialIsOperatorBodega,
         canManagePreparation: initialCanManagePreparation,
+        canManageExclusions: initialCanManageExclusions,
+        canViewExclusions: initialCanViewExclusions,
         viewerUserId: initialViewerUserId ?? null,
         savedAt: Date.now(),
       })
@@ -1970,6 +2035,71 @@ export function SalesOrderPreparationV2Panel({
         : profitabilityLoading
           ? 'Calculando…'
           : ''
+  const missingCostNetAmount = useMemo(
+    () => sumPreparationMissingCostNet(visibleProfitabilityNvIds, profitabilityByNv),
+    [visibleProfitabilityNvIds, profitabilityByNv],
+  )
+  const canOpenMissingCostDetail = canViewExclusions
+    && missingCostNvCount > 0
+    && !profitabilityLoading
+    && !profitabilityError
+    && Boolean(profitabilityCompanyId)
+
+  const openMissingCostDetail = async () => {
+    if (!profitabilityCompanyId || !canOpenMissingCostDetail) return
+    const nvIds = visibleProfitabilityNvIds
+    setMissingCostOpen(true)
+    setMissingCostError(null)
+    const toLoad = getMissingCostLineNvsToLoad(nvIds)
+    if (toLoad.length === 0) {
+      setMissingCostRows(getCachedMissingCostLinesForNvs(nvIds))
+      setMissingCostLoading(false)
+      return
+    }
+    const seq = ++missingCostSeqRef.current
+    setMissingCostLoading(true)
+    try {
+      const result = await getSalesOrderPreparationMissingCostLinesV1({ companyId: profitabilityCompanyId, nvIds: toLoad })
+      if (seq !== missingCostSeqRef.current) return
+      if (result.error) {
+        setMissingCostError(result.error)
+        setMissingCostRows(getCachedMissingCostLinesForNvs(nvIds))
+        return
+      }
+      cacheMissingCostLinesForNvs(toLoad, result.data)
+      setMissingCostRows(getCachedMissingCostLinesForNvs(nvIds))
+      setMissingCostError(null)
+    } catch (error) {
+      if (seq !== missingCostSeqRef.current) return
+      setMissingCostError(error instanceof Error ? error.message : 'No se pudo cargar el detalle de costos.')
+      setMissingCostRows(getCachedMissingCostLinesForNvs(nvIds))
+    } finally {
+      if (seq === missingCostSeqRef.current) setMissingCostLoading(false)
+    }
+  }
+
+  const handleExclusionConfirm = async ({ reason, observation }: ExclusionConfirmInput): Promise<ExclusionConfirmResult> => {
+    const card = excludeCard
+    if (!card) return { ok: false, error: 'No hay Nota de Venta seleccionada.' }
+    if (!canManageExclusions || !canViewExclusions) return { ok: false, error: 'No autorizado para excluir Notas de Venta.' }
+    const result = await excludeSalesOrderPreparationNv({
+      bsaleNvId: card.nv_bsale_id,
+      reason,
+      observation,
+    })
+    if (!result.ok && result.status !== 'already_exists') {
+      return { ok: false, error: result.error ?? 'No se pudo excluir la Nota de Venta.' }
+    }
+    if (result.status === 'already_exists') {
+      toast.info(`La NV #${card.nv_folio} ya estaba excluida de preparación.`)
+    } else {
+      toast.success(`NV #${card.nv_folio} excluida de preparación`)
+    }
+    setExclusionsVersion(current => current + 1)
+    await loadBoard({ force: true })
+    return { ok: true }
+  }
+
   const showInitialSkeleton = loading && cards.length === 0 && !boardError
   const backgroundProgressActive = !showInitialSkeleton && (
     refreshing
@@ -2052,6 +2182,19 @@ export function SalesOrderPreparationV2Panel({
             <span className="hidden sm:inline">{syncingBsale ? 'Sincronizando…' : refreshing ? 'Actualizando…' : 'Actualizar'}</span>
           </button>
 
+          {canViewExclusions && (
+            <button
+              type="button"
+              aria-label="Exclusiones"
+              title="Exclusiones"
+              onClick={() => setExclusionsOpen(true)}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-transparent px-1.5 text-[11px] font-medium text-[#6B625C] transition-colors hover:border-[#D1C7BD]/70 hover:bg-[#F5F0EA] hover:text-[#322D29] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#72383D]/30"
+            >
+              <ShieldCheck className="h-3 w-3" />
+              <span className="hidden sm:inline">Exclusiones</span>
+            </button>
+          )}
+
           <span className="h-4 w-px shrink-0 bg-[#D1C7BD]" aria-hidden="true" />
 
           <div className="flex min-w-[260px] flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] leading-none text-[#6B625C]">
@@ -2099,9 +2242,13 @@ export function SalesOrderPreparationV2Panel({
               label="Costo id."
               value={profitabilityCoverageLabel}
               loading={profitabilityLoadingInline}
-              title={profitabilityCostSub
-                ? `${profitabilityCostSub} · Porcentaje de la venta neta con costo de compra identificado.`
-                : 'Porcentaje de la venta neta con costo de compra identificado.'}
+              title={canOpenMissingCostDetail
+                ? `${profitabilityCostSub} · Clic para ver artículos sin costo.`
+                : profitabilityCostSub
+                  ? `${profitabilityCostSub} · Porcentaje de la venta neta con costo de compra identificado.`
+                  : 'Porcentaje de la venta neta con costo de compra identificado.'}
+              onClick={canOpenMissingCostDetail ? () => { void openMissingCostDetail() } : undefined}
+              ariaLabel={canOpenMissingCostDetail ? `Ver ${missingCostNvCount} NV con costos faltantes` : undefined}
             />
           </div>
 
@@ -2371,6 +2518,9 @@ export function SalesOrderPreparationV2Panel({
                       canInvoice={canInvoice}
                       onInvoice={card => { void openInvoiceReviewV2(card) }}
                       onViewInvoice={card => { void openInvoiceDocumentsV2(card) }}
+                      canManageExclusions={canManageExclusions && canViewExclusions}
+                      onExclude={setExcludeCard}
+                      onOpenMissingCost={canOpenMissingCostDetail ? () => { void openMissingCostDetail() } : undefined}
                     />
                   )
                 })}
@@ -2636,6 +2786,33 @@ export function SalesOrderPreparationV2Panel({
           }}
         />
       )}
+
+      <PreparationExclusionDialog
+        card={excludeCard}
+        open={!!excludeCard}
+        onOpenChange={next => { if (!next) setExcludeCard(null) }}
+        onConfirm={handleExclusionConfirm}
+      />
+
+      {canViewExclusions && (
+        <PreparationExclusionsDrawer
+          open={exclusionsOpen}
+          onOpenChange={setExclusionsOpen}
+          canRevoke={canManageExclusions && canViewExclusions}
+          refreshToken={exclusionsVersion}
+          onChanged={async () => { await loadBoard({ force: true }) }}
+        />
+      )}
+
+      <PreparationMissingCostDialog
+        open={missingCostOpen}
+        loading={missingCostLoading}
+        error={missingCostError}
+        rows={missingCostRows}
+        missingNvCount={missingCostNvCount}
+        missingNetAmount={missingCostNetAmount}
+        onOpenChange={next => { if (!missingCostLoading) setMissingCostOpen(next) }}
+      />
 
       {moveNotice && (
         <div className="pointer-events-none fixed inset-x-0 top-5 z-[80] flex justify-center px-4">

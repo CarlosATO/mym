@@ -1,6 +1,6 @@
 'use client'
 
-import { AlertTriangle, ArrowLeft, ArrowRight, FileText, Flag, Loader2, RefreshCw, ShieldAlert } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, ArrowRight, Ban, FileText, Flag, Loader2, RefreshCw, ShieldAlert } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { useDraggable } from '@dnd-kit/core'
 import { toast } from 'sonner'
@@ -90,6 +90,9 @@ export function SalesOrderCardV2({
   canInvoice = false,
   onInvoice,
   onViewInvoice,
+  canManageExclusions = false,
+  onExclude,
+  onMissingCostClick,
   isDragOverlay = false,
   dragDisabled = false,
   viewerUserId = null,
@@ -119,6 +122,9 @@ export function SalesOrderCardV2({
   canInvoice?: boolean
   onInvoice?: (card: SalesOrderPreparationCardV2) => void
   onViewInvoice?: (card: SalesOrderPreparationCardV2) => void
+  canManageExclusions?: boolean
+  onExclude?: (card: SalesOrderPreparationCardV2) => void
+  onMissingCostClick?: () => void
 }) {
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null)
   const [isVerifyingCommercial, setIsVerifyingCommercial] = useState(false)
@@ -165,6 +171,7 @@ export function SalesOrderCardV2({
   const isCostUnavailable = costStatus === 'UNAVAILABLE'
   const isCostPartial = costStatus === 'PARTIAL'
   const hasCostWarning = isCostUnavailable || isCostPartial
+  const canExcludeNv = canManageExclusions && card.status === 'PENDING_ROUTE_PREP' && !isDragOverlay && Boolean(onExclude)
   const isClientBlocked = card.client_commercially_blocked === true || card.client_commercial_status === 'BLOCKED'
   const isClientUnknown = !card.client_commercial_status || card.client_commercial_status === 'UNKNOWN'
   const isPendingInvoice = card.status === 'AUDITED' || card.status === 'READY_TO_INVOICE'
@@ -396,15 +403,35 @@ export function SalesOrderCardV2({
             </span>
           )}
           {hasCostWarning && (
-            <span
-              data-testid={`card-cost-status-${card.card_id}`}
-              title={isCostUnavailable
-                ? 'Esta NV no tiene costo de compra identificado para sus líneas.'
-                : 'Esta NV tiene parte de sus líneas sin costo de compra identificado.'}
-              className="inline-flex shrink-0 items-center rounded border border-amber-200 bg-amber-50/70 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[#806238]"
-            >
-              {isCostUnavailable ? 'Sin costo' : 'Costo parcial'}
-            </span>
+            onMissingCostClick && !isDragOverlay ? (
+              <button
+                type="button"
+                data-testid={`card-cost-status-${card.card_id}`}
+                data-card-action
+                onPointerDown={event => event.stopPropagation()}
+                onClick={event => {
+                  event.stopPropagation()
+                  onMissingCostClick()
+                }}
+                onDoubleClick={event => event.stopPropagation()}
+                title={isCostUnavailable
+                  ? 'Ver líneas sin costo de compra identificado.'
+                  : 'Ver líneas sin costo de compra identificado.'}
+                className="inline-flex shrink-0 cursor-pointer items-center rounded border border-amber-200 bg-amber-50/70 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[#806238] transition-colors hover:bg-amber-100 focus:outline-none focus:ring-1 focus:ring-amber-500"
+              >
+                {isCostUnavailable ? 'Sin costo' : 'Costo parcial'}
+              </button>
+            ) : (
+              <span
+                data-testid={`card-cost-status-${card.card_id}`}
+                title={isCostUnavailable
+                  ? 'Esta NV no tiene costo de compra identificado para sus líneas.'
+                  : 'Esta NV tiene parte de sus líneas sin costo de compra identificado.'}
+                className="inline-flex shrink-0 items-center rounded border border-amber-200 bg-amber-50/70 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[#806238]"
+              >
+                {isCostUnavailable ? 'Sin costo' : 'Costo parcial'}
+              </span>
+            )
           )}
         </div>
       )}
@@ -545,7 +572,7 @@ export function SalesOrderCardV2({
         )}
       </div>
 
-      {(responsibility || card.locked_by_user_id || (isReadyToInvoice && canInvoice && onInvoice) || (isInvoiced && canInvoice && onViewInvoice)) && (
+      {(responsibility || card.locked_by_user_id || (isReadyToInvoice && canInvoice && onInvoice) || (isInvoiced && canInvoice && onViewInvoice) || canExcludeNv) && (
         <div className="mt-1 flex min-h-[15px] items-center justify-between gap-2">
           <span className={`min-w-0 truncate text-[9.5px] font-semibold ${responsibilityTone}`} title={responsibility ?? undefined}>
             {responsibility}
@@ -591,6 +618,22 @@ export function SalesOrderCardV2({
                 className="inline-flex items-center gap-0.5 rounded border border-[#72383D]/35 bg-white px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-[#72383D] hover:bg-[#F5EDE9]"
               >
                 <FileText className="h-2.5 w-2.5" aria-hidden="true" /> Ver factura
+              </button>
+            )}
+            {canExcludeNv && (
+              <button
+                type="button"
+                data-card-action
+                title="Excluir de preparación"
+                onPointerDown={event => event.stopPropagation()}
+                onClick={event => {
+                  event.stopPropagation()
+                  onExclude?.(card)
+                }}
+                onDoubleClick={event => event.stopPropagation()}
+                className="inline-flex w-fit items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-[#8A4B4B] transition-colors hover:bg-[#8A4B4B]/10 hover:text-[#72383D]"
+              >
+                <Ban className="h-2.5 w-2.5" aria-hidden="true" /> Excluir
               </button>
             )}
           </div>

@@ -179,7 +179,7 @@ const DIRECT_SHORTCUTS: PortalShortcutItem[] = [
     id: 'shortcut:preparacion-pedidos',
     title: 'Preparación de pedidos',
     description: 'Tablero operativo de armado y verificación de pedidos para despacho',
-    href: '/dashboard/logistica?tab=preparacion_pedidos&action=preparacion_pedidos',
+    href: '/dashboard/logistica/preparacion-v2',
     category: 'atajo',
     moduleCode: 'logistica',
     iconName: 'PackageCheck',

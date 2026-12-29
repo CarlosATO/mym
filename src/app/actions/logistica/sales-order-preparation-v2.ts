@@ -70,6 +70,8 @@ export type PreparationV2Access = {
   effectiveRole: string | null
   isOperatorBodega: boolean
   canManagePreparation: boolean
+  canManageExclusions: boolean
+  canViewExclusions: boolean
 }
 
 export type SalesOrderPreparationCardV2 = {
@@ -130,6 +132,8 @@ export type PreparationBoardV2Result = {
   error: string | null
   isOperatorBodega: boolean
   canManagePreparation: boolean
+  canManageExclusions: boolean
+  canViewExclusions: boolean
   viewer_user_id: string | null
 }
 
@@ -346,7 +350,7 @@ export async function requirePreparationV2Access(): Promise<PreparationV2Access>
 
   const admin = createAdminClient()
 
-  const [profileResult, companyId, managePermissionResult] = await Promise.all([
+  const [profileResult, companyId, managePermissionResult, moduleViewPermissionResult, superUserResult] = await Promise.all([
     admin
       .from('users')
       .select('id, is_active, deleted_at')
@@ -357,6 +361,11 @@ export async function requirePreparationV2Access(): Promise<PreparationV2Access>
       p_user_id: user.id,
       p_permission_code: 'logistica.preparation.manage',
     }),
+    supabase.rpc('user_has_permission', {
+      p_user_id: user.id,
+      p_permission_code: 'module.logistica.view',
+    }),
+    admin.rpc('is_super_usuario', { p_user_id: user.id }),
   ])
 
   const profile = profileResult.data as { id: string; is_active: boolean | null; deleted_at: string | null } | null
@@ -381,6 +390,9 @@ export async function requirePreparationV2Access(): Promise<PreparationV2Access>
 
   const canManage = !managePermissionResult.error && managePermissionResult.data === true
   const isOperatorBodega = effectiveRole === 'OPERADOR_BODEGA'
+  const canViewExclusions = !moduleViewPermissionResult.error && moduleViewPermissionResult.data === true
+  const isSuperUser = !superUserResult.error && superUserResult.data === true
+  const canManageExclusions = isSuperUser || effectiveRole === 'SUPER_USUARIO' || effectiveRole === 'GERENCIA'
 
   if (!canManage && !isOperatorBodega) {
     throw new Error('No autorizado para Preparación de Pedidos V2.')
@@ -392,6 +404,8 @@ export async function requirePreparationV2Access(): Promise<PreparationV2Access>
     effectiveRole,
     isOperatorBodega,
     canManagePreparation: canManage,
+    canManageExclusions,
+    canViewExclusions,
   }
 }
 
@@ -7874,6 +7888,8 @@ export async function getPreparationBoardV2(): Promise<PreparationBoardV2Result>
       error: error instanceof Error ? error.message : 'No autorizado',
       isOperatorBodega: false,
       canManagePreparation: false,
+      canManageExclusions: false,
+      canViewExclusions: false,
       viewer_user_id: null,
     }
   }
@@ -7906,6 +7922,8 @@ export async function getPreparationBoardV2(): Promise<PreparationBoardV2Result>
         error: 'No se pudo cargar el tablero de Preparación V2.',
         isOperatorBodega: access.isOperatorBodega,
         canManagePreparation: access.canManagePreparation,
+        canManageExclusions: access.canManageExclusions,
+        canViewExclusions: access.canViewExclusions,
         viewer_user_id: access.user.id,
       }
     }
@@ -8068,6 +8086,8 @@ export async function getPreparationBoardV2(): Promise<PreparationBoardV2Result>
       error: null,
       isOperatorBodega: access.isOperatorBodega,
       canManagePreparation: access.canManagePreparation,
+      canManageExclusions: access.canManageExclusions,
+      canViewExclusions: access.canViewExclusions,
       viewer_user_id: access.user.id,
     }
   } catch (error) {
@@ -8078,6 +8098,8 @@ export async function getPreparationBoardV2(): Promise<PreparationBoardV2Result>
       error: 'No se pudo cargar el tablero de Preparación V2.',
       isOperatorBodega: access.isOperatorBodega,
       canManagePreparation: access.canManagePreparation,
+      canManageExclusions: access.canManageExclusions,
+      canViewExclusions: access.canViewExclusions,
       viewer_user_id: access.user.id,
     }
   }
