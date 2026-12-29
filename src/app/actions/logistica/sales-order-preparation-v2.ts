@@ -13,6 +13,8 @@ import {
   getInvoiceDocumentPreviews,
   getInvoiceReviewPreviews,
   type InvoiceDocumentPreviewReadModel,
+  type SalesOrderClientData,
+  type SalesOrderPreparationItem,
 } from './sales-order-preparation'
 import {
   arePreparationV2ProductNamesCompatible,
@@ -6321,6 +6323,128 @@ export async function movePreparationCardsBulkV2(
       blocked: blocked.length,
       failed: failed.length,
     },
+  }
+}
+
+export type PreparationPrintDataV2 = {
+  itemsByNv: Record<string, SalesOrderPreparationItem[]>
+  clientByNv: Record<string, SalesOrderClientData>
+}
+
+/**
+ * Datos de impresión masiva para Preparación V2 (réplica del contrato V1).
+ * Usa el guard V2 y lectura autorizada en servidor; no realiza DML.
+ */
+export async function getPreparationPrintDataV2(
+  companyId: string,
+  bsaleNvIds: number[],
+): Promise<{ data: PreparationPrintDataV2 | null; error: string | null }> {
+  let access: PreparationV2Access
+  try {
+    access = await requirePreparationV2Access()
+  } catch (error) {
+    return {
+      data: null,
+      error: error instanceof Error ? error.message : 'No autorizado',
+    }
+  }
+
+  try {
+    const requestedCompanyId = typeof companyId === 'string' ? companyId.trim() : ''
+    if (!requestedCompanyId) return { data: null, error: 'Empresa activa inválida.' }
+    if (access.companyId && requestedCompanyId !== access.companyId) {
+      return { data: null, error: 'Empresa activa inválida.' }
+    }
+
+    const nvIds = [...new Set(
+      (Array.isArray(bsaleNvIds) ? bsaleNvIds : [])
+        .map(value => Number(value))
+        .filter(value => Number.isFinite(value)),
+    )]
+    const empty: PreparationPrintDataV2 = { itemsByNv: {}, clientByNv: {} }
+    if (nvIds.length === 0) return { data: empty, error: null }
+
+    const db = createAdminClient()
+    const [itemsResult, documentsResult] = await Promise.all([
+      db.schema('integraciones')
+        .from('vw_bsale_sales_order_items_for_preparation')
+        .select('*')
+        .eq('company_id', requestedCompanyId)
+        .in('nv_bsale_id', nvIds)
+        .order('product_name', { ascending: true }),
+      db.schema('integraciones')
+        .from('bsale_documents')
+        .select('bsale_id, client_id')
+        .eq('company_id', requestedCompanyId)
+        .in('bsale_id', nvIds),
+    ])
+
+    if (itemsResult.error) {
+      console.error('[getPreparationPrintDataV2] items error:', itemsResult.error)
+      return { data: null, error: itemsResult.error.message }
+    }
+    if (documentsResult.error) {
+      console.error('[getPreparationPrintDataV2] documents error:', documentsResult.error)
+    }
+
+    const items = (itemsResult.data ?? []) as SalesOrderPreparationItem[]
+    const documents = (documentsResult.data ?? []) as Array<{
+      bsale_id?: number | string | null
+      client_id?: number | string | null
+    }>
+
+    const itemsByNv: Record<string, SalesOrderPreparationItem[]> = {}
+    for (const id of nvIds) itemsByNv[String(id)] = []
+    for (const item of items) {
+      const key = String(item.nv_bsale_id)
+      if (!itemsByNv[key]) itemsByNv[key] = []
+      itemsByNv[key].push(item)
+    }
+
+    const clientIdByNv = new Map<number, number>()
+    for (const document of documents) {
+      if (document.client_id != null) {
+        clientIdByNv.set(Number(document.bsale_id), Number(document.client_id))
+      }
+    }
+
+    const clientIds = [...new Set([...clientIdByNv.values()])]
+    const clientsById = new Map<number, SalesOrderClientData>()
+    if (clientIds.length > 0) {
+      const { data: clients, error: clientsError } = await db.schema('integraciones')
+        .from('bsale_clients')
+        .select('bsale_client_id, code, phone, email')
+        .eq('company_id', requestedCompanyId)
+        .in('bsale_client_id', clientIds)
+      if (clientsError) console.error('[getPreparationPrintDataV2] clients error:', clientsError)
+      for (const client of (clients ?? []) as Array<{
+        bsale_client_id?: number | string | null
+        code?: string | null
+        phone?: string | null
+        email?: string | null
+      }>) {
+        clientsById.set(Number(client.bsale_client_id), {
+          rut: client.code ?? null,
+          phone: client.phone ?? null,
+          email: client.email ?? null,
+        })
+      }
+    }
+
+    const clientByNv: Record<string, SalesOrderClientData> = {}
+    for (const nvId of nvIds) {
+      const clientId = clientIdByNv.get(nvId)
+      const client = clientId != null ? clientsById.get(clientId) : null
+      if (client) clientByNv[String(nvId)] = client
+    }
+
+    return { data: { itemsByNv, clientByNv }, error: null }
+  } catch (error) {
+    console.error('[getPreparationPrintDataV2] unexpected error:', error)
+    return {
+      data: null,
+      error: error instanceof Error ? error.message : 'No se pudieron cargar los datos de impresión.',
+    }
   }
 }
 

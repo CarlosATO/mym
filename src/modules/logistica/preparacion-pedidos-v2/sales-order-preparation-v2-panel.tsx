@@ -2,11 +2,12 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, Fragment } from 'react'
 import Link from 'next/link'
-import { AlertTriangle, ArrowLeft, ArrowUpDown, CheckCircle2, Flag, Loader2, RefreshCw, RotateCcw, Route, Search, ShieldCheck, SlidersHorizontal, X } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, ArrowUpDown, CheckCircle2, Flag, Loader2, Printer, RefreshCw, RotateCcw, Search, ShieldCheck, SlidersHorizontal, X } from 'lucide-react'
 import { toast } from 'sonner'
 import {
   getPreparationBoardV2,
   getPreparationCardDetailV2,
+  getPreparationPrintDataV2,
   getPreparationProfitabilitySummaryV2,
   openPreparationCardV2,
   getInvoiceReviewPreviewV2,
@@ -23,7 +24,7 @@ import {
   type SalesOrderPreparationCardV2,
 } from '@/app/actions/logistica/sales-order-preparation-v2'
 import { emitSalesOrderCreditNoteV2 } from '@/app/actions/logistica/sales-order-credit-notes-v2'
-import { excludeSalesOrderPreparationNv } from '@/app/actions/logistica/sales-order-preparation'
+import { excludeSalesOrderPreparationNv, type SalesOrderPreparationCardInfo } from '@/app/actions/logistica/sales-order-preparation'
 import { getSalesOrderPreparationMissingCostLinesV1 } from '@/app/actions/logistica/sales-order-preparation-profitability'
 import {
   aggregatePreparationProfitability,
@@ -72,7 +73,6 @@ import {
   clearsPreparationV2BsaleStateOnTarget,
   getPreparationV2AdjacentMoveTarget,
   getPreparationV2PersistedStatusForTarget,
-  type PreparationV2FlowStatus,
 } from '@/lib/logistica/preparation-v2-movement'
 import { BoundedTtlCache } from './preparation-v2-cache'
 import { PreparationBoardSkeletonV2 } from './preparation-v2-skeleton'
@@ -81,6 +81,7 @@ import {
   buildPreparationSellerOptions,
   formatPreparationClp,
   getPreparationCardAmount,
+  getPreparationColumnSelectionIds,
   getPreparationComuna,
   matchesPreparationComunaFilter,
   matchesPreparationSearch,
@@ -89,8 +90,10 @@ import {
   sortPreparationColumnCards,
   sortRoutePreparationCards,
   summarizePreparationBoard,
+  summarizePreparationSelection,
   type PreparationColumnSort,
 } from './preparation-board-utils'
+import { generatePreparationOrdersPdf, openPreparationOrdersPdf } from '@/lib/pdf/generate-preparation-orders-pdf'
 import { SalesOrderCardV2 } from './sales-order-card-v2'
 import { SalesOrderDetailV2 } from './sales-order-detail-v2'
 import { BsaleChangeReviewModalV2 } from './bsale-change-review-modal-v2'
@@ -236,6 +239,41 @@ function closePrintWindow(target: Window | null) {
     if (target && !target.closed) target.close()
   } catch {
     // El navegador puede bloquear el cierre; no es un error operacional.
+  }
+}
+
+function toPreparationPdfCard(card: SalesOrderPreparationCardV2): SalesOrderPreparationCardInfo {
+  return {
+    card_id: card.card_id,
+    company_id: card.company_id,
+    status: card.status,
+    priority: card.priority,
+    assigned_user_id: card.assigned_user_id,
+    assigned_user_name: card.assigned_user_name,
+    locked_by_user_id: card.locked_by_user_id,
+    locked_by_user_name: card.locked_by_user_name,
+    locked_at: card.locked_at,
+    route_date: card.route_date,
+    normalized_city: card.normalized_city,
+    nv_bsale_id: card.nv_bsale_id,
+    nv_folio: card.nv_folio,
+    nv_emission_date: card.nv_emission_date ?? '',
+    nv_generation_date: card.nv_generation_date ?? '',
+    client_name: card.client_name ?? '',
+    city_raw: card.city_raw,
+    municipality_raw: card.municipality_raw,
+    address_raw: card.address_raw,
+    seller_bsale_id: card.seller_bsale_id,
+    seller_name: card.seller_name,
+    total_quantity: card.total_quantity,
+    total_amount: card.total_amount,
+    net_amount: card.net_amount,
+    tax_amount: card.tax_amount,
+    gross_amount: card.gross_amount,
+    invoice_folio: card.invoice_folio,
+    is_invoiced: card.is_invoiced,
+    created_at: card.created_at ?? '',
+    updated_at: card.updated_at ?? '',
   }
 }
 
@@ -429,7 +467,7 @@ function KanbanColumnV2({
   onColumnSortChange,
   selectedCardIds,
   onToggleSelected,
-  onToggleManySelected,
+  onSelectAll,
   onOpenCard,
   onReviewBsaleChange,
   onMoveCard,
@@ -456,7 +494,7 @@ function KanbanColumnV2({
   onColumnSortChange: (sort: PreparationColumnSort) => void
   selectedCardIds: Set<string>
   onToggleSelected: (card: SalesOrderPreparationCardV2) => void
-  onToggleManySelected: (cards: SalesOrderPreparationCardV2[], selected: boolean) => void
+  onSelectAll: () => void
   onOpenCard: (card: SalesOrderPreparationCardV2) => void
   onReviewBsaleChange: (card: SalesOrderPreparationCardV2) => void
   onMoveCard: (card: SalesOrderPreparationCardV2, targetStatus: string) => void | Promise<void>
@@ -489,8 +527,9 @@ function KanbanColumnV2({
   const isInvalidHover = isDragging && isOver && !isValidTarget && !isSourceColumn
   const [sortMenuOpen, setSortMenuOpen] = useState(false)
   const selectAllRef = useRef<HTMLInputElement>(null)
-  const selectedCount = cards.reduce((count, card) => count + (selectedCardIds.has(card.card_id) ? 1 : 0), 0)
-  const allSelected = cards.length > 0 && selectedCount === cards.length
+  const selectableCards = getPreparationColumnSelectionIds(column.id, cards)
+  const selectedCount = selectableCards.filter(cardId => selectedCardIds.has(cardId)).length
+  const allSelected = selectableCards.length > 0 && selectedCount === selectableCards.length
   const partiallySelected = selectedCount > 0 && !allSelected
 
   useEffect(() => {
@@ -533,22 +572,24 @@ function KanbanColumnV2({
           </div>
           <div className="flex shrink-0 items-center gap-1">
             <span className="flex h-4 min-w-[18px] items-center justify-center rounded-full bg-[#EAE3DA] px-1.5 text-[10px] font-bold tabular-nums text-[#6B625C]">{cards.length}</span>
-            <label
-              className="inline-flex shrink-0 cursor-pointer select-none items-center gap-1 text-[9px] font-semibold text-[#6B625C]"
-              title={cards.length === 0 ? 'No hay tarjetas en esta columna' : 'Seleccionar todas las tarjetas visibles de la columna'}
-            >
-              <input
-                ref={selectAllRef}
-                type="checkbox"
-                checked={allSelected}
-                disabled={cards.length === 0}
-                aria-checked={partiallySelected ? 'mixed' : allSelected}
-                aria-label={`Seleccionar todas las tarjetas de ${column.title}`}
-                onChange={() => onToggleManySelected(cards, !allSelected)}
-                className="h-3 w-3 rounded accent-[#72383D]"
-              />
-              <span>Todos</span>
-            </label>
+            {(column.id === 'PENDING_ROUTE_PREP' || column.id === 'INVOICED_READY_FOR_ROUTE') && (
+              <label
+                className="inline-flex shrink-0 cursor-pointer select-none items-center gap-1 text-[9px] font-semibold text-[#6B625C]"
+                title={selectableCards.length === 0 ? 'No hay tarjetas elegibles' : 'Seleccionar tarjetas visibles'}
+              >
+                <input
+                  ref={selectAllRef}
+                  type="checkbox"
+                  checked={allSelected}
+                  disabled={selectableCards.length === 0}
+                  aria-checked={partiallySelected ? 'mixed' : allSelected}
+                  aria-label={`Seleccionar todas las tarjetas de ${column.title}`}
+                  onChange={onSelectAll}
+                  className="h-3 w-3 rounded accent-[#72383D]"
+                />
+                <span>Todos</span>
+              </label>
+            )}
             <button
               type="button"
               aria-label={`Ordenar columna ${column.title}`}
@@ -620,7 +661,7 @@ function KanbanColumnV2({
               )}
               <SalesOrderCardV2
                 card={card}
-                selectable
+                selectable={card.status === 'PENDING_ROUTE_PREP' || card.status === 'INVOICED_READY_FOR_ROUTE'}
                 selected={selectedCardIds.has(card.card_id)}
                 onToggleSelected={onToggleSelected}
                 onOpen={() => onOpenCard(card)}
@@ -692,8 +733,8 @@ export function SalesOrderPreparationV2Panel({
   const [reviewBsaleChangeCardId, setReviewBsaleChangeCardId] = useState<string | null>(null)
   const [reviewBsaleChangeCardSnapshot, setReviewBsaleChangeCardSnapshot] = useState<SalesOrderPreparationCardV2 | null>(null)
   const [selectedCardIds, setSelectedCardIds] = useState<Set<string>>(new Set())
-  const [bulkTargetStatus, setBulkTargetStatus] = useState<PreparationV2FlowStatus>('IN_PREPARATION')
-  const [bulkMoving, setBulkMoving] = useState(false)
+  const [isBulkPrinting, setIsBulkPrinting] = useState(false)
+  const [bulkPrintError, setBulkPrintError] = useState<string | null>(null)
   const [preparingRouteGuide, setPreparingRouteGuide] = useState(false)
   const [movingCardIds, setMovingCardIds] = useState<Set<string>>(new Set())
   const [verifyingCommercialCardIds, setVerifyingCommercialCardIds] = useState<Set<string>>(new Set())
@@ -730,7 +771,7 @@ export function SalesOrderPreparationV2Panel({
   const creditNotePdfUrlRef = useRef<string | null>(null)
   const movingCardIdsRef = useRef<Set<string>>(new Set())
   const verifyingCommercialCardIdsRef = useRef<Set<string>>(new Set())
-  const bulkMovingRef = useRef(false)
+  const bulkPrintingRef = useRef(false)
 
   const [cache] = useState(() => new BoundedTtlCache<BoardCacheEntry>({
     maxEntries: BOARD_CACHE_MAX_ENTRIES,
@@ -834,8 +875,12 @@ export function SalesOrderPreparationV2Panel({
       setCards(normalizedCards)
       setSelectedCardIds(current => {
         if (current.size === 0) return current
-        const validCardIds = new Set(normalizedCards.map(card => card.card_id))
-        return new Set([...current].filter(cardId => validCardIds.has(cardId)))
+        const selectableIds = new Set(
+          normalizedCards
+            .filter(card => card.status === 'PENDING_ROUTE_PREP' || card.status === 'INVOICED_READY_FOR_ROUTE')
+            .map(card => card.card_id),
+        )
+        return new Set([...current].filter(cardId => selectableIds.has(cardId)))
       })
       setBoardError(null)
       setLastUpdatedAt(now)
@@ -1675,25 +1720,20 @@ export function SalesOrderPreparationV2Panel({
     return result
   }
 
-  const handleToggleSelected = useCallback((card: SalesOrderPreparationCardV2) => {
+  const handleToggleSelected = (card: SalesOrderPreparationCardV2) => {
+    if (card.status !== 'PENDING_ROUTE_PREP' && card.status !== 'INVOICED_READY_FOR_ROUTE') return
     setSelectedCardIds(current => {
       const next = new Set(current)
       if (next.has(card.card_id)) next.delete(card.card_id)
       else next.add(card.card_id)
       return next
     })
-  }, [])
+  }
 
-  const handleToggleManySelected = useCallback((columnCards: SalesOrderPreparationCardV2[], selected: boolean) => {
-    setSelectedCardIds(current => {
-      const next = new Set(current)
-      for (const card of columnCards) {
-        if (selected) next.add(card.card_id)
-        else next.delete(card.card_id)
-      }
-      return next
-    })
-  }, [])
+  const clearSelection = () => {
+    setSelectedCardIds(new Set())
+    setBulkPrintError(null)
+  }
 
   const handleClientCommercialStatusChange = useCallback((cardId: string, result: {
     status: 'BLOCKED' | 'UNBLOCKED' | 'UNKNOWN'
@@ -1903,53 +1943,117 @@ export function SalesOrderPreparationV2Panel({
     void handleMoveCard(card, overId, { optimistic: false })
   }
 
-  const handleBulkMove = async () => {
-    if (bulkMovingRef.current) return
-    const cardIds = [...selectedCardIds]
-    if (cardIds.length === 0) return
-    if (bulkTargetStatus === 'INVOICED_READY_FOR_ROUTE') {
-      setMoveNotice({ tone: 'error', message: PREPARATION_V2_MANUAL_INVOICED_BLOCK_MESSAGE })
-      return
-    }
-    const persistedTarget = getPreparationV2PersistedStatusForTarget(bulkTargetStatus)
-    if (!persistedTarget) {
-      setMoveNotice({ tone: 'error', message: 'Transición de estado no permitida.' })
-      return
-    }
+  const handleBulkPrint = async (mode: 'prepare' | 'print') => {
+    if (bulkPrintingRef.current) return
+    const targets = cards.filter(card => (
+      selectedCardIds.has(card.card_id) && card.status === 'PENDING_ROUTE_PREP'
+    ))
+    const companyId = targets[0]?.company_id
+    if (!companyId || targets.length === 0) return
 
-    bulkMovingRef.current = true
-    setBulkMoving(true)
-    setMoveNotice(null)
+    const printWindow = window.open('', '_blank')
+    bulkPrintingRef.current = true
+    setIsBulkPrinting(true)
+    setBulkPrintError(null)
+
+    let movedCardsCount = 0
     try {
-      const result = await movePreparationCardsBulkV2(cardIds, bulkTargetStatus)
-      if (result.status === 'UNAUTHORIZED' || (result.error && result.summary.total === 0)) {
-        setMoveNotice({ tone: 'error', message: result.error ?? 'No se pudieron mover las tarjetas.' })
+      let movedCards: SalesOrderPreparationCardV2[] = targets
+      let failures: Array<{ card: SalesOrderPreparationCardV2; error: string }> = []
+
+      if (mode === 'prepare') {
+        const moveResult = await movePreparationCardsBulkV2(
+          targets.map(card => card.card_id),
+          'IN_PREPARATION',
+        )
+        const movedIds = new Set(moveResult.moved)
+        const failedById = new Map<string, string>()
+        for (const entry of moveResult.blocked) failedById.set(entry.cardId, entry.error)
+        for (const entry of moveResult.failed) failedById.set(entry.cardId, entry.error)
+        movedCards = targets.filter(card => movedIds.has(card.card_id))
+        failures = targets
+          .filter(card => !movedIds.has(card.card_id))
+          .map(card => ({
+            card,
+            error: failedById.get(card.card_id) ?? moveResult.error ?? 'No se pudo mover la tarjeta.',
+          }))
+        movedCardsCount = movedCards.length
+        if (movedCards.length > 0) {
+          const movedSet = new Set(movedCards.map(card => card.card_id))
+          setSelectedCardIds(current => {
+            const next = new Set(current)
+            for (const cardId of movedSet) next.delete(cardId)
+            return next
+          })
+        }
+      }
+
+      if (movedCards.length === 0) {
+        closePrintWindow(printWindow)
+        if (failures.length > 0) {
+          const message = failures
+            .map(failure => `NV #${failure.card.nv_folio}: ${failure.error}`)
+            .join(' · ')
+          setBulkPrintError(message)
+        }
         return
       }
-      setSelectedCardIds(new Set())
-      setMoveNotice({
-        tone: result.summary.failed > 0 ? 'error' : result.summary.blocked > 0 ? 'warning' : 'success',
-        message: result.summary.blocked > 0
-          ? `${result.summary.moved} movida${result.summary.moved === 1 ? '' : 's'} · ${result.summary.blocked} bloqueada${result.summary.blocked === 1 ? '' : 's'} por cambios Bsale${result.summary.failed > 0 ? ` · ${result.summary.failed} con error` : ''}.`
-          : result.summary.failed > 0
-            ? `${result.summary.moved} movida${result.summary.moved === 1 ? '' : 's'} · ${result.summary.failed} con error: ${result.failed[0]?.error ?? result.error ?? 'No se pudieron mover todas las tarjetas.'}`
-            : `${result.summary.moved} tarjeta${result.summary.moved === 1 ? '' : 's'} movida${result.summary.moved === 1 ? '' : 's'} a ${getMoveTargetLabel(bulkTargetStatus)}.`,
-      })
-      if (result.blocked.length > 0) {
-        closeCardDetail()
-        setReviewBsaleChangeCardId(result.blocked[0].cardId)
-        setReviewBsaleChangeCardSnapshot(null)
+
+      const printData = await getPreparationPrintDataV2(
+        companyId,
+        movedCards.map(card => card.nv_bsale_id),
+      )
+      if (printData.error || !printData.data) {
+        throw new Error(printData.error || 'No se pudieron cargar los datos de impresión.')
       }
-      await loadBoard({ force: true })
-    } catch (error) {
-      setMoveNotice({
-        tone: 'error',
-        message: error instanceof Error ? error.message : 'No se pudieron mover las tarjetas seleccionadas.',
-      })
-      await loadBoard({ force: true })
+
+      const entries = movedCards.map(card => ({
+        card: toPreparationPdfCard(card),
+        items: printData.data?.itemsByNv[String(card.nv_bsale_id)] ?? [],
+        clientData: printData.data?.clientByNv[String(card.nv_bsale_id)] ?? null,
+      }))
+
+      const blob = generatePreparationOrdersPdf(entries)
+      openPreparationOrdersPdf(
+        blob,
+        printWindow,
+        movedCards.length === 1
+          ? `preparacion-nv-${movedCards[0].nv_folio}.pdf`
+          : `preparacion-${movedCards.length}-notas-venta.pdf`,
+      )
+
+      if (failures.length > 0) {
+        const message = failures
+          .map(failure => `NV #${failure.card.nv_folio}: ${failure.error}`)
+          .join(' · ')
+        setBulkPrintError(message)
+      } else if (mode === 'prepare') {
+        toast.success(
+          movedCards.length === 1
+            ? `NV #${movedCards[0].nv_folio} impresa y en preparación`
+            : `${movedCards.length} Notas de Venta impresas y en preparación`,
+        )
+      } else {
+        toast.success(
+          movedCards.length === 1
+            ? `NV #${movedCards[0].nv_folio} impresa sin cambiar estado`
+            : `${movedCards.length} Notas de Venta impresas sin cambiar estado`,
+        )
+      }
+    } catch (err) {
+      closePrintWindow(printWindow)
+      const baseMsg = err instanceof Error ? err.message : 'No se pudo generar el documento de preparación.'
+      const message = mode === 'prepare' && movedCardsCount > 0
+        ? `${movedCardsCount} NV pasaron a En preparación, pero falló la impresión (${baseMsg}). Puedes reimprimir desde cada tarjeta sin reiniciar la preparación.`
+        : baseMsg
+      setBulkPrintError(message)
+      toast.error(message)
     } finally {
-      bulkMovingRef.current = false
-      setBulkMoving(false)
+      bulkPrintingRef.current = false
+      setIsBulkPrinting(false)
+      if (mode === 'prepare' && movedCardsCount > 0) {
+        void loadBoard({ force: true })
+      }
     }
   }
 
@@ -2003,18 +2107,60 @@ export function SalesOrderPreparationV2Panel({
     return data
   }, [filteredCards, columnSorts])
 
+  const toggleColumnSelection = (columnId: string) => {
+    const visibleIds = getPreparationColumnSelectionIds(columnId, columnData[columnId]?.cards ?? [])
+    if (visibleIds.length === 0) return
+
+    const visibleIdSet = new Set(visibleIds)
+    const hasIncompatibleSelection = [...selectedCardIds].some(cardId => {
+      if (visibleIdSet.has(cardId)) return false
+      const selectedCard = cards.find(card => card.card_id === cardId)
+      return selectedCard?.status === 'PENDING_ROUTE_PREP' || selectedCard?.status === 'INVOICED_READY_FOR_ROUTE'
+    })
+    if (hasIncompatibleSelection) {
+      setBulkPrintError('Limpia la selección de la otra etapa antes de seleccionar todas estas tarjetas.')
+      return
+    }
+
+    const allSelected = visibleIds.every(cardId => selectedCardIds.has(cardId))
+    setSelectedCardIds(current => {
+      const next = new Set(current)
+      for (const cardId of visibleIds) {
+        if (allSelected) next.delete(cardId)
+        else next.add(cardId)
+      }
+      return next
+    })
+    setBulkPrintError(null)
+  }
+
+  const selectedPendingCards = useMemo(
+    () => (columnData['PENDING_ROUTE_PREP']?.cards ?? []).filter(card => selectedCardIds.has(card.card_id)),
+    [columnData, selectedCardIds],
+  )
+  const selectedRouteCards = useMemo(
+    () => (columnData['INVOICED_READY_FOR_ROUTE']?.cards ?? []).filter(card => selectedCardIds.has(card.card_id)),
+    [columnData, selectedCardIds],
+  )
+  const selectedCards = useMemo(
+    () => [...selectedPendingCards, ...selectedRouteCards],
+    [selectedPendingCards, selectedRouteCards],
+  )
   const selectedInvoicedCards = useMemo(
-    () => cards.filter(card => (
-      selectedCardIds.has(card.card_id)
-      && card.status === 'INVOICED_READY_FOR_ROUTE'
+    () => selectedRouteCards.filter(card => (
+      card.status === 'INVOICED_READY_FOR_ROUTE'
       && card.invoice_cancelled_by_credit_note !== true
       && Boolean(card.invoice_folio)
     )),
-    [cards, selectedCardIds],
+    [selectedRouteCards],
   )
+  const isMixedStageSelection = selectedPendingCards.length > 0 && selectedRouteCards.length > 0
+  const canPrepareOrders = selectedCards.length > 0 && selectedPendingCards.length === selectedCards.length
   const canPrepareRouteGuide = canInvoice
-    && selectedCardIds.size > 0
-    && selectedInvoicedCards.length === selectedCardIds.size
+    && selectedCards.length > 0
+    && selectedRouteCards.length === selectedCards.length
+    && selectedInvoicedCards.length === selectedRouteCards.length
+  const selectionSummary = useMemo(() => summarizePreparationSelection(selectedCards), [selectedCards])
   const boardSummary = useMemo(() => summarizePreparationBoard(filteredCards), [filteredCards])
   const profitabilitySummary = useMemo(
     () => aggregatePreparationProfitability(filteredCards, profitabilityByNv),
@@ -2401,62 +2547,78 @@ export function SalesOrderPreparationV2Panel({
         </div>
       )}
 
-      {selectedCardIds.size > 0 && (
-        <div className="flex flex-none flex-wrap items-center justify-between gap-2 border-b border-[#72383D]/20 bg-[#FBF6F3] px-3 py-2">
-          <div className="flex items-center gap-2 text-xs">
-            <span className="font-bold text-[#72383D]">
-              {selectedCardIds.size} NV seleccionada{selectedCardIds.size === 1 ? '' : 's'}
-            </span>
-            <button
-              type="button"
-              onClick={() => setSelectedCardIds(new Set())}
-              disabled={bulkMoving}
-              className="rounded px-2 py-1 text-[11px] font-semibold text-[#322D29]/60 hover:bg-black/5 hover:text-[#322D29] disabled:opacity-50"
-            >
-              Limpiar selección
-            </button>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {canPrepareRouteGuide && (
+      {selectionSummary.nvCount > 0 && (
+        <div className="flex-none border-b border-[#72383D]/20 bg-[#FBF6F3] px-4 py-2.5 transition-all">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+              <span className="font-bold text-[#72383D]">
+                {selectionSummary.nvCount} NV seleccionada{selectionSummary.nvCount === 1 ? '' : 's'}
+              </span>
+              {selectionSummary.amount > 0 && (
+                <span className="font-semibold text-[#322D29]/80">· {formatPreparationClp(selectionSummary.amount)}</span>
+              )}
+              <span className="text-[#322D29]/65">· {selectionSummary.units} unidades</span>
+              {selectionSummary.comunas.length > 0 && (
+                <span className="text-[#322D29]/65">· {selectionSummary.comunas.join(' / ')}</span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {canPrepareRouteGuide && (
+                <button
+                  type="button"
+                  onClick={() => void handlePrepareRouteGuide(selectedInvoicedCards)}
+                  disabled={preparingRouteGuide}
+                  aria-busy={preparingRouteGuide}
+                  title="Abrir Guías de Ruta con las facturas confirmadas seleccionadas"
+                  className="flex items-center gap-1.5 rounded-lg bg-[#72383D] px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#5F2F33] disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {preparingRouteGuide && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {preparingRouteGuide ? 'Preparando guía…' : `Preparar Guía de Ruta (${selectedInvoicedCards.length})`}
+                </button>
+              )}
+              {canPrepareOrders && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleBulkPrint('prepare')}
+                    disabled={isBulkPrinting || movingCardIds.size > 0}
+                    className="flex items-center gap-1.5 rounded-lg bg-[#72383D] px-3 py-1.5 text-xs font-bold uppercase tracking-wider text-white shadow-xs transition-colors hover:bg-[#612F34] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {isBulkPrinting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Printer className="h-3.5 w-3.5" />}
+                    {isBulkPrinting ? 'Procesando…' : `Imprimir y preparar (${selectionSummary.nvCount})`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleBulkPrint('print')}
+                    disabled={isBulkPrinting || movingCardIds.size > 0}
+                    className="flex items-center gap-1.5 rounded-lg border border-[#D1C7BD] bg-white px-3 py-1.5 text-xs font-semibold text-[#322D29]/80 shadow-xs transition-colors hover:bg-[#F5F0EA] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Printer className="h-3.5 w-3.5" />
+                    Imprimir sin mover
+                  </button>
+                </>
+              )}
               <button
                 type="button"
-                onClick={() => void handlePrepareRouteGuide(selectedInvoicedCards)}
-                disabled={bulkMoving || preparingRouteGuide}
-                aria-busy={preparingRouteGuide}
-                title="Abrir Guías de Ruta con las facturas confirmadas seleccionadas"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#72383D]/35 bg-white px-3 py-1.5 text-xs font-bold text-[#72383D] shadow-xs transition-colors hover:bg-[#F5EDE9] disabled:cursor-not-allowed disabled:opacity-50"
+                onClick={clearSelection}
+                disabled={isBulkPrinting || movingCardIds.size > 0}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-[#322D29]/60 hover:text-[#322D29] hover:bg-black/5 disabled:opacity-50 transition-colors"
               >
-                {preparingRouteGuide ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Route className="h-3.5 w-3.5" />}
-                {preparingRouteGuide ? 'Preparando guía…' : `Preparar Guía de Ruta (${selectedInvoicedCards.length})`}
+                <X className="w-3.5 h-3.5" /> Limpiar selección
               </button>
-            )}
-            <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#6B625C]">
-              Mover a:
-              <select
-                aria-label="Columna destino para selección masiva"
-                value={bulkTargetStatus}
-                onChange={event => setBulkTargetStatus(event.target.value as PreparationV2FlowStatus)}
-                disabled={bulkMoving}
-                className="rounded-md border border-[#D1C7BD] bg-white px-2 py-1 text-xs font-medium text-[#322D29] focus:border-[#72383D] focus:outline-none focus:ring-2 focus:ring-[#72383D]/20 disabled:opacity-50"
-              >
-                {PREPARATION_V2_FLOW_OPTIONS
-                  .filter(option => option.value !== 'INVOICED_READY_FOR_ROUTE')
-                  .map(option => (
-                    <option key={option.value} value={option.value}>{option.label}</option>
-                  ))}
-              </select>
-            </label>
-            <button
-              type="button"
-              onClick={() => void handleBulkMove()}
-              disabled={bulkMoving}
-              aria-busy={bulkMoving}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#72383D] px-3 py-1.5 text-xs font-bold uppercase tracking-wider text-white shadow-xs transition-colors hover:bg-[#612F34] disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {bulkMoving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              {bulkMoving ? 'Moviendo…' : `Mover seleccionadas (${selectedCardIds.size})`}
-            </button>
+            </div>
           </div>
+          {isMixedStageSelection && (
+            <p className="mt-2 rounded-md border border-amber-500/30 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800">
+              Selecciona únicamente pedidos pendientes o facturas en espera de Guía de Ruta; no se pueden operar etapas mezcladas.
+            </p>
+          )}
+          {bulkPrintError && (
+            <p className="mt-2 rounded-md border border-[#8A4B4B]/30 bg-[#8A4B4B]/10 px-2.5 py-1 text-xs font-medium text-[#8A4B4B]">
+              {bulkPrintError}
+            </p>
+          )}
         </div>
       )}
 
@@ -2513,7 +2675,7 @@ export function SalesOrderPreparationV2Panel({
                       onColumnSortChange={sort => setColumnSorts(current => ({ ...current, [column.id]: sort }))}
                       selectedCardIds={selectedCardIds}
                       onToggleSelected={handleToggleSelected}
-                      onToggleManySelected={handleToggleManySelected}
+                      onSelectAll={() => toggleColumnSelection(column.id)}
                       onOpenCard={openCardDetail}
                       onReviewBsaleChange={onReviewBsaleChange}
                       onMoveCard={handleMoveCard}
