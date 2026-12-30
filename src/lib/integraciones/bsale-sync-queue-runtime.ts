@@ -1086,7 +1086,7 @@ export function startBsaleSyncQueueServerSupervisor() {
       stopBsaleSyncQueueServerSupervisor()
       return
     }
-    void import('@/modules/cuentas-por-pagar/cxp-bsale-sync-service')
+    const scheduleCxp = import('@/modules/cuentas-por-pagar/cxp-bsale-sync-service')
       .then(({ maybeScheduleCxpThirdPartyDocumentsSync }) =>
         maybeScheduleCxpThirdPartyDocumentsSync(manager),
       )
@@ -1095,6 +1095,18 @@ export function startBsaleSyncQueueServerSupervisor() {
           console.error('[cxp-bsale-sync-scheduler] Error al evaluar programación periódica:', error)
         }
       })
+
+    const scheduleReplenishment = import('@/lib/integraciones/bsale-replenishment-scheduler')
+      .then(({ maybeScheduleReplenishmentBsaleSync }) =>
+        maybeScheduleReplenishmentBsaleSync(manager),
+      )
+      .catch(error => {
+        if (!isMissingMigrationError(error)) {
+          console.error('[bsale-replenishment-scheduler] Error al evaluar programación periódica:', error)
+        }
+      })
+
+    void Promise.allSettled([scheduleCxp, scheduleReplenishment])
       .finally(() => {
         void manager.drain().catch(error => {
           if (isMissingMigrationError(error)) {

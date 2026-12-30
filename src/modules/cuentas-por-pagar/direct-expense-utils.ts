@@ -16,6 +16,14 @@ export type DirectExpenseCategory =
   | 'INSUMOS_OFICINA'
   | 'IMPUESTOS_TASAS'
   | 'OTROS'
+  | 'REMUNERACIONES'
+  | 'IMPOSICIONES'
+  | 'F29_IMPUESTOS'
+  | 'COMISIONES_BANCARIAS'
+  | 'INTERESES_FINANCIEROS'
+  | 'RETIROS_SOCIOS'
+  | 'CAJA_CHICA'
+  | 'DEVOLUCIONES'
 
 export type DirectExpenseDocumentType =
   | 'SIN_DOCUMENTO'
@@ -37,6 +45,14 @@ export const DIRECT_EXPENSE_CATEGORY_OPTIONS: Array<{
   { value: 'INSUMOS_OFICINA', label: 'Insumos y gastos generales' },
   { value: 'IMPUESTOS_TASAS', label: 'Impuestos, patentes y tasas' },
   { value: 'OTROS', label: 'Otros gastos' },
+  { value: 'REMUNERACIONES', label: 'Remuneraciones' },
+  { value: 'IMPOSICIONES', label: 'Imposiciones' },
+  { value: 'F29_IMPUESTOS', label: 'F29 e impuestos' },
+  { value: 'COMISIONES_BANCARIAS', label: 'Comisiones bancarias' },
+  { value: 'INTERESES_FINANCIEROS', label: 'Intereses financieros' },
+  { value: 'RETIROS_SOCIOS', label: 'Retiros de socios' },
+  { value: 'CAJA_CHICA', label: 'Caja chica' },
+  { value: 'DEVOLUCIONES', label: 'Devoluciones' },
 ]
 
 export const DIRECT_EXPENSE_CATEGORY_LABELS: Record<string, string> =

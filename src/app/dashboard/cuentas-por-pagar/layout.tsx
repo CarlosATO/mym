@@ -2,6 +2,8 @@ import { redirect } from 'next/navigation'
 import { createClient } from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { AccessDenied } from '@/components/access-denied'
+import { canAccessBank } from '@/app/actions/cuentas-por-pagar/banco'
+import { CXP_BANK_ACCESS_PERMISSION } from '@/modules/cuentas-por-pagar/navigation'
 import { CuentasPorPagarLayoutClient } from './cuentas-por-pagar-layout-client'
 
 export default async function Layout({ children }: { children: React.ReactNode }) {
@@ -28,8 +30,13 @@ export default async function Layout({ children }: { children: React.ReactNode }
     ? { ...profile, roles: { name: (profile.roles as { name?: string } | null)?.name ?? '' } }
     : { nombre: '', apellido: '', email: '', roles: { name: '' } }
 
+  const bankAccess = await canAccessBank()
+  const navigationPermissions = bankAccess
+    ? [...permissionCodes, CXP_BANK_ACCESS_PERMISSION]
+    : permissionCodes
+
   return (
-    <CuentasPorPagarLayoutClient profile={profileWithRole} permissions={permissionCodes}>
+    <CuentasPorPagarLayoutClient profile={profileWithRole} permissions={navigationPermissions}>
       {children}
     </CuentasPorPagarLayoutClient>
   )

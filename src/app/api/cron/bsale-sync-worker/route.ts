@@ -26,7 +26,13 @@ export async function POST(request: Request) {
     const { maybeScheduleCxpThirdPartyDocumentsSync } = await import(
       '@/modules/cuentas-por-pagar/cxp-bsale-sync-service'
     )
-    await maybeScheduleCxpThirdPartyDocumentsSync(manager).catch(() => undefined)
+    const { maybeScheduleReplenishmentBsaleSync } = await import(
+      '@/lib/integraciones/bsale-replenishment-scheduler'
+    )
+    await Promise.allSettled([
+      maybeScheduleCxpThirdPartyDocumentsSync(manager),
+      maybeScheduleReplenishmentBsaleSync(manager),
+    ])
     const summary = await manager.drain()
     return NextResponse.json({ success: true, ...summary }, { status: 200 })
   } catch (error) {
