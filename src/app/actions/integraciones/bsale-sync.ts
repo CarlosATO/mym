@@ -7,6 +7,7 @@ import { syncBsaleClients } from '@/lib/integraciones/bsale-clients-sync'
 import { runCatalogAutoSyncStep } from '@/lib/integraciones/bsale-catalog-auto-sync'
 import { canRefreshClientMetricsSnapshot } from '@/lib/integraciones/client-metrics-refresh-policy'
 import { syncBsaleStockKardex } from '@/lib/integraciones/bsale-stock-kardex'
+import { syncBsalePriceLists } from '@/lib/integraciones/bsale-price-lists-sync'
 import { upsertBsaleDocument, upsertBsaleDocumentDetails } from '@/lib/integraciones/bsale-document-hydration'
 import { normalizeBsaleRelatedDetailId } from '@/lib/integraciones/bsale-invoice-sales-order-link'
 import { syncRecentDocumentCogs, type DocumentCogsSyncResult } from '@/lib/integraciones/bsale-document-cogs-sync'
@@ -960,40 +961,85 @@ async function hydrateOrphanClients(companyId: string, runId: string, requestedC
 }
 
 
-async function getVariantCost(bsaleVariantId: number, companyId: string): Promise<{
-  averageCost: number
-  totalCost: number
-  parsedHistory: any[]
-  raw: any
-} | null> {
-  try {
-    const { baseUrl, headers } = bsaleConfig(companyId)
-    const url = `${baseUrl}/variants/${bsaleVariantId}/costs.json`
-    const response = await fetch(url, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(10000),
-    })
+type VariantCostHistoryEntry = {
+  admissionDate: string | null
+  cost: number
+  quantity: number
+}
 
-    if (!response.ok) {
-      if (response.status === 404) return null
-      throw new Error(`HTTP ${response.status}`)
+type VariantCostFetchResult =
+  | {
+      status: 'ok'
+      cost: {
+        averageCost: number
+        totalCost: number
+        parsedHistory: VariantCostHistoryEntry[]
+        raw: Record<string, unknown>
+      }
     }
+  | { status: 'not_found' }
+  | { status: 'error'; message: string }
 
-    const data = await response.json()
-    return {
-      averageCost: Number(data.averageCost) || 0,
-      totalCost: Number(data.totalCost) || 0,
-      parsedHistory: (data.history || []).map((h: any) => ({
-        admissionDate: h.admissionDate ? new Date(h.admissionDate * 1000).toISOString() : null,
-        cost: Number(h.cost) || 0,
-        quantity: Number(h.quantity) || 0,
-      })),
-      raw: data,
+async function getVariantCost(bsaleVariantId: number, companyId: string): Promise<VariantCostFetchResult> {
+  const { baseUrl, headers } = bsaleConfig(companyId)
+  const url = `${baseUrl}/variants/${bsaleVariantId}/costs.json`
+  const maxAttempts = 3
+  let lastError = ''
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const response = await bsaleProtectedFetch(url, {
+        method: 'GET',
+        headers,
+        timeoutMs: 10000,
+      })
+
+      if (response.status === 404) return { status: 'not_found' }
+
+      if (!response.ok) {
+        const body = await response.text().catch(() => '')
+        lastError = `HTTP ${response.status}${body ? `: ${body.slice(0, 160)}` : ''}`
+        const transient = response.status === 429 || response.status >= 500
+        if (transient && attempt < maxAttempts - 1) {
+          const retryAfterSeconds = parseBsaleRetryAfterSeconds(response.headers.get('retry-after'), body, 1)
+          const waitMs = Math.min(30000, Math.max(250 * 2 ** attempt, retryAfterSeconds * 1000))
+          await new Promise(resolve => setTimeout(resolve, waitMs))
+          continue
+        }
+        return { status: 'error', message: lastError }
+      }
+
+      const data = await response.json() as {
+        averageCost?: unknown
+        totalCost?: unknown
+        history?: Array<{ admissionDate?: unknown; cost?: unknown; quantity?: unknown }>
+        [key: string]: unknown
+      }
+      return {
+        status: 'ok',
+        cost: {
+          averageCost: Number(data.averageCost) || 0,
+          totalCost: Number(data.totalCost) || 0,
+          parsedHistory: (data.history || []).map((h) => ({
+            admissionDate: h.admissionDate ? new Date(Number(h.admissionDate) * 1000).toISOString() : null,
+            cost: Number(h.cost) || 0,
+            quantity: Number(h.quantity) || 0,
+          })),
+          raw: data,
+        },
+      }
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error)
+      if (/BSALE_SYNC_LEASE/.test(lastError)) return { status: 'error', message: lastError }
+      if (attempt < maxAttempts - 1) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(5000, 250 * 2 ** attempt)))
+        continue
+      }
+      return { status: 'error', message: lastError }
     }
-  } catch {
-    return null
   }
+
+  return { status: 'error', message: lastError || 'Error desconocido consultando costo Bsale' }
 }
 
 async function syncCosts(companyId: string, runId: string): Promise<{
@@ -1001,17 +1047,18 @@ async function syncCosts(companyId: string, runId: string): Promise<{
   withCost: number
   zeroCost: number
   errors: number
+  errorMessages: string[]
 }> {
   const db = integrDb()
   let processed = 0
   let withCost = 0
   let zeroCost = 0
   let errors = 0
-  let errorDetails: string[] = []
+  const errorDetails: string[] = []
 
-  // Get all variant bsale_ids
-  // Fetch all variants paginated (REST API default limit is 1000)
-  let allVariants: any[] = []
+  // Solo variantes activas en Bsale (state = 0).
+  type ActiveVariantRow = { bsale_id: number | string; code: string | null }
+  let allVariants: ActiveVariantRow[] = []
   let from = 0
   const pageSize = 1000
 
@@ -1020,15 +1067,15 @@ async function syncCosts(companyId: string, runId: string): Promise<{
       .from('bsale_variants')
       .select('bsale_id, code')
       .eq('company_id', companyId)
+      .eq('state', 0)
       .not('bsale_id', 'is', null)
       .range(from, from + pageSize - 1)
 
     if (error) {
-      console.error('[syncCosts] Error fetching variants:', error.message)
-      break
+      throw new Error(`Error leyendo variantes activas para costos: ${error.message}`)
     }
     if (!page || page.length === 0) break
-    allVariants = allVariants.concat(page)
+    allVariants = allVariants.concat(page as ActiveVariantRow[])
     if (page.length < pageSize) break
     from += pageSize
   }
@@ -1036,28 +1083,33 @@ async function syncCosts(companyId: string, runId: string): Promise<{
   const variants = allVariants
 
   if (!variants || variants.length === 0) {
-    console.log('[syncCosts] No variants found to process')
-    return { processed: 0, withCost: 0, zeroCost: 0, errors: 0 }
+    console.log('[syncCosts] No active variants found to process')
+    return { processed: 0, withCost: 0, zeroCost: 0, errors: 0, errorMessages: [] }
   }
 
-  console.log(`[syncCosts] Processing ${variants.length} variants...`)
+  console.log(`[syncCosts] Processing ${variants.length} active variants...`)
   const CONCURRENCY = 5
 
-  // Process in batches with controlled concurrency
   for (let i = 0; i < variants.length; i += CONCURRENCY) {
     const batch = variants.slice(i, i + CONCURRENCY)
-    const promises = batch.map(async (v: any) => {
+    const promises = batch.map(async (v) => {
       const variantId = Number(v.bsale_id)
       if (!variantId) return
 
-      const cost = await getVariantCost(variantId, companyId)
+      const result = await getVariantCost(variantId, companyId)
       processed++
 
-      if (!cost) {
+      if (result.status === 'not_found') {
         zeroCost++
         return
       }
+      if (result.status === 'error') {
+        errors++
+        errorDetails.push(`variant ${variantId}: ${result.message}`)
+        return
+      }
 
+      const cost = result.cost
       const { error } = await db.from('bsale_variant_costs').upsert(
         {
           company_id: companyId,
@@ -1093,14 +1145,14 @@ async function syncCosts(companyId: string, runId: string): Promise<{
     }
   }
 
-  if (errorDetails.length > 0 && errorDetails.length <= 5) {
-    console.error('[syncCosts] Errors:', errorDetails.join('; '))
+  if (errorDetails.length > 0) {
+    console.error(`[syncCosts] Errors (${errorDetails.length}):`, errorDetails.slice(0, 5).join('; '))
   }
 
-  return { processed, withCost, zeroCost, errors }
+  return { processed, withCost, zeroCost, errors, errorMessages: errorDetails.slice(0, 20) }
 }
 
-export async function syncBsaleCosts(companyId: string): Promise<{
+export async function syncBsaleCosts(companyId: string, options?: { trigger?: string }): Promise<{
   success: boolean
   runId?: string
   counts?: Record<string, number>
@@ -1113,7 +1165,7 @@ export async function syncBsaleCosts(companyId: string): Promise<{
   let run: SyncRun | null = null
 
   try {
-    run = await createSyncRun(companyId)
+    run = await createSyncRun(companyId, options?.trigger ?? 'MANUAL')
     const runId = run.id
 
     console.log('[bsale-sync] Iniciando sync de costos...')
@@ -1127,14 +1179,25 @@ export async function syncBsaleCosts(companyId: string): Promise<{
       variant_costs_errors: result.errors,
     }
 
-    await finishSyncRun(runId, 'COMPLETED', {
-      costs: result.processed,
-      ...counts,
-    })
+    const errorMessage = result.errors > 0
+      ? `Costos con ${result.errors} error(es): ${result.errorMessages.slice(0, 3).join('; ')}`
+      : undefined
+    await finishSyncRun(
+      runId,
+      result.errors > 0 ? 'PARTIAL' : 'COMPLETED',
+      { costs: result.processed },
+      errorMessage,
+      counts,
+    )
 
-    return { success: true, runId, counts }
-  } catch (err: any) {
-    const errMsg = err.message || 'Error desconocido'
+    return {
+      success: result.errors === 0,
+      runId,
+      counts,
+      ...(errorMessage ? { error: errorMessage } : {}),
+    }
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : 'Error desconocido'
     console.error('[bsale-sync] Error en syncCosts:', errMsg)
 
     if (run?.id) {
@@ -1145,6 +1208,22 @@ export async function syncBsaleCosts(companyId: string): Promise<{
 
     return { success: false, error: errMsg }
   }
+}
+
+async function shouldRunDailyVariantCostSync(companyId: string): Promise<boolean> {
+  const { data, error } = await integrDb()
+    .from('bsale_variant_costs')
+    .select('synced_at')
+    .eq('company_id', companyId)
+    .order('synced_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  if (error) throw new Error(`Error leyendo último sync de costos: ${error.message}`)
+  const lastSyncedAt = (data as { synced_at?: string | null } | null)?.synced_at
+  if (!lastSyncedAt) return true
+  const ageMs = Date.now() - Date.parse(lastSyncedAt)
+  return !Number.isFinite(ageMs) || ageMs >= 24 * 60 * 60 * 1000
 }
 
 // ─── Sync Sales (Documents + Details) ─────────────────────────────
@@ -2799,6 +2878,8 @@ export async function runReplenishmentBsaleSync(
     // 6. Sync Stock
     let stockCount = 0;
     let kardexResult: Awaited<ReturnType<typeof syncBsaleStockKardex>> | null = null;
+    let priceListsResult: Awaited<ReturnType<typeof syncBsalePriceLists>> | null = null;
+    let variantCostsResult: Awaited<ReturnType<typeof syncBsaleCosts>> | null = null;
     if (finalStatus !== 'FAILED') {
       console.log('[runReplenishmentBsaleSync] Iniciando syncStock...');
       try {
@@ -2833,6 +2914,39 @@ export async function runReplenishmentBsaleSync(
       } catch (kardexErr: unknown) {
         finalStatus = 'PARTIAL'
         errorMessage += (errorMessage ? ' | ' : '') + 'Error en Kardex: ' + (kardexErr instanceof Error ? kardexErr.message : String(kardexErr))
+      }
+    }
+
+    // 6b. Listas de precios activas (state=0): cadencia horaria dentro del mismo lease.
+    if (finalStatus !== 'FAILED') {
+      try {
+        console.log('[runReplenishmentBsaleSync] Iniciando syncBsalePriceLists...')
+        priceListsResult = await syncBsalePriceLists({ companyId })
+        if (!priceListsResult.success) {
+          finalStatus = 'PARTIAL'
+          errorMessage += (errorMessage ? ' | ' : '') + `Listas de precios: ${priceListsResult.errorMessages.slice(0, 2).join('; ')}`
+        }
+        console.log(`[runReplenishmentBsaleSync] Listas de precios: lists=${priceListsResult.listsUpserted} details=${priceListsResult.detailsUpserted} removed=${priceListsResult.staleDetailsDeleted} errors=${priceListsResult.errors}`)
+      } catch (priceListsErr: unknown) {
+        finalStatus = 'PARTIAL'
+        errorMessage += (errorMessage ? ' | ' : '') + 'Listas de precios: ' + (priceListsErr instanceof Error ? priceListsErr.message : String(priceListsErr))
+      }
+    }
+
+    // 6c. Costo promedio Bsale: cadencia diaria (>= 24h desde el último synced_at).
+    if (finalStatus !== 'FAILED') {
+      try {
+        if (await shouldRunDailyVariantCostSync(companyId)) {
+          console.log('[runReplenishmentBsaleSync] Iniciando syncBsaleCosts (throttle 24h)...')
+          variantCostsResult = await syncBsaleCosts(companyId, { trigger: 'SCHEDULED' })
+          if (!variantCostsResult.success) {
+            finalStatus = 'PARTIAL'
+            errorMessage += (errorMessage ? ' | ' : '') + `Costos promedio: ${variantCostsResult.error || 'error'}`
+          }
+        }
+      } catch (variantCostsErr: unknown) {
+        finalStatus = 'PARTIAL'
+        errorMessage += (errorMessage ? ' | ' : '') + 'Costos promedio: ' + (variantCostsErr instanceof Error ? variantCostsErr.message : String(variantCostsErr))
       }
     }
 
@@ -2873,6 +2987,8 @@ export async function runReplenishmentBsaleSync(
       stocks: stockCount,
       document_cogs: documentCogsResult,
       credit_note_cogs: creditNoteCogsResult,
+      price_lists: priceListsResult,
+      variant_costs: variantCostsResult,
     };
 
     await finishSyncRun(runId, finalStatus, {

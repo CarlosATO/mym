@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import { useSearchParams } from 'next/navigation'
+import { useRouter, useSearchParams } from 'next/navigation'
 import { Clock, RefreshCw } from 'lucide-react'
 import type { Supplier } from '@/app/actions/adquisiciones/suppliers'
 import { useModuleSubItemSelectRegister } from '@/components/layout/module-shell-subnav-context'
@@ -29,8 +29,14 @@ import {
 } from '@/modules/proveedores/components/growth-panel'
 import { ContinuityPanel } from '@/modules/proveedores/components/continuity-panel'
 import { PurchasesStockPanel } from '@/modules/proveedores/components/purchases-stock-panel'
+import { UtilityPanel } from '@/modules/proveedores/components/utility-panel'
 
 const getServerCacheRevision = () => 0
+const LOCATION_SEARCH_EVENT = 'mym:location-search-change'
+
+function notifyLocationSearchChange() {
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(LOCATION_SEARCH_EVENT))
+}
 
 type CommercialIntelligenceTab = 'crecimiento-comercial' | 'compras-stock'
 
@@ -70,10 +76,20 @@ function parseRangeFromSearch(
 }
 
 export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScope = 'default' }: ProveedoresWorkspaceProps) {
+  const router = useRouter()
   const searchParams = useSearchParams()
+  const routerSearch = searchParams.toString()
   const [prefetcher] = useState(() => createGrowthPrefetchController())
   const cacheRevision = useSyncExternalStore(prefetcher.subscribe, prefetcher.getRevision, getServerCacheRevision)
-  const [locationSearch, setLocationSearch] = useState(() => searchParams.toString())
+  const [locationSearch, setLocationSearch] = useState(() => routerSearch)
+  const [lastRouterSearch, setLastRouterSearch] = useState(routerSearch)
+
+  // Si Next navega la misma ruta por fuera del workspace (Link, popstate, router.replace),
+  // adoptamos el query string del router sin pisar actualizaciones locales pendientes.
+  if (routerSearch !== lastRouterSearch) {
+    setLastRouterSearch(routerSearch)
+    if (routerSearch !== locationSearch) setLocationSearch(routerSearch)
+  }
   const registerSubItemSelect = useModuleSubItemSelectRegister()
   const today = useMemo(() => todayInSantiago(), [])
   const defaultRange = useMemo(() => getDefaultProviderRange(today), [today])
@@ -133,6 +149,9 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
     if (activeSection.id === 'inventario-quiebres') {
       return { view: 'inventario-quiebres', periodKey: rangeKey }
     }
+    if (activeSection.id === 'utilidad') {
+      return { view: 'utilidad', periodKey: 'current' }
+    }
     return null
   }, [isCommercialIntelligence, activeTab, activeSection.id, rangeKey, baseWindowKey])
 
@@ -162,6 +181,19 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
     ? `Actualizado ${new Date(lastUpdatedAt).toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' })}`
     : 'Sin actualizar'
 
+  const applyLocationSearch = useCallback((nextParams: URLSearchParams) => {
+    if (typeof window === 'undefined') return
+    const query = nextParams.toString()
+    const nextUrl = query ? `${window.location.pathname}?${query}` : window.location.pathname
+    prefetcher.cancelPending()
+    // URL inmediata para el workspace/breadcrumb y sincronización con el router de Next
+    // para que un Server Action o re-render posterior no restaure el query anterior.
+    window.history.replaceState(window.history.state, '', nextUrl)
+    notifyLocationSearchChange()
+    setLocationSearch(query)
+    router.replace(nextUrl, { scroll: false })
+  }, [prefetcher, router])
+
   const handleSubItemSelect = useCallback((selection: { href: string }) => {
     if (typeof window === 'undefined') return false
     const target = new URL(selection.href, window.location.origin)
@@ -176,15 +208,9 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
       const value = preservedValues[key]
       if (value && !target.searchParams.has(key)) target.searchParams.set(key, value)
     }
-    prefetcher.cancelPending()
-    window.history.replaceState(
-      window.history.state,
-      '',
-      `${target.pathname}${target.search}${target.hash}`,
-    )
-    setLocationSearch(target.search.replace(/^\?/, ''))
+    applyLocationSearch(target.searchParams)
     return true
-  }, [prefetcher, selectedSupplierId, activeRange.from, activeRange.to])
+  }, [applyLocationSearch, selectedSupplierId, activeRange.from, activeRange.to])
 
   useEffect(() => {
     if (!registerSubItemSelect) return
@@ -218,13 +244,12 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
       changed = true
     }
     if (changed) {
-      window.history.replaceState(
-        window.history.state,
-        '',
-        `${current.pathname}?${current.searchParams.toString()}${current.hash}`,
-      )
+      const nextUrl = `${current.pathname}?${current.searchParams.toString()}${current.hash}`
+      window.history.replaceState(window.history.state, '', nextUrl)
+      notifyLocationSearchChange()
+      router.replace(nextUrl, { scroll: false })
     }
-  }, [activeRange.from, activeRange.to])
+  }, [activeRange.from, activeRange.to, router])
 
   useEffect(() => () => {
     prefetcher.cancelPending()
@@ -253,13 +278,17 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
     if (typeof window === 'undefined') return
     const liveParams = new URLSearchParams(window.location.search)
     const stateParams = new URLSearchParams(locationSearch)
-    const merged = new URLSearchParams(stateParams)
-    // Preservar siempre la vista actual aunque la URL viva o el estado local se desfasen.
+    const merged = new URLSearchParams(liveParams)
+    // La vista visible manda sobre sección/tab; proveedor y fechas se conservan
+    // desde la URL viva y se completan con el estado local.
     for (const key of ['seccion', 'tab', 'proveedor', 'desde', 'hasta']) {
       const liveValue = liveParams.get(key)
       const stateValue = stateParams.get(key)
-      const value = liveValue ?? stateValue
+      const value = key === 'seccion' || key === 'tab'
+        ? (stateValue ?? liveValue)
+        : (liveValue ?? stateValue)
       if (value) merged.set(key, value)
+      else merged.delete(key)
     }
     Object.entries(updates).forEach(([key, value]) => {
       if (!value) {
@@ -268,13 +297,7 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
         merged.set(key, value)
       }
     })
-    const query = merged.toString()
-    window.history.replaceState(
-      window.history.state,
-      '',
-      query ? `${window.location.pathname}?${query}` : window.location.pathname,
-    )
-    setLocationSearch(query)
+    applyLocationSearch(merged)
   }
 
   function handleRefresh() {
@@ -328,8 +351,9 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
   const showComprasStock = isCommercialIntelligence && activeTab === 'compras-stock'
   const showZonedSales = activeSection.id === 'ventas-zonificadas'
   const showContinuity = activeSection.id === 'inventario-quiebres'
+  const showUtility = activeSection.id === 'utilidad'
   const showPendingSection =
-    !showDistribucion && !showComprasStock && !showZonedSales && !showContinuity
+    !showDistribucion && !showComprasStock && !showZonedSales && !showContinuity && !showUtility
 
   return (
     <div className="flex min-h-[calc(100vh-6.25rem)] w-full flex-col gap-3">
@@ -368,6 +392,7 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
               />
             </div>
 
+            {!showUtility && (
             <form
               className="flex flex-wrap items-center gap-1.5 text-[11px] text-theme-text"
               onSubmit={handleRangeSubmit}
@@ -439,6 +464,7 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
                 Aplicar
               </button>
             </form>
+            )}
 
             {showDistribucion && (
               <div className="flex shrink-0 items-center gap-1">
@@ -493,12 +519,12 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
           </div>
         </div>
 
-        {rangeError && (
+        {!showUtility && rangeError && (
           <p role="alert" className="text-[10.5px] font-medium text-red-600 dark:text-red-400">
             {rangeError}
           </p>
         )}
-        {activeRange.from < '2026-01-01' && (
+        {!showUtility && activeRange.from < '2026-01-01' && (
           <p className="text-[10.5px] leading-snug text-theme-text-muted">
             Cobertura: compras y quiebres están disponibles desde 2026-01-01. Las ventas pueden incluir registros anteriores dispersos.
           </p>
@@ -580,6 +606,24 @@ export function ProveedoresWorkspace({ initialSuppliers, canViewSales, cacheScop
             dateTo={activeRange.to}
             canViewSales={canViewSales}
             isVisible={showContinuity}
+            cacheScope={cacheScope}
+            prefetcher={prefetcher}
+            refreshNonce={refreshNonce}
+          />
+        </div>
+        <div
+          className={
+            showUtility
+              ? 'flex min-h-0 flex-1 flex-col gap-2'
+              : 'hidden'
+          }
+        >
+          <UtilityPanel
+            key={selectedSupplierId || 'no-supplier'}
+            supplierId={selectedSupplierId}
+            supplierName={selectedSupplier?.business_name ?? null}
+            canViewSales={canViewSales}
+            isVisible={showUtility}
             cacheScope={cacheScope}
             prefetcher={prefetcher}
             refreshNonce={refreshNonce}

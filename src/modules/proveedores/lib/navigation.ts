@@ -6,6 +6,7 @@ import {
   Package,
   Presentation,
   Sparkles,
+  TrendingUp,
   Truck,
   type LucideIcon,
 } from 'lucide-react'
@@ -21,6 +22,7 @@ export type ProveedorSectionId =
   | 'productos'
   | 'ventas-zonificadas'
   | 'inventario-quiebres'
+  | 'utilidad'
   | 'forecast-compras'
   | 'oportunidades-comerciales'
   | 'presentacion-ejecutiva'
@@ -72,6 +74,13 @@ export const PROVEEDORES_SECTIONS: ProveedorSectionMeta[] = [
     icon: AlertTriangle,
   },
   {
+    id: 'utilidad',
+    label: 'Utilidad',
+    group: 'analisis',
+    description: 'Margen neto por producto y simulador de precio y objetivo sobre costo vigente.',
+    icon: TrendingUp,
+  },
+  {
     id: 'forecast-compras',
     label: 'Forecast y planificación de compras',
     group: 'planificacion',
@@ -109,7 +118,10 @@ function isCommercialIntelligenceActive(pathname: string, searchParams: Pick<URL
 }
 
 function isComercialModuleSection(value: string | null) {
-  return isCommercialIntelligenceSection(value) || value === 'ventas-zonificadas' || value === 'inventario-quiebres'
+  return isCommercialIntelligenceSection(value) ||
+    value === 'ventas-zonificadas' ||
+    value === 'inventario-quiebres' ||
+    value === 'utilidad'
 }
 
 export const proveedoresNavigation: ModuleNavigation = {
@@ -179,6 +191,18 @@ export const proveedoresNavigation: ModuleNavigation = {
                 pathname === PROVEEDORES_BASE_PATH &&
                 searchParams.get('seccion') === 'inventario-quiebres',
             },
+            {
+              id: 'comercial-utilidad',
+              label: 'Utilidad',
+              target: {
+                pathname: PROVEEDORES_BASE_PATH,
+                query: { seccion: 'utilidad' },
+                preserveQuery: ['proveedor', 'desde', 'hasta'],
+              },
+              active: ({ pathname, searchParams }) =>
+                pathname === PROVEEDORES_BASE_PATH &&
+                searchParams.get('seccion') === 'utilidad',
+            },
           ],
         },
         {
@@ -210,12 +234,16 @@ export const getProveedoresBreadcrumb: BreadcrumbValue = ({ pathname, searchPara
   if (pathname === PROVEEDORES_CATALOGO_PATH || pathname.startsWith(`${PROVEEDORES_CATALOGO_PATH}/`)) {
     return ['Proveedores', 'Catálogo']
   }
-  const section = resolveProveedorSection(searchParams.get('seccion'))
+  const seccion = searchParams.get('seccion')?.trim()
+  if (seccion === 'utilidad') {
+    return ['Proveedores', 'Comercial', 'Utilidad']
+  }
+  const section = resolveProveedorSection(seccion)
   if (section.id === 'inteligencia-comercial' || section.id === 'oportunidades-comerciales') {
     const activeTab = searchParams.get('tab') === 'compras-stock' ? 'Compra y stock' : 'Distribución'
     return ['Proveedores', 'Comercial', activeTab]
   }
-  if (section.id === 'ventas-zonificadas' || section.id === 'inventario-quiebres') {
+  if (section.id === 'ventas-zonificadas' || section.id === 'inventario-quiebres' || section.id === 'utilidad') {
     return ['Proveedores', 'Comercial', section.label]
   }
   return ['Proveedores', section.label]

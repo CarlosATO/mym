@@ -47,6 +47,18 @@ const LEGACY_STORAGE_KEY = 'mym:wms-sidebar-collapsed'
 const PREFERENCE_EVENT = 'mym:sidebar-preference-change'
 const WIDE_VIEWPORT_QUERY = '(min-width: 1536px)'
 const MOBILE_VIEWPORT_QUERY = '(max-width: 767px)'
+const LOCATION_SEARCH_EVENT = 'mym:location-search-change'
+
+function subscribeWindowSearch(onStoreChange: () => void) {
+  if (typeof window === 'undefined') return () => undefined
+  const handleChange = () => onStoreChange()
+  window.addEventListener('popstate', handleChange)
+  window.addEventListener(LOCATION_SEARCH_EVENT, handleChange)
+  return () => {
+    window.removeEventListener('popstate', handleChange)
+    window.removeEventListener(LOCATION_SEARCH_EVENT, handleChange)
+  }
+}
 
 export function ModuleShell({
   children,
@@ -69,6 +81,18 @@ export function ModuleShell({
 }: ModuleShellProps) {
   const pathname = usePathname()
   const searchParams = useSearchParams()
+  const nextSearch = searchParams.toString()
+  const subscribedSearch = useSyncExternalStore(
+    subscribeWindowSearch,
+    () => window.location.search.replace(/^\?/, ''),
+    () => nextSearch,
+  )
+  // En cliente, cualquier re-render resuelve el breadcrumb contra la URL viva,
+  // incluso si useSearchParams() de Next aún conserva el valor anterior.
+  const effectiveSearch = typeof window === 'undefined'
+    ? subscribedSearch
+    : window.location.search.replace(/^\?/, '')
+  const effectiveSearchParams = useMemo(() => new URLSearchParams(effectiveSearch), [effectiveSearch])
   const [loadedActiveCompany, setLoadedActiveCompany] = useState<Company | null>(null)
   const collapsed = useSidebarCollapsedPreference(legacySidebarStorageKey)
   const [temporaryExpanded, setTemporaryExpanded] = useState(false)
@@ -141,7 +165,7 @@ export function ModuleShell({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [temporaryExpanded, mobileOpen, openSubPanelId])
 
-  const location: NavigationLocation = { pathname, searchParams }
+  const location: NavigationLocation = { pathname, searchParams: effectiveSearchParams }
   const resolvedBreadcrumb = typeof breadcrumb === 'function' ? breadcrumb(location) : breadcrumb
   const activeCompany = providedActiveCompany === undefined ? loadedActiveCompany : providedActiveCompany
   const openSubPanelItem = findVisibleSubPanelItem(navigation, openSubPanelId, permissions)
