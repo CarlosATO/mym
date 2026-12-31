@@ -1,4 +1,3 @@
-import { DIRECT_EXPENSE_CATEGORY_OPTIONS } from './direct-expense-utils'
 import {
   CXP_PAYMENT_METHOD_OPTIONS,
   type CxpPaymentMethod,
@@ -26,9 +25,7 @@ export const DIRECT_EXPENSE_ENTRY_STATUS_OPTIONS: Array<{
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const CIVIL_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
-const ALLOWED_CATEGORIES = new Set<string>(
-  DIRECT_EXPENSE_CATEGORY_OPTIONS.map(option => option.value),
-)
+const CATEGORY_CODE_RE = /^[A-Z0-9][A-Z0-9_]{0,79}$/
 const ALLOWED_PAYMENT_METHODS = new Set<string>(
   CXP_PAYMENT_METHOD_OPTIONS.map(option => option.value),
 )
@@ -113,7 +110,7 @@ export function normalizeDirectExpenseEntryStatus(
 
 export function validateDirectExpenseEntryDraft(
   draft: DirectExpenseEntryDraft,
-  options: { todaySantiago: string },
+  options: { todaySantiago: string; allowedCategories?: Iterable<string> },
 ): DirectExpenseEntryValidationResult {
   const status = normalizeDirectExpenseEntryStatus(draft.status)
   if (!status) {
@@ -134,8 +131,18 @@ export function validateDirectExpenseEntryDraft(
   const expenseCategory = String(draft.expenseCategory ?? '')
     .trim()
     .toUpperCase()
-  if (!ALLOWED_CATEGORIES.has(expenseCategory)) {
+  if (!CATEGORY_CODE_RE.test(expenseCategory)) {
     return { ok: false, error: 'Seleccione una categoría de gasto válida.' }
+  }
+  if (options.allowedCategories) {
+    const allowed = new Set(
+      Array.from(options.allowedCategories, category =>
+        String(category).trim().toUpperCase(),
+      ),
+    )
+    if (!allowed.has(expenseCategory)) {
+      return { ok: false, error: 'Seleccione una categoría de gasto válida.' }
+    }
   }
 
   const issueDate = String(draft.issueDate ?? '').trim()

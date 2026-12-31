@@ -7,23 +7,12 @@ import {
 } from './bsale-financial-balance-resolver'
 import type { InvoicePaymentsHistory } from './types'
 
-export type DirectExpenseCategory =
-  | 'ARRIENDO'
-  | 'SERVICIOS_BASICOS'
-  | 'TRANSPORTE_FLETE'
-  | 'MANTENCION'
-  | 'HONORARIOS'
-  | 'INSUMOS_OFICINA'
-  | 'IMPUESTOS_TASAS'
-  | 'OTROS'
-  | 'REMUNERACIONES'
-  | 'IMPOSICIONES'
-  | 'F29_IMPUESTOS'
-  | 'COMISIONES_BANCARIAS'
-  | 'INTERESES_FINANCIEROS'
-  | 'RETIROS_SOCIOS'
-  | 'CAJA_CHICA'
-  | 'DEVOLUCIONES'
+export type DirectExpenseCategory = string
+
+export interface DirectExpenseCategoryOption {
+  code: string
+  label: string
+}
 
 export type DirectExpenseDocumentType =
   | 'SIN_DOCUMENTO'
@@ -59,6 +48,12 @@ export const DIRECT_EXPENSE_CATEGORY_LABELS: Record<string, string> =
   Object.fromEntries(
     DIRECT_EXPENSE_CATEGORY_OPTIONS.map(opt => [opt.value, opt.label]),
   )
+
+export const DEFAULT_DIRECT_EXPENSE_CATEGORY_OPTIONS: DirectExpenseCategoryOption[] =
+  DIRECT_EXPENSE_CATEGORY_OPTIONS.map(option => ({
+    code: option.value,
+    label: option.label,
+  }))
 
 export const DIRECT_EXPENSE_DOCUMENT_TYPE_OPTIONS: Array<{
   value: DirectExpenseDocumentType

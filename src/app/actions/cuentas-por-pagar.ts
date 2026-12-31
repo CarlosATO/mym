@@ -16,6 +16,7 @@ import {
   applyDirectExpenseToCounts,
   buildDirectExpenseReconciliationItem,
   buildDirectExpenseRowFromInvoiceDetail,
+  type DirectExpenseCategoryOption,
   type DirectExpenseInvoiceDetailContract,
   type DirectExpenseInvoiceRow,
 } from '@/modules/cuentas-por-pagar/direct-expense-utils'
@@ -408,6 +409,110 @@ export async function getServiceSuppliers(): Promise<ServiceSupplierOption[]> {
   }))
 }
 
+export async function getDirectExpenseCategories(): Promise<
+  | { ok: true; categories: DirectExpenseCategoryOption[] }
+  | { ok: false; error: string }
+> {
+  try {
+    const db = await authorizedClient()
+    const { data, error } = await db.rpc('cxp_list_direct_expense_categories')
+    if (error) {
+      return {
+        ok: false,
+        error: extractSafeRpcError(
+          error,
+          'No se pudieron cargar las categorías de gasto.',
+        ),
+      }
+    }
+    const categories = (Array.isArray(data) ? data : [])
+      .map(row => {
+        const record = (row ?? {}) as { code?: unknown; label?: unknown }
+        const code = String(record.code ?? '').trim().toUpperCase()
+        const label = String(record.label ?? '').trim()
+        return code && label ? { code, label } : null
+      })
+      .filter((item): item is DirectExpenseCategoryOption => item !== null)
+    return { ok: true, categories }
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'No se pudieron cargar las categorías de gasto.',
+    }
+  }
+}
+
+export async function createDirectExpenseCategory(input: {
+  label: string
+}): Promise<
+  | {
+      ok: true
+      category: DirectExpenseCategoryOption
+      created: boolean
+    }
+  | { ok: false; error: string }
+> {
+  const label = String(input?.label ?? '').trim()
+  if (label.length < 2) {
+    return {
+      ok: false,
+      error: 'Ingrese un nombre de categoría de al menos 2 caracteres.',
+    }
+  }
+  if (label.length > 120) {
+    return {
+      ok: false,
+      error: 'El nombre de la categoría no puede superar los 120 caracteres.',
+    }
+  }
+
+  try {
+    const db = await authorizedClient()
+    const { data, error } = await db.rpc('cxp_create_direct_expense_category', {
+      p_label: label,
+    })
+    if (error || !data || typeof data !== 'object') {
+      return {
+        ok: false,
+        error: extractSafeRpcError(
+          error ?? {},
+          'No se pudo crear la categoría de gasto.',
+        ),
+      }
+    }
+    const payload = data as {
+      code?: unknown
+      label?: unknown
+      created?: unknown
+    }
+    const code = String(payload.code ?? '').trim().toUpperCase()
+    const resolvedLabel = String(payload.label ?? '').trim()
+    if (!code || !resolvedLabel) {
+      return {
+        ok: false,
+        error: 'No se pudo crear la categoría de gasto.',
+      }
+    }
+    revalidatePath('/dashboard/cuentas-por-pagar/ingreso-servicios')
+    return {
+      ok: true,
+      category: { code, label: resolvedLabel },
+      created: Boolean(payload.created),
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : 'No se pudo crear la categoría de gasto.',
+    }
+  }
+}
+
 export async function createQuickServiceSupplier(input: {
   rut: string
   businessName: string
@@ -651,6 +756,102 @@ export async function createDirectExpense(formData: FormData): Promise<
           : 'No se pudo registrar el gasto directo.',
     }
   }
+}
+
+export type CreateDirectExpenseSingleResult = Awaited<
+  ReturnType<typeof createDirectExpense>
+>
+
+export type CreateDirectExpensesBatchResult =
+  | {
+      ok: true
+      results: Array<{
+        operationId: string
+        result: CreateDirectExpenseSingleResult
+      }>
+    }
+  | { ok: false; error: string }
+
+export async function createDirectExpensesBatch(
+  formData: FormData,
+): Promise<CreateDirectExpensesBatchResult> {
+  const rawItems = formData.get('items')
+  if (typeof rawItems !== 'string' || !rawItems.trim()) {
+    return { ok: false, error: 'El lote de gastos está vacío o no es válido.' }
+  }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawItems)
+  } catch {
+    return { ok: false, error: 'El lote de gastos no tiene un formato válido.' }
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    return { ok: false, error: 'Debe incluir al menos un gasto en la canasta.' }
+  }
+  if (parsed.length > 100) {
+    return {
+      ok: false,
+      error: 'La canasta admite como máximo 100 gastos por envío.',
+    }
+  }
+
+  const results: Array<{
+    operationId: string
+    result: CreateDirectExpenseSingleResult
+  }> = []
+
+  for (const rawItem of parsed) {
+    const item =
+      rawItem && typeof rawItem === 'object'
+        ? (rawItem as Record<string, unknown>)
+        : {}
+    const operationId = String(item.operationId ?? '').trim()
+    if (!isUuid(operationId)) {
+      results.push({
+        operationId,
+        result: {
+          ok: false,
+          error: 'Identificador de operación idempotente inválido.',
+        },
+      })
+      continue
+    }
+
+    const itemFormData = new FormData()
+    itemFormData.set('operationId', operationId)
+
+    const setField = (key: string, value: unknown) => {
+      if (value === null || value === undefined) return
+      const text = String(value).trim()
+      if (!text) return
+      itemFormData.set(key, text)
+    }
+
+    setField('status', item.status)
+    setField('concept', item.concept)
+    setField('expenseCategory', item.expenseCategory)
+    setField('issueDate', item.issueDate)
+    setField('dueDate', item.dueDate)
+    setField('totalAmount', item.totalAmount)
+    setField('beneficiaryName', item.beneficiaryName)
+    setField('supplierId', item.supplierId)
+    setField('notes', item.notes)
+    itemFormData.set('confirmUnpaid', String(Boolean(item.confirmUnpaid)))
+    setField('paymentDate', item.paymentDate)
+    setField('originAccountId', item.originAccountId)
+    setField('paymentMethod', item.paymentMethod)
+
+    const attachmentEntry = formData.get(`attachment:${operationId}`)
+    if (attachmentEntry instanceof File && attachmentEntry.size > 0) {
+      itemFormData.set('attachment', attachmentEntry)
+    }
+
+    const result = await createDirectExpense(itemFormData)
+    results.push({ operationId, result })
+  }
+
+  return { ok: true, results }
 }
 
 export async function recognizeBsaleServiceInvoice(input: {
