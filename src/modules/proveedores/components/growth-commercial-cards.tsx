@@ -14,7 +14,7 @@ const shortMoney = (value: number) => {
   return `${amount !== 0 && Math.abs(amount) < 0.01 ? (amount < 0 ? "−" : "") + "<0,01" : millions.format(amount)} M`;
 };
 
-export function GrowthCommercialCards({ data, commune, status }: { data: GrowthTerritoryResult | null | undefined; commune?: string; status?: string | null }) {
+export function GrowthCommercialCards({ data, commune, rangeFrom, rangeTo, status }: { data: GrowthTerritoryResult | null | undefined; commune?: string; rangeFrom: string; rangeTo: string; status?: string | null }) {
   const [sort, setSort] = useState<"net" | "units">("net");
   const [search, setSearch] = useState("");
   const products = useMemo(() => {
@@ -36,7 +36,7 @@ export function GrowthCommercialCards({ data, commune, status }: { data: GrowthT
   return <div className="grid min-h-0 gap-2 lg:h-full lg:grid-rows-[3fr_2fr]">
     <section className="flex min-h-[300px] min-w-0 flex-col overflow-hidden rounded-lg border border-theme-border bg-theme-surface/75 p-3 lg:min-h-0">
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <div><h2 className="text-sm font-bold text-theme-text">Ranking de productos{commune ? ` · ${commune}` : ''}</h2><p className="text-[11px] text-theme-text-muted">Últimos 12 meses · venta neta sin IVA</p></div>
+        <div><h2 className="text-sm font-bold text-theme-text">Ranking de productos{commune ? ` · ${commune}` : ''}</h2><p className="text-[11px] text-theme-text-muted">{rangeFrom} — {rangeTo} · venta neta sin IVA</p></div>
         <div role="group" aria-label="Ordenar ranking" className="flex rounded-md border border-theme-border p-0.5">{([['net', 'Monto'], ['units', 'Cantidad']] as const).map(([key, label]) => <button key={key} type="button" aria-pressed={sort === key} onClick={() => setSort(key)} className={`rounded px-2 py-1 text-xs font-semibold ${sort === key ? 'bg-theme-accent text-white' : 'text-theme-text-muted'}`}>{label}</button>)}</div>
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -46,7 +46,7 @@ export function GrowthCommercialCards({ data, commune, status }: { data: GrowthT
       <div className="mt-2 min-h-0 flex-1 overflow-auto"><table className="w-full text-left text-[13px] leading-tight"><thead className="sticky top-0 z-10 bg-theme-surface text-xs text-theme-text-muted"><tr><th scope="col" className="px-1.5 py-2">SKU</th><th scope="col" className="px-1.5 py-2">Descripción</th><th scope="col" className="px-1.5 py-2 text-right">Cantidad</th><th scope="col" className="px-1.5 py-2 text-right">Venta neta</th></tr></thead><tbody className="divide-y divide-theme-border/60">{products.map(p => <tr key={p.sku}><td className="whitespace-nowrap px-1.5 py-2 font-medium text-theme-text">{p.sku}</td><td className="max-w-[220px] truncate px-1.5 py-2 text-theme-text" title={p.name}>{p.name}</td><td className="whitespace-nowrap px-1.5 py-2 text-right tabular-nums text-theme-text">{quantity.format(p.units)}</td><td className="whitespace-nowrap px-1.5 py-2 text-right font-bold tabular-nums text-theme-text">{money.format(p.net)}</td></tr>)}</tbody></table>{!products.length && <p className="py-4 text-center text-xs text-theme-text-muted" role="status">{!data ? (status || 'Sin información disponible.') : data.products.length ? 'Sin productos para esta búsqueda.' : 'Sin movimientos observados.'}</p>}</div>
       <p className="mt-1 text-[10px] text-theme-text-muted">Desplácese para ver el ranking completo. Unidades comerciales sujetas a conciliación de NC{data?.uncertainCreditNoteLines ? `: ${quantity.format(data.uncertainCreditNoteLines)} líneas sin referencia suficiente` : ''}.</p>
     </section>
-    <section className="flex min-h-[240px] min-w-0 flex-col rounded-lg border border-theme-border bg-theme-surface/75 p-3 lg:min-h-0"><h2 className="text-sm font-bold text-theme-text">Evolución de ventas netas{commune ? ` · ${commune}` : ''}</h2><p className="text-[11px] text-theme-text-muted">Últimos 12 meses · millones de CLP sin IVA · * mes parcial</p>
+    <section className="flex min-h-[240px] min-w-0 flex-col rounded-lg border border-theme-border bg-theme-surface/75 p-3 lg:min-h-0"><h2 className="text-sm font-bold text-theme-text">Evolución de ventas netas{commune ? ` · ${commune}` : ''}</h2><p className="text-[11px] text-theme-text-muted">{rangeFrom} — {rangeTo} · millones de CLP sin IVA · * mes parcial</p>
       {data ? <><div className="min-h-[110px] min-w-0 flex-1 overflow-x-auto"><svg viewBox="0 0 1020 180" preserveAspectRatio="none" className="h-full min-h-[110px] w-full min-w-[850px] text-theme-text-muted" role="img" aria-label="Ventas netas mensuales en millones de pesos; meses sin movimientos observados no se representan como cero">
         {[0, 0.5, 1].map(t => <g key={t}><line x1="80" x2="980" y1={40 + t * 106} y2={40 + t * 106} stroke="currentColor" opacity="0.25" strokeDasharray="3 3"/><text x="72" y={44 + t * 106} textAnchor="end" fill="currentColor" fontSize="12">{shortMoney(high - t * range)}</text></g>)}
         {months.map((m, i) => m.net !== null && i > 0 && months[i - 1].net !== null ? <line key={`line-${m.month}`} x1={x(i - 1)} y1={y(months[i - 1].net!)} x2={x(i)} y2={y(m.net)} stroke="#249bd0" strokeWidth="2.5" /> : null)}

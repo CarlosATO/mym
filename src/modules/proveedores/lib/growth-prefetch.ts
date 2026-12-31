@@ -25,10 +25,6 @@ export function buildProviderPeriodRangeKey(from: string, to: string): string {
   return `${from}~${to}`;
 }
 
-export function buildProviderCutoffKey(cutoff: string): string {
-  return `cutoff:${cutoff}`;
-}
-
 export function buildProviderCacheKey(params: {
   cacheScope: string;
   supplierId: string;

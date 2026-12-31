@@ -21,6 +21,7 @@ type ContinuityPanelProps = {
   dateFrom: string
   dateTo: string
   canViewSales: boolean
+  isVisible?: boolean
   cacheScope: string
   prefetcher: GrowthPrefetchController
   refreshNonce?: number
@@ -35,15 +36,15 @@ export function ContinuityPanel({
   dateFrom,
   dateTo,
   canViewSales,
+  isVisible = true,
   cacheScope,
   prefetcher,
   refreshNonce = 0,
 }: ContinuityPanelProps) {
-  const [state, setState] = useState<{ key: string; data: SupplierContinuityResult | null; error: string | null } | null>(null)
+  const [state, setState] = useState<{ key: string; supplierId: string; data: SupplierContinuityResult | null; error: string | null } | null>(null)
   const [selectedStatus, setSelectedStatus] = useState<SupplierContinuityStatus | null>(null)
   const requestSeq = useRef(0)
   const key = canViewSales && supplierId ? `${supplierId}|${dateFrom}|${dateTo}` : ''
-  const loading = Boolean(key && state?.key !== key)
   const periodKey = buildProviderPeriodRangeKey(dateFrom, dateTo)
   const overviewCacheKey = key
     ? buildProviderCacheKey({
@@ -63,9 +64,24 @@ export function ContinuityPanel({
         subkey: 'supplier-continuity',
       })
     : ''
+  const cachedContinuity = continuityCacheKey
+    ? prefetcher.getCached<SupplierContinuityResult>(continuityCacheKey)
+    : undefined
+  const currentData = state?.key === key ? state.data : cachedContinuity ?? null
+  const previousData =
+    state?.supplierId === supplierId ? state.data : null
+  const data = currentData ?? previousData
+  const loading = Boolean(
+    key &&
+      isVisible &&
+      !data &&
+      state?.key !== key &&
+      cachedContinuity === undefined,
+  )
+  const error = state?.key === key ? state.error : null
 
   useEffect(() => {
-    if (!key || !overviewCacheKey || !continuityCacheKey) return
+    if (!key || !overviewCacheKey || !continuityCacheKey || !isVisible) return
     const sequence = ++requestSeq.current
     let cancelled = false
 
@@ -96,13 +112,14 @@ export function ContinuityPanel({
           )
           .then(({ value: continuityData }) => {
             if (cancelled || sequence !== requestSeq.current) return
-            setState({ key, data: continuityData, error: null })
+            setState({ key, supplierId, data: continuityData, error: null })
           })
       })
       .catch((error: unknown) => {
         if (!cancelled && sequence === requestSeq.current) {
           setState({
             key,
+            supplierId,
             data: null,
             error: error instanceof Error ? error.message : 'No se pudo consultar la continuidad de abastecimiento.',
           })
@@ -110,7 +127,7 @@ export function ContinuityPanel({
       })
 
     return () => { cancelled = true }
-  }, [key, supplierId, dateFrom, dateTo, overviewCacheKey, continuityCacheKey, cacheScope, prefetcher, refreshNonce])
+  }, [key, supplierId, dateFrom, dateTo, isVisible, overviewCacheKey, continuityCacheKey, cacheScope, prefetcher, refreshNonce])
 
   if (!canViewSales) {
     return (
@@ -142,15 +159,14 @@ export function ContinuityPanel({
     )
   }
 
-  if (state?.error) {
+  if (error) {
     return (
       <section className="rounded-xl border border-red-500/30 bg-red-500/10 p-5 text-xs text-red-700 dark:text-red-300">
-        <div className="flex items-start gap-2.5"><AlertCircle className="mt-0.5 h-4 w-4 shrink-0" /><div><p className="font-semibold">No se pudo cargar Inventario y quiebres</p><p className="mt-1 opacity-90">{state.error}</p></div></div>
+        <div className="flex items-start gap-2.5"><AlertCircle className="mt-0.5 h-4 w-4 shrink-0" /><div><p className="font-semibold">No se pudo cargar Inventario y quiebres</p><p className="mt-1 opacity-90">{error}</p></div></div>
       </section>
     )
   }
 
-  const data = state?.key === key ? state.data : null
   if (!data) return null
 
   const total = data.commercializedSkus

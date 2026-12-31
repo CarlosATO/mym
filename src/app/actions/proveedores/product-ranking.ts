@@ -6,7 +6,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { createClient } from '@/lib/supabase/server'
 import { canViewHistoricalPurchases } from '@/modules/proveedores/lib/historical-purchases'
 import type { ProductRankingItem, ProductRankingResult } from '@/modules/proveedores/lib/product-ranking'
-import { buildLast12MonthWindows, diffDaysInclusive, validIsoDate, type StockBreakType } from '@/modules/proveedores/lib/purchases-sales-series'
+import { buildMonthWindows, diffDaysInclusive, validateProviderRange, type StockBreakType } from '@/modules/proveedores/lib/purchases-sales-series'
 import { normalizeRut } from '@/modules/proveedores/lib/territorial-sales'
 
 const canonicalRut = (value: unknown) =>
@@ -54,14 +54,21 @@ export type GetSupplierProductRankingResponse =
 
 export async function getSupplierProductRanking(params: {
   supplierId: string
-  cutoffDate: string
+  from: string
+  to: string
 }): Promise<GetSupplierProductRankingResponse> {
   const supplierId = params.supplierId?.trim()
-  const cutoffDate = params.cutoffDate?.trim()
+  const from = params.from?.trim() ?? ''
+  const to = params.to?.trim() ?? ''
+  const rangeValidation = validateProviderRange(from, to)
 
-  if (!supplierId || !validIsoDate(cutoffDate)) {
-    return { ok: false, error: 'Proveedor o fecha de corte inválidos.' }
+  if (!supplierId) {
+    return { ok: false, error: 'Proveedor inválido.' }
   }
+  if (!rangeValidation.ok) {
+    return { ok: false, error: rangeValidation.error }
+  }
+  const cutoffDate = to
 
   const supabase = await createClient()
   const {
@@ -119,7 +126,7 @@ export async function getSupplierProductRanking(params: {
       )
     )
     const internalRutList = [...internalRuts].filter((value): value is string => Boolean(value))
-    const window12 = buildLast12MonthWindows(cutoffDate)
+    const rangeWindow = buildMonthWindows(from, to)
 
     // 1. Intentar RPC consolidada
     const { data: rpcRows, error: rpcError } = await admin
@@ -127,8 +134,8 @@ export async function getSupplierProductRanking(params: {
       .rpc('proveedores_product_ranking_v1', {
         p_company_id: companyId,
         p_supplier_id: supplierId,
-        p_from: window12.from,
-        p_to: window12.to,
+        p_from: rangeWindow.from,
+        p_to: rangeWindow.to,
         p_internal_ruts: internalRutList,
       })
 
@@ -160,8 +167,8 @@ export async function getSupplierProductRanking(params: {
         data: {
           supplierId,
           cutoffDate,
-          from: window12.from,
-          to: window12.to,
+          from: rangeWindow.from,
+          to: rangeWindow.to,
           items,
         },
       }
@@ -175,8 +182,8 @@ export async function getSupplierProductRanking(params: {
     const items = await buildRankingFallback({
       companyId,
       supplierId,
-      from: window12.from,
-      to: window12.to,
+      from: rangeWindow.from,
+      to: rangeWindow.to,
       internalRuts: new Set(internalRutList),
     })
 
@@ -185,8 +192,8 @@ export async function getSupplierProductRanking(params: {
       data: {
         supplierId,
         cutoffDate,
-        from: window12.from,
-        to: window12.to,
+        from: rangeWindow.from,
+        to: rangeWindow.to,
         items,
       },
     }

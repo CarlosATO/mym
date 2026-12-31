@@ -1,10 +1,10 @@
 'use client'
 
-import { Fragment, useEffect, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState } from 'react'
 import { getStockoutPeriodDetail } from '@/app/actions/proveedores/stockout-period-detail'
 import {
   buildProviderCacheKey,
-  buildProviderCutoffKey,
+  buildProviderPeriodRangeKey,
   type GrowthPrefetchController,
 } from '@/modules/proveedores/lib/growth-prefetch'
 import type { StockoutBand } from '@/modules/proveedores/lib/purchases-sales-series'
@@ -21,8 +21,8 @@ function breakTypeLabel(types?: string[]) {
   return 'Comercial'
 }
 
-export function StockoutPeriodTable({ bands, supplierId, cutoffDate, sku, cacheScope, prefetcher, refreshNonce = 0 }: {
-  bands: StockoutBand[]; supplierId: string; cutoffDate: string; sku: string | null; cacheScope: string
+export function StockoutPeriodTable({ bands, supplierId, dateFrom, dateTo, sku, cacheScope, prefetcher, refreshNonce = 0 }: {
+  bands: StockoutBand[]; supplierId: string; dateFrom: string; dateTo: string; sku: string | null; cacheScope: string
   prefetcher: GrowthPrefetchController; refreshNonce?: number
 }) {
   const [expanded, setExpanded] = useState<string | null>(null)
@@ -34,12 +34,15 @@ export function StockoutPeriodTable({ bands, supplierId, cutoffDate, sku, cacheS
   const [sort, setSort] = useState<'sku' | 'description'>('sku')
   const [direction, setDirection] = useState<'asc' | 'desc'>('asc')
   const [state, setState] = useState<{ key: string; data: { items: StockoutPeriodDetail[]; total: number } | null; error: string | null } | null>(null)
-  const band = bands.find(item => `${item.startDate}|${item.endDate}` === expanded)
+  const band = useMemo(
+    () => bands.find(item => `${item.startDate}|${item.endDate}` === expanded),
+    [bands, expanded],
+  )
   const key = band
     ? buildProviderCacheKey({
         cacheScope,
         supplierId: supplierId || 'none',
-        periodKey: buildProviderCutoffKey(cutoffDate),
+        periodKey: buildProviderPeriodRangeKey(dateFrom, dateTo),
         view: 'compra-stock',
         subkey: `stockout-period:${generation}:${sku ?? 'ALL'}:${band.startDate}:${band.endDate}:${page}:${search}:${sort}:${direction}`,
       })
@@ -64,7 +67,7 @@ export function StockoutPeriodTable({ bands, supplierId, cutoffDate, sku, cacheS
     if (!band || !key) return
     let cancelled = false
     void prefetcher.fetchWithReuse(key, async () => {
-      const response = await getStockoutPeriodDetail({ supplierId, cutoffDate, from: band.startDate, to: band.endDate, sku: sku ?? undefined, page, search, sort, direction })
+      const response = await getStockoutPeriodDetail({ supplierId, from: band.startDate, to: band.endDate, sku: sku ?? undefined, page, search, sort, direction })
       if (!response.ok) throw new Error(response.error)
       return response.data
     }).then(({ value }) => {
@@ -73,7 +76,7 @@ export function StockoutPeriodTable({ bands, supplierId, cutoffDate, sku, cacheS
       if (!cancelled) setState({ key, data: null, error: error instanceof Error ? error.message : 'No se pudo cargar el detalle.' })
     })
     return () => { cancelled = true }
-  }, [key, attempt, prefetcher, supplierId, cutoffDate, sku, band?.startDate, band?.endDate, page, search, sort, direction, refreshNonce])
+  }, [key, attempt, prefetcher, supplierId, dateFrom, dateTo, sku, band, page, search, sort, direction, refreshNonce])
 
   const detail = state?.key === key ? state : null
   return (

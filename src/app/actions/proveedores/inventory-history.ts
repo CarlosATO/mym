@@ -5,19 +5,29 @@ import { adqQuery } from '@/app/actions/comercial/analysis/utils'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { createClient } from '@/lib/supabase/server'
 import { canViewHistoricalPurchases } from '@/modules/proveedores/lib/historical-purchases'
-import { buildLast12MonthWindows, validIsoDate } from '@/modules/proveedores/lib/purchases-sales-series'
+import {
+  getInventoryDailyRange,
+  validateProviderRange,
+} from '@/modules/proveedores/lib/purchases-sales-series'
 import type { InventoryHistoryResult } from '@/modules/proveedores/lib/inventory-history'
 
 export async function getInventoryHistory(params: {
   supplierId: string
   sku: string
-  cutoffDate: string
+  from: string
+  to: string
 }): Promise<{ ok: true; data: InventoryHistoryResult } | { ok: false; error: string }> {
-  const { supplierId, sku, cutoffDate } = params
-  if (!supplierId?.trim() || !sku?.trim() || !validIsoDate(cutoffDate)) {
+  const { supplierId, sku } = params
+  const from = params.from?.trim() ?? ''
+  const to = params.to?.trim() ?? ''
+  const validation = validateProviderRange(from, to)
+  if (!supplierId?.trim() || !sku?.trim()) {
     return { ok: false, error: 'Parámetros de inventario inválidos.' }
   }
-  const { from } = buildLast12MonthWindows(cutoffDate)
+  if (!validation.ok) {
+    return { ok: false, error: validation.error }
+  }
+  const effectiveRange = getInventoryDailyRange(from, to)
   const supabase = await createClient()
   const { data: { user }, error: authError } = await supabase.auth.getUser()
   if (authError || !user) return { ok: false, error: 'Sesión no autenticada.' }
@@ -58,8 +68,8 @@ export async function getInventoryHistory(params: {
       p_company_id: companyId,
       p_office_id: 1,
       p_variant_id: Number(product.bsale_variant_id),
-      p_from: from,
-      p_to: cutoffDate,
+      p_from: effectiveRange.from,
+      p_to: effectiveRange.to,
     })
     if (error) throw error
     if (!data || typeof data !== 'object') throw new Error('Respuesta inválida')

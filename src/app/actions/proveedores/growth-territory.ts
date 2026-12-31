@@ -12,7 +12,7 @@ import {
   aggregateGrowthCommuneComparison,
   aggregateGrowthCommuneAnalysis,
   aggregateGrowthViews,
-  getGrowthWindows,
+  getGrowthWindowsForRange,
   validGrowthDate,
   type GrowthCommuneComparison,
   type GrowthCustomerDetail,
@@ -202,14 +202,18 @@ export async function getGrowthTerritory(params: {
     const internalRutList = [...internalRuts].filter((value): value is string =>
       Boolean(value),
     );
-    const windows = getGrowthWindows(dateTo);
+    const windows = getGrowthWindowsForRange(dateFrom, dateTo);
+    const comparisonRecentFrom =
+      windows.recent.from >= windows.secondSemester.from
+        ? windows.recent.from
+        : windows.secondSemester.from;
     if (params.totalComparison) {
       const { data: totalData, error: totalError } = await perf.measure(() =>
         admin.schema("public").rpc("proveedores_growth_total_comparison_v1", {
           p_company_id: companyId, p_supplier_id: supplierId,
           p_first_from: windows.firstSemester.from, p_first_to: windows.firstSemester.to,
           p_second_from: windows.secondSemester.from, p_second_to: windows.secondSemester.to,
-          p_recent_from: windows.recent.from, p_internal_ruts: internalRutList,
+          p_recent_from: comparisonRecentFrom, p_internal_ruts: internalRutList,
           ...(params.totalPage ? { p_period: params.totalPage.period, p_page: params.totalPage.page, p_search: params.totalPage.search, p_sort: params.totalPage.sort } : {}),
         }),
       );
@@ -244,7 +248,7 @@ export async function getGrowthTerritory(params: {
               p_first_from: windows.firstSemester.from,
               p_to: dateTo,
               p_second_from: windows.secondSemester.from,
-              p_recent_from: windows.recent.from,
+              p_recent_from: comparisonRecentFrom,
               p_customer_key: params.customerKey,
               p_internal_ruts: internalRutList,
             }),
@@ -270,7 +274,7 @@ export async function getGrowthTerritory(params: {
               p_first_to: windows.firstSemester.to,
               p_second_from: windows.secondSemester.from,
               p_second_to: windows.secondSemester.to,
-              p_recent_from: windows.recent.from,
+              p_recent_from: comparisonRecentFrom,
               p_commune_key: params.communeKey,
               p_internal_ruts: internalRutList,
             }),

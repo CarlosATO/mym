@@ -5,22 +5,27 @@ import { adqQuery } from '@/app/actions/comercial/analysis/utils'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { createClient } from '@/lib/supabase/server'
 import { canViewHistoricalPurchases } from '@/modules/proveedores/lib/historical-purchases'
-import { buildLast12MonthWindows, validIsoDate } from '@/modules/proveedores/lib/purchases-sales-series'
+import { validateProviderRange } from '@/modules/proveedores/lib/purchases-sales-series'
 import type { StockoutPeriodDetail } from '@/modules/proveedores/lib/stockout-period-detail'
 
 export async function getStockoutPeriodDetail(params: {
-  supplierId: string; cutoffDate: string; from: string; to: string; sku?: string
+  supplierId: string; from: string; to: string; sku?: string
   page?: number; search?: string; sort?: 'sku' | 'description'; direction?: 'asc' | 'desc'
 }): Promise<{ ok: true; data: { items: StockoutPeriodDetail[]; total: number } } | { ok: false; error: string }> {
-  const { supplierId, cutoffDate, from, to } = params
+  const { supplierId } = params
+  const from = params.from?.trim() ?? ''
+  const to = params.to?.trim() ?? ''
   const page = params.page ?? 0
   const search = (params.search ?? '').trim()
-  if (!supplierId?.trim() || !validIsoDate(cutoffDate) || !validIsoDate(from) || !validIsoDate(to) ||
-      from > to || from < buildLast12MonthWindows(cutoffDate).from || to > cutoffDate ||
+  const rangeValidation = validateProviderRange(from, to)
+  if (!supplierId?.trim() || !rangeValidation.ok ||
       !Number.isSafeInteger(page) || page < 0 || page > 100000 || search.length > 100 ||
       (params.sort !== undefined && !['sku', 'description'].includes(params.sort)) ||
       (params.direction !== undefined && !['asc', 'desc'].includes(params.direction))) {
-    return { ok: false, error: 'Proveedor o período inválido.' }
+    return {
+      ok: false,
+      error: !rangeValidation.ok && supplierId?.trim() ? rangeValidation.error : 'Proveedor o período inválido.',
+    }
   }
   const supabase = await createClient()
   const { data: { user }, error: authError } = await supabase.auth.getUser()

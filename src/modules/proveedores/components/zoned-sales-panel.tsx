@@ -22,6 +22,7 @@ interface ZonedSalesPanelProps {
   dateFrom: string
   dateTo: string
   canViewSales: boolean
+  isVisible?: boolean
   cacheScope: string
   prefetcher: GrowthPrefetchController
   refreshNonce?: number
@@ -61,12 +62,14 @@ export function ZonedSalesPanel({
   dateFrom,
   dateTo,
   canViewSales,
+  isVisible = true,
   cacheScope,
   prefetcher,
   refreshNonce = 0,
 }: ZonedSalesPanelProps) {
   const [resultState, setResultState] = useState<{
     key: string
+    supplierId: string
     data: ZonedSupplierSalesResult | null
     error: string | null
   } | null>(null)
@@ -86,14 +89,23 @@ export function ZonedSalesPanel({
       })
     : null
   const cached = queryKey ? prefetcher.getCached<ZonedSupplierSalesResult>(queryKey) : undefined
-  const loading = Boolean(queryKey && resultState?.key !== queryKey && cached === undefined)
-  const data = queryKey
+  const currentData = queryKey
     ? (resultState?.key === queryKey ? resultState.data : null) ?? cached ?? null
     : null
+  const previousData =
+    resultState?.supplierId === supplierId ? resultState?.data ?? null : null
+  const data = queryKey ? currentData ?? previousData : null
+  const loading = Boolean(
+    queryKey &&
+      isVisible &&
+      !data &&
+      resultState?.key !== queryKey &&
+      cached === undefined,
+  )
   const error = queryKey && resultState?.key === queryKey ? resultState.error : null
 
   useEffect(() => {
-    if (!queryKey) return
+    if (!queryKey || !isVisible) return
     let cancelled = false
     const seq = ++requestSeq.current
 
@@ -109,12 +121,13 @@ export function ZonedSalesPanel({
       )
       .then(({ value }) => {
         if (cancelled || seq !== requestSeq.current) return
-        setResultState({ key: queryKey, data: value, error: null })
+        setResultState({ key: queryKey, supplierId, data: value, error: null })
       })
       .catch((err) => {
         if (cancelled || seq !== requestSeq.current) return
         setResultState({
           key: queryKey,
+          supplierId,
           data: null,
           error: err instanceof Error ? err.message : 'No se pudieron cargar las ventas zonificadas.',
         })
@@ -122,7 +135,7 @@ export function ZonedSalesPanel({
     return () => {
       cancelled = true
     }
-  }, [queryKey, supplierId, dateFrom, dateTo, prefetcher, refreshNonce])
+  }, [queryKey, supplierId, dateFrom, dateTo, isVisible, prefetcher, refreshNonce])
 
   function handleSort(nextKey: SortKey) {
     if (sortKey === nextKey) {

@@ -52,7 +52,7 @@ function monthTickLabel(isoDate: string) {
   return MONTH_SHORT[monthIdx] ?? isoDate.slice(5, 7)
 }
 
-export function InventoryHistoryChart({ sku, data }: { sku: string; data: InventoryHistoryResult }) {
+export function InventoryHistoryChart({ sku, data, rangeNote }: { sku: string; data: InventoryHistoryResult; rangeNote?: string }) {
   const [hovered, setHovered] = useState<number | null>(null)
   const rows = data.rows
   const max = useMemo(
@@ -90,6 +90,7 @@ export function InventoryHistoryChart({ sku, data }: { sku: string; data: Invent
           </div>
           <p className="truncate text-[10.5px] text-theme-text-muted">
             Casa Matriz · sin interpolaciones · trazo real de snapshots y eventos intradía
+            {rangeNote ? ` · ${rangeNote}` : ''}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] font-medium text-theme-text-muted">

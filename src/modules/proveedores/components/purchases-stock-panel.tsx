@@ -1,22 +1,36 @@
 'use client'
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getSupplierProductRanking } from '@/app/actions/proveedores/product-ranking'
 import { getPurchasesSalesSeries } from '@/app/actions/proveedores/purchases-sales-series'
 import { getInventoryHistory } from '@/app/actions/proveedores/inventory-history'
+import { todayInSantiago } from '@/lib/datetime'
 import { cn } from '@/lib/utils'
 import {
   buildProviderCacheKey,
-  buildProviderCutoffKey,
+  buildProviderPeriodRangeKey,
   selectAdaptiveTopProducts,
   type GrowthPrefetchController,
 } from '@/modules/proveedores/lib/growth-prefetch'
 import type { ProductRankingResult } from '@/modules/proveedores/lib/product-ranking'
-import type { InventoryHistoryResult } from '@/modules/proveedores/lib/inventory-history'
 import {
-  getPreviousMonthEndDate,
+  sliceInventoryHistory,
+  type InventoryHistoryResult,
+} from '@/modules/proveedores/lib/inventory-history'
+import {
+  buildMonthWindows,
+  buildQuarterWindows,
+  diffDaysBetween,
+  getDefaultProviderRange,
+  getInventoryDailyRange,
+  MAX_PROVIDER_RANGE_DIFF_DAYS,
+  resolveProviderBaseWindow,
+  slicePurchasesSalesSeries,
+  type MonthWindow,
   type MonthlyPurchasesSalesPoint,
+  type ProviderQuarterWindow,
   type PurchasesSalesSeriesResult,
+  type QuarterWindowId,
   type StockoutBand,
 } from '@/modules/proveedores/lib/purchases-sales-series'
 import { ProductRankingCard } from './product-ranking-card'
@@ -27,13 +41,46 @@ interface PurchasesStockPanelProps {
   supplierId: string
   supplierName: string | null
   supplierRut: string | null
-  cutoffDate: string
+  dateFrom: string
+  dateTo: string
   canViewSales: boolean
   isVisible?: boolean
   cacheScope?: string
   prefetcher: GrowthPrefetchController
   refreshNonce?: number
 }
+
+interface LoadedSeriesBase {
+  supplierId: string
+  sku: string | null
+  refreshNonce: number
+  loadedFrom: string
+  loadedTo: string
+  data: PurchasesSalesSeriesResult | null
+  error: string | null
+}
+
+interface LoadedInventoryBase {
+  supplierId: string
+  sku: string
+  refreshNonce: number
+  loadedFrom: string
+  loadedTo: string
+  data: InventoryHistoryResult | null
+  error: string | null
+}
+
+function unionRange(
+  a: { from: string; to: string },
+  b: { from: string; to: string },
+): { from: string; to: string } {
+  return {
+    from: a.from < b.from ? a.from : b.from,
+    to: a.to > b.to ? a.to : b.to,
+  }
+}
+
+
 
 const money = new Intl.NumberFormat('es-CL', {
   style: 'currency',
@@ -142,15 +189,9 @@ function dateToContinuousIndex(isoDate: string, months: MonthlyPurchasesSalesPoi
   return Math.max(0, Math.min(months.length - 1, idx + offset))
 }
 
-type QuarterWindowId = '12M' | 'T1' | 'T2' | 'T3' | 'T4'
+type WindowSelection = 'RANGE' | QuarterWindowId
 
-const QUARTER_OPTIONS: ReadonlyArray<{ id: QuarterWindowId; label: string; title: string; start: number; end: number }> = [
-  { id: '12M', label: '12M', title: 'Últimos 12 meses', start: 0, end: 12 },
-  { id: 'T1', label: 'T1', title: 'Primer trimestre de la ventana', start: 0, end: 3 },
-  { id: 'T2', label: 'T2', title: 'Segundo trimestre de la ventana', start: 3, end: 6 },
-  { id: 'T3', label: 'T3', title: 'Tercer trimestre de la ventana', start: 6, end: 9 },
-  { id: 'T4', label: 'T4', title: 'Cuarto trimestre de la ventana', start: 9, end: 12 },
-]
+const QUARTER_IDS: QuarterWindowId[] = ['T1', 'T2', 'T3', 'T4']
 
 function sumNullable(values: Array<number | null>): { total: number | null; count: number } {
   const valid = values.filter((v): v is number => v !== null)
@@ -172,22 +213,24 @@ export function PurchasesStockPanel({
   supplierId,
   supplierName,
   supplierRut,
-  cutoffDate,
+  dateFrom,
+  dateTo,
   canViewSales,
   isVisible = true,
   cacheScope = 'default',
   prefetcher,
   refreshNonce = 0,
 }: PurchasesStockPanelProps) {
-  const [seriesState, setSeriesState] = useState<{
-    key: string
-    data: PurchasesSalesSeriesResult | null
-    error: string | null
-  } | null>(null)
+  const today = useMemo(() => todayInSantiago(), [])
+  const defaultRange = useMemo(() => getDefaultProviderRange(today), [today])
+  const [seriesBase, setSeriesBase] = useState<LoadedSeriesBase | null>(null)
+  const [inventoryBase, setInventoryBase] = useState<LoadedInventoryBase | null>(null)
+  const seriesAttemptRef = useRef('')
+  const inventoryAttemptRef = useRef('')
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null)
   const [hoveredBandIndex, setHoveredBandIndex] = useState<number | null>(null)
   const [pinnedBandIndex, setPinnedBandIndex] = useState<number | null>(null)
-  const [selectedWindow, setSelectedWindow] = useState<QuarterWindowId>('12M')
+  const [selectedWindow, setSelectedWindow] = useState<WindowSelection>('RANGE')
   const [showProfit, setShowProfit] = useState(false)
   const [selectedSku, setSelectedSku] = useState<string | null>(null)
   const [rankingState, setRankingState] = useState<{
@@ -195,20 +238,87 @@ export function PurchasesStockPanel({
     data: ProductRankingResult | null
     error: string | null
   } | null>(null)
-  const [inventoryState, setInventoryState] = useState<{
-    key: string
-    data: InventoryHistoryResult | null
-    error: string | null
-  } | null>(null)
   const hoverSkuTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  const cutoffPeriodKey = buildProviderCutoffKey(cutoffDate)
-  const canBuildKeys = Boolean(canViewSales && supplierId && cutoffDate)
+  const rangePeriodKey = buildProviderPeriodRangeKey(dateFrom, dateTo)
+  const canBuildKeys = Boolean(canViewSales && supplierId && dateFrom && dateTo)
+  const baseWindow = useMemo(
+    () => canBuildKeys
+      ? resolveProviderBaseWindow({ from: dateFrom, to: dateTo }, defaultRange)
+      : { from: dateFrom, to: dateTo },
+    [canBuildKeys, defaultRange, dateFrom, dateTo],
+  )
+  const baseWindowKey = buildProviderPeriodRangeKey(baseWindow.from, baseWindow.to)
+  const quarterWindows = useMemo<ProviderQuarterWindow[]>(
+    () => canBuildKeys ? buildQuarterWindows(dateFrom, dateTo) : [],
+    [canBuildKeys, dateFrom, dateTo],
+  )
+  const allMonthWindows = useMemo<MonthWindow[]>(
+    () => canBuildKeys ? buildMonthWindows(dateFrom, dateTo).months : [],
+    [canBuildKeys, dateFrom, dateTo],
+  )
+
+  const seriesBaseMatchesContext = Boolean(
+    seriesBase &&
+      seriesBase.supplierId === supplierId &&
+      seriesBase.sku === selectedSku &&
+      seriesBase.refreshNonce === refreshNonce,
+  )
+  const seriesCovered = Boolean(
+    seriesBaseMatchesContext &&
+      seriesBase?.data &&
+      dateFrom >= seriesBase.loadedFrom &&
+      dateTo <= seriesBase.loadedTo,
+  )
+  const activeData = useMemo(() => {
+    if (!seriesBaseMatchesContext || !seriesBase?.data) return null
+    return seriesCovered
+      ? slicePurchasesSalesSeries(seriesBase.data, dateFrom, dateTo)
+      : seriesBase.data
+  }, [seriesBaseMatchesContext, seriesBase, seriesCovered, dateFrom, dateTo])
+  const activeError = seriesBaseMatchesContext ? seriesBase?.error ?? null : null
+  const isLoading = Boolean(canBuildKeys) && !activeData && !activeError
+  const isRefreshingSeries = Boolean(canBuildKeys) && Boolean(seriesBase?.data) && !seriesCovered
+
+  const inventoryEffectiveRange = useMemo(
+    () => getInventoryDailyRange(dateFrom, dateTo),
+    [dateFrom, dateTo],
+  )
+  const inventoryBaseMatchesContext = Boolean(
+    inventoryBase &&
+      inventoryBase.supplierId === supplierId &&
+      inventoryBase.sku === selectedSku &&
+      inventoryBase.refreshNonce === refreshNonce,
+  )
+  const inventoryCovered = Boolean(
+    inventoryBaseMatchesContext &&
+      inventoryBase?.data &&
+      inventoryEffectiveRange.from >= inventoryBase.loadedFrom &&
+      inventoryEffectiveRange.to <= inventoryBase.loadedTo,
+  )
+  const activeInventoryData = useMemo(() => {
+    if (!inventoryBaseMatchesContext || !inventoryBase?.data) return null
+    return inventoryCovered
+      ? sliceInventoryHistory(
+          inventoryBase.data,
+          inventoryEffectiveRange.from,
+          inventoryEffectiveRange.to,
+        )
+      : inventoryBase.data
+  }, [
+    inventoryBaseMatchesContext,
+    inventoryBase,
+    inventoryCovered,
+    inventoryEffectiveRange.from,
+    inventoryEffectiveRange.to,
+  ])
+  const activeInventoryError = inventoryBaseMatchesContext ? inventoryBase?.error ?? null : null
+
   const requestKey = canBuildKeys
     ? buildProviderCacheKey({
         cacheScope,
         supplierId,
-        periodKey: cutoffPeriodKey,
+        periodKey: rangePeriodKey,
         view: 'compra-stock',
         subkey: `series:${selectedSku || 'ALL'}`,
       })
@@ -217,7 +327,7 @@ export function PurchasesStockPanel({
     ? buildProviderCacheKey({
         cacheScope,
         supplierId,
-        periodKey: cutoffPeriodKey,
+        periodKey: baseWindowKey,
         view: 'compra-stock',
         subkey: 'product-ranking',
       })
@@ -226,7 +336,7 @@ export function PurchasesStockPanel({
     ? buildProviderCacheKey({
         cacheScope,
         supplierId,
-        periodKey: cutoffPeriodKey,
+        periodKey: rangePeriodKey,
         view: 'compra-stock',
         subkey: `inventory-history:${selectedSku}`,
       })
@@ -240,56 +350,95 @@ export function PurchasesStockPanel({
   }
 
   useEffect(() => {
-    setSelectedSku(null)
-    clearSkuHoverTimer()
-  }, [supplierId, cutoffDate])
-
-  useEffect(() => {
-    setPinnedBandIndex(null)
-    setHoveredBandIndex(null)
-  }, [requestKey])
-
-  useEffect(() => {
-    if (!requestKey || !isVisible) return
-    let cancelled = false
-
-    const fetchSeries = async (targetCutoff: string, targetSku: string | null) => {
-      const response = await getPurchasesSalesSeries({
-        supplierId,
-        cutoffDate: targetCutoff,
-        sku: targetSku ?? undefined,
-      })
-      if (!response.ok) {
-        throw new Error(response.error)
-      }
-      return response.data
+    let active = true
+    Promise.resolve().then(() => {
+      if (!active) return
+      setSelectedSku(null)
+      setSelectedWindow('RANGE')
+      setHoveredIndex(null)
+      setHoveredBandIndex(null)
+      setPinnedBandIndex(null)
+      clearSkuHoverTimer()
+    })
+    return () => {
+      active = false
     }
+  }, [supplierId])
+
+  useEffect(() => {
+    let active = true
+    Promise.resolve().then(() => {
+      if (!active) return
+      setSelectedWindow('RANGE')
+      setHoveredIndex(null)
+      setPinnedBandIndex(null)
+      setHoveredBandIndex(null)
+    })
+    return () => {
+      active = false
+    }
+  }, [dateFrom, dateTo, requestKey])
+
+  // Ventana base por proveedor/SKU: carga 12M+ y luego los subrangos se derivan en memoria.
+  useEffect(() => {
+    if (!canBuildKeys || !isVisible) return
+    if (seriesCovered) return
+    const existingRange = seriesBaseMatchesContext && seriesBase?.loadedFrom && seriesBase?.loadedTo
+      ? { from: seriesBase.loadedFrom, to: seriesBase.loadedTo }
+      : null
+    const mergedTarget = existingRange ? unionRange(existingRange, baseWindow) : baseWindow
+    const mergedDiff = diffDaysBetween(mergedTarget.from, mergedTarget.to)
+    const targetRange = Number.isFinite(mergedDiff) && mergedDiff <= MAX_PROVIDER_RANGE_DIFF_DAYS
+      ? mergedTarget
+      : baseWindow
+    const { from: targetFrom, to: targetTo } = targetRange
+    const attemptKey = `${supplierId}|${selectedSku || 'ALL'}|${refreshNonce}|${targetFrom}|${targetTo}`
+    if (seriesAttemptRef.current === attemptKey) return
+    seriesAttemptRef.current = attemptKey
+    let cancelled = false
+    const baseCacheKey = buildProviderCacheKey({
+      cacheScope,
+      supplierId,
+      periodKey: buildProviderPeriodRangeKey(targetFrom, targetTo),
+      view: 'compra-stock',
+      subkey: `series-base:${selectedSku || 'ALL'}`,
+    })
 
     void prefetcher
-      .fetchWithReuse(requestKey, () => fetchSeries(cutoffDate, selectedSku), 'direct')
+      .fetchWithReuse(
+        baseCacheKey,
+        async () => {
+          const response = await getPurchasesSalesSeries({
+            supplierId,
+            from: targetFrom,
+            to: targetTo,
+            sku: selectedSku ?? undefined,
+          })
+          if (!response.ok) throw new Error(response.error)
+          return response.data
+        },
+        'direct',
+      )
       .then(({ value }) => {
         if (cancelled) return
-        setSeriesState({ key: requestKey, data: value, error: null })
-
-        // Precarga selectiva de bajo costo (concurrencia 1): cierre del mes calendario anterior
-        if (!selectedSku) {
-          const prevCutoff = getPreviousMonthEndDate(cutoffDate)
-          if (prevCutoff && prevCutoff !== cutoffDate) {
-            const prevKey = buildProviderCacheKey({
-              cacheScope,
-              supplierId,
-              periodKey: buildProviderCutoffKey(prevCutoff),
-              view: 'compra-stock',
-              subkey: 'series:ALL',
-            })
-            prefetcher.enqueuePrefetch(prevKey, 1, () => fetchSeries(prevCutoff, null))
-          }
-        }
+        setSeriesBase({
+          supplierId,
+          sku: selectedSku,
+          refreshNonce,
+          loadedFrom: targetFrom,
+          loadedTo: targetTo,
+          data: value,
+          error: null,
+        })
       })
       .catch((error: unknown) => {
         if (cancelled) return
-        setSeriesState({
-          key: requestKey,
+        setSeriesBase({
+          supplierId,
+          sku: selectedSku,
+          refreshNonce,
+          loadedFrom: targetFrom,
+          loadedTo: targetTo,
           data: null,
           error:
             error instanceof Error
@@ -297,41 +446,118 @@ export function PurchasesStockPanel({
               : 'No se pudo cargar la evolución de compras y ventas.',
         })
       })
-
     return () => {
       cancelled = true
     }
-  }, [requestKey, isVisible, supplierId, cutoffDate, selectedSku, cacheScope, prefetcher, refreshNonce])
+  }, [
+    canBuildKeys,
+    isVisible,
+    seriesCovered,
+    seriesBaseMatchesContext,
+    seriesBase?.loadedFrom,
+    seriesBase?.loadedTo,
+    supplierId,
+    selectedSku,
+    refreshNonce,
+    baseWindow,
+    cacheScope,
+    prefetcher,
+  ])
 
+  // Histórico diario por SKU: ventana base local y filtrado por fecha en memoria.
   useEffect(() => {
-    if (!inventoryKey || !isVisible || !selectedSku) return
+    if (!canBuildKeys || !isVisible || !selectedSku) return
+    if (inventoryCovered) return
+    const targetRange = inventoryBaseMatchesContext
+      ? inventoryEffectiveRange
+      : getInventoryDailyRange(baseWindow.from, baseWindow.to)
+    const attemptKey = `${supplierId}|${selectedSku}|${refreshNonce}|${targetRange.from}|${targetRange.to}`
+    if (inventoryAttemptRef.current === attemptKey) return
+    inventoryAttemptRef.current = attemptKey
     let cancelled = false
-    void prefetcher.fetchWithReuse(inventoryKey, async () => {
-      const response = await getInventoryHistory({ supplierId, sku: selectedSku, cutoffDate })
-      if (!response.ok) throw new Error(response.error)
-      return response.data
-    }, 'direct').then(({ value }) => {
-      if (!cancelled) setInventoryState({ key: inventoryKey, data: value, error: null })
-    }).catch((error: unknown) => {
-      if (!cancelled) setInventoryState({
-        key: inventoryKey,
-        data: null,
-        error: error instanceof Error ? error.message : 'No se pudo cargar el histórico de inventario.',
-      })
+    const baseKey = buildProviderCacheKey({
+      cacheScope,
+      supplierId,
+      periodKey: buildProviderPeriodRangeKey(targetRange.from, targetRange.to),
+      view: 'compra-stock',
+      subkey: `inventory-base:${selectedSku}`,
     })
-    return () => { cancelled = true }
-  }, [inventoryKey, isVisible, selectedSku, supplierId, cutoffDate, prefetcher, refreshNonce])
 
-  // Carga consolidada única del ranking de productos solo cuando la pestaña está visible.
+    void prefetcher
+      .fetchWithReuse(
+        baseKey,
+        async () => {
+          const response = await getInventoryHistory({
+            supplierId,
+            sku: selectedSku,
+            from: targetRange.from,
+            to: targetRange.to,
+          })
+          if (!response.ok) throw new Error(response.error)
+          return response.data
+        },
+        'direct',
+      )
+      .then(({ value }) => {
+        if (cancelled) return
+        setInventoryBase({
+          supplierId,
+          sku: selectedSku,
+          refreshNonce,
+          loadedFrom: targetRange.from,
+          loadedTo: targetRange.to,
+          data: value,
+          error: null,
+        })
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return
+        setInventoryBase({
+          supplierId,
+          sku: selectedSku,
+          refreshNonce,
+          loadedFrom: targetRange.from,
+          loadedTo: targetRange.to,
+          data: null,
+          error:
+            error instanceof Error
+              ? error.message
+              : 'No se pudo cargar el histórico de inventario.',
+        })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [
+    canBuildKeys,
+    isVisible,
+    selectedSku,
+    inventoryCovered,
+    inventoryBaseMatchesContext,
+    inventoryBase?.loadedFrom,
+    inventoryBase?.loadedTo,
+    supplierId,
+    refreshNonce,
+    inventoryEffectiveRange,
+    baseWindow,
+    cacheScope,
+    prefetcher,
+  ])
+
+  // Carga consolidada única del ranking para la ventana base del proveedor.
   useEffect(() => {
-    if (!rankingKey || !isVisible) return
+    if (!rankingKey || !isVisible || !canBuildKeys) return
     let cancelled = false
 
     void prefetcher
       .fetchWithReuse(
         rankingKey,
         async () => {
-          const res = await getSupplierProductRanking({ supplierId, cutoffDate })
+          const res = await getSupplierProductRanking({
+            supplierId,
+            from: baseWindow.from,
+            to: baseWindow.to,
+          })
           if (!res.ok) throw new Error(res.error)
           return res.data
         },
@@ -340,31 +566,35 @@ export function PurchasesStockPanel({
       .then(({ value }) => {
         if (cancelled) return
         setRankingState({ key: rankingKey, data: value, error: null })
-        // Precarga selectiva adaptativa (hasta 3 SKU con mayor participación en ventas, tope 70%, concurrencia 1)
         const topSkus = selectAdaptiveTopProducts(
           value.items,
           prefetcher.getDynamicCommuneLimit()
         )
         if (canBuildKeys) {
+          const inventoryBaseWindow = getInventoryDailyRange(baseWindow.from, baseWindow.to)
           topSkus.forEach((item, index) => {
             const topSkuKey = buildProviderCacheKey({
               cacheScope,
               supplierId,
-              periodKey: cutoffPeriodKey,
+              periodKey: baseWindowKey,
               view: 'compra-stock',
-              subkey: `series:${item.sku}`,
+              subkey: `series-base:${item.sku}`,
             })
             const topInvKey = buildProviderCacheKey({
               cacheScope,
               supplierId,
-              periodKey: cutoffPeriodKey,
+              periodKey: buildProviderPeriodRangeKey(
+                inventoryBaseWindow.from,
+                inventoryBaseWindow.to,
+              ),
               view: 'compra-stock',
-              subkey: `inventory-history:${item.sku}`,
+              subkey: `inventory-base:${item.sku}`,
             })
             prefetcher.enqueuePrefetch(topSkuKey, 3 + index * 2, async () => {
               const res = await getPurchasesSalesSeries({
                 supplierId,
-                cutoffDate,
+                from: baseWindow.from,
+                to: baseWindow.to,
                 sku: item.sku,
               })
               if (!res.ok) throw new Error(res.error)
@@ -374,7 +604,8 @@ export function PurchasesStockPanel({
               const res = await getInventoryHistory({
                 supplierId,
                 sku: item.sku,
-                cutoffDate,
+                from: inventoryBaseWindow.from,
+                to: inventoryBaseWindow.to,
               })
               if (!res.ok) throw new Error(res.error)
               return res.data
@@ -387,7 +618,10 @@ export function PurchasesStockPanel({
           setRankingState({
             key: rankingKey,
             data: null,
-            error: error instanceof Error ? error.message : 'No se pudo cargar el ranking de productos.',
+            error:
+              error instanceof Error
+                ? error.message
+                : 'No se pudo cargar el ranking de productos.',
           })
         }
       })
@@ -395,48 +629,63 @@ export function PurchasesStockPanel({
     return () => {
       cancelled = true
     }
-  }, [rankingKey, isVisible, supplierId, cutoffDate, cacheScope, cutoffPeriodKey, canBuildKeys, prefetcher, refreshNonce])
+  }, [
+    rankingKey,
+    isVisible,
+    canBuildKeys,
+    supplierId,
+    baseWindow.from,
+    baseWindow.to,
+    baseWindowKey,
+    cacheScope,
+    prefetcher,
+    refreshNonce,
+  ])
 
   function handleHoverSku(sku: string) {
     if (!canBuildKeys || sku === selectedSku) return
     clearSkuHoverTimer()
     hoverSkuTimerRef.current = setTimeout(() => {
+      const inventoryBaseWindow = getInventoryDailyRange(baseWindow.from, baseWindow.to)
       const skuKey = buildProviderCacheKey({
         cacheScope,
         supplierId,
-        periodKey: cutoffPeriodKey,
+        periodKey: baseWindowKey,
         view: 'compra-stock',
-        subkey: `series:${sku}`,
+        subkey: `series-base:${sku}`,
       })
       const invKey = buildProviderCacheKey({
         cacheScope,
         supplierId,
-        periodKey: cutoffPeriodKey,
+        periodKey: buildProviderPeriodRangeKey(
+          inventoryBaseWindow.from,
+          inventoryBaseWindow.to,
+        ),
         view: 'compra-stock',
-        subkey: `inventory-history:${sku}`,
+        subkey: `inventory-base:${sku}`,
       })
       prefetcher.enqueuePrefetch(skuKey, 2, async () => {
-        const res = await getPurchasesSalesSeries({ supplierId, cutoffDate, sku })
+        const res = await getPurchasesSalesSeries({
+          supplierId,
+          from: baseWindow.from,
+          to: baseWindow.to,
+          sku,
+        })
         if (!res.ok) throw new Error(res.error)
         return res.data
       })
       prefetcher.enqueuePrefetch(invKey, 2, async () => {
-        const res = await getInventoryHistory({ supplierId, sku, cutoffDate })
+        const res = await getInventoryHistory({
+          supplierId,
+          sku,
+          from: inventoryBaseWindow.from,
+          to: inventoryBaseWindow.to,
+        })
         if (!res.ok) throw new Error(res.error)
         return res.data
       })
     }, 120)
   }
-
-  const cachedSeries = requestKey ? prefetcher.getCached<PurchasesSalesSeriesResult>(requestKey) : undefined
-  const activeData = (seriesState?.key === requestKey ? seriesState.data : null) ?? cachedSeries ?? seriesState?.data ?? null
-  const activeError = seriesState?.key === requestKey ? seriesState.error : null
-  const isLoading = Boolean(requestKey) && !activeData && !activeError
-  const isRefreshingSeries = Boolean(requestKey) && seriesState?.key !== requestKey && !cachedSeries
-
-  const cachedInventory = inventoryKey ? prefetcher.getCached<InventoryHistoryResult>(inventoryKey) : undefined
-  const activeInventoryData = (inventoryState?.key === inventoryKey ? inventoryState.data : null) ?? cachedInventory ?? null
-  const activeInventoryError = inventoryState?.key === inventoryKey ? inventoryState.error : null
 
   const statusText = !canViewSales
     ? 'Se requieren permisos comerciales para consultar compras y ventas.'
@@ -446,22 +695,41 @@ export function PurchasesStockPanel({
         ? 'Cargando evolución de compras, ventas y quiebres…'
         : activeError
 
-  const allMonths = activeData?.months ?? []
-  const allStockoutBands = activeData?.stockoutBands ?? []
+  const allMonths = useMemo(() => activeData?.months ?? [], [activeData])
+  const allStockoutBands = useMemo(
+    () => activeData?.stockoutBands ?? [],
+    [activeData],
+  )
 
-  const activeWindowOption =
-    QUARTER_OPTIONS.find((opt) => opt.id === selectedWindow) ?? QUARTER_OPTIONS[0]
+  const selectedQuarter = useMemo(
+    () => selectedWindow === 'RANGE'
+      ? null
+      : quarterWindows.find((quarter) => quarter.id === selectedWindow) ?? null,
+    [quarterWindows, selectedWindow],
+  )
+  const selectedQuarterIndex = useMemo(
+    () => selectedWindow === 'RANGE'
+      ? -1
+      : quarterWindows.findIndex((quarter) => quarter.id === selectedWindow),
+    [quarterWindows, selectedWindow],
+  )
 
   const months = useMemo(() => {
-    if (allMonths.length === 0 || selectedWindow === '12M') return allMonths
-    return allMonths.slice(activeWindowOption.start, activeWindowOption.end)
-  }, [allMonths, selectedWindow, activeWindowOption])
+    if (allMonths.length === 0 || !selectedQuarter) return allMonths
+    return allMonths.filter(
+      (month) =>
+        month.monthKey >= selectedQuarter.monthFrom &&
+        month.monthKey <= selectedQuarter.monthTo,
+    )
+  }, [allMonths, selectedQuarter])
 
-  const visibleFrom = months[0]?.from ?? activeData?.from ?? ''
-  const visibleTo = months[months.length - 1]?.to ?? activeData?.to ?? cutoffDate
+  const visibleFrom =
+    months[0]?.from ?? selectedQuarter?.from ?? activeData?.from ?? dateFrom
+  const visibleTo =
+    months[months.length - 1]?.to ?? selectedQuarter?.to ?? activeData?.to ?? dateTo
 
   const stockoutBands = useMemo(() => {
-    if (!visibleFrom || !visibleTo || selectedWindow === '12M') return allStockoutBands
+    if (!visibleFrom || !visibleTo || selectedWindow === 'RANGE') return allStockoutBands
     return allStockoutBands
       .filter((b) => b.endDate >= visibleFrom && b.startDate <= visibleTo)
       .map((b) => {
@@ -471,12 +739,20 @@ export function PurchasesStockPanel({
         const [ey, em, ed] = endDate.split('-').map(Number)
         const durationDays = Math.max(
           1,
-          Math.round((Date.UTC(ey, em - 1, ed) - Date.UTC(sy, sm - 1, sd)) / 86_400_000) + 1
+          Math.round((Date.UTC(ey, em - 1, ed) - Date.UTC(sy, sm - 1, sd)) / 86_400_000) + 1,
         )
-        const quarterIndex = QUARTER_OPTIONS.findIndex((option) => option.id === selectedWindow) - 1
-        return { ...b, startDate, endDate, durationDays, affectedSkusCount: b.affectedSkusByQuarter?.[quarterIndex] ?? b.affectedSkusCount }
+        return {
+          ...b,
+          startDate,
+          endDate,
+          durationDays,
+          affectedSkusCount:
+            selectedQuarterIndex >= 0
+              ? b.affectedSkusByQuarter?.[selectedQuarterIndex] ?? b.affectedSkusCount
+              : b.affectedSkusCount,
+        }
       })
-  }, [allStockoutBands, visibleFrom, visibleTo, selectedWindow])
+  }, [allStockoutBands, visibleFrom, visibleTo, selectedWindow, selectedQuarterIndex])
 
   const stockoutSummary = useMemo(() => {
     let physical = 0
@@ -492,7 +768,7 @@ export function PurchasesStockPanel({
   }, [stockoutBands])
 
   const visibleTotals = useMemo(() => {
-    if (selectedWindow === '12M' && activeData) return activeData.totals
+    if (selectedWindow === 'RANGE' && activeData) return activeData.totals
     const p = sumNullable(months.map((m) => m.purchasesNet))
     const s = sumNullable(months.map((m) => m.salesNet))
     const u = sumNullable(months.map((m) => m.profitNet))
@@ -509,23 +785,63 @@ export function PurchasesStockPanel({
   }, [selectedWindow, activeData, months, stockoutBands])
 
   const quarterComparison = useMemo(() => {
-    if (selectedWindow === '12M' || allMonths.length < 12) return null
-    const qIndex = QUARTER_OPTIONS.findIndex((opt) => opt.id === selectedWindow)
-    if (qIndex <= 1) return null
-    const prevOpt = QUARTER_OPTIONS[qIndex - 1]
-    const prevMonths = allMonths.slice(prevOpt.start, prevOpt.end)
+    if (selectedWindow === 'RANGE') return null
+    if (selectedQuarterIndex <= 0) return null
+    const prevQuarter = quarterWindows[selectedQuarterIndex - 1]
+    if (!prevQuarter) return null
+    const prevMonths = allMonths.filter(
+      (month) =>
+        month.monthKey >= prevQuarter.monthFrom &&
+        month.monthKey <= prevQuarter.monthTo,
+    )
     const prevSales = sumNullable(prevMonths.map((m) => m.salesNet)).total
     const prevPurchases = sumNullable(prevMonths.map((m) => m.purchasesNet)).total
     const prevProfit = sumNullable(prevMonths.map((m) => m.profitNet)).total
     return {
-      prevLabel: prevOpt.label,
+      prevLabel: prevQuarter.id,
       salesDelta: formatPctDelta(visibleTotals.salesNet, prevSales),
       purchasesDelta: formatPctDelta(visibleTotals.purchasesNet, prevPurchases),
       profitDelta: formatPctDelta(visibleTotals.profitNet, prevProfit),
     }
-  }, [selectedWindow, allMonths, visibleTotals])
+  }, [selectedWindow, selectedQuarterIndex, quarterWindows, allMonths, visibleTotals])
 
-  const partialMonth = months.find((m) => m.isPartial) ?? null
+  const partialMonths = months.filter((m) => m.isPartial)
+  const partialMonth = partialMonths[partialMonths.length - 1] ?? null
+  const windowSuffix = selectedWindow === 'RANGE' ? '' : ` ${selectedWindow}`
+  const inventoryDailyRange = useMemo(
+    () => getInventoryDailyRange(dateFrom, dateTo),
+    [dateFrom, dateTo],
+  )
+  const inventoryRangeNote = inventoryDailyRange.truncated
+    ? `Stock diario limitado a los últimos 365 días del rango (${inventoryDailyRange.from} — ${inventoryDailyRange.to}).`
+    : undefined
+  const windowButtons = [
+    {
+      id: 'RANGE' as WindowSelection,
+      label: 'Rango',
+      title: `Rango completo (${dateFrom} — ${dateTo})`,
+      rangeText:
+        allMonthWindows.length >= 2
+          ? `${allMonthWindows[0].label}–${allMonthWindows[allMonthWindows.length - 1].label}`
+          : null,
+      disabled: allMonths.length === 0,
+    },
+    ...QUARTER_IDS.map((id) => {
+      const quarter = quarterWindows.find((item) => item.id === id)
+      return {
+        id: id as WindowSelection,
+        label: id,
+        title: quarter
+          ? `${id} (${quarter.from} — ${quarter.to})`
+          : `${id} sin meses en el rango`,
+        rangeText:
+          quarter && quarter.months.length >= 2
+            ? `${quarter.months[0].label}–${quarter.months[quarter.months.length - 1].label}`
+            : null,
+        disabled: allMonths.length === 0 || !quarter,
+      }
+    }),
+  ]
 
   const { minY, maxY, ticks } = useMemo(() => {
     const values: number[] = []
@@ -540,10 +856,13 @@ export function PurchasesStockPanel({
 
   const xInset = months.length <= 4 ? 32 : 0
   const usablePlotWidth = PLOT_WIDTH - xInset * 2
-  const xAt = (index: number) =>
-    months.length <= 1
-      ? PAD_LEFT + PLOT_WIDTH / 2
-      : PAD_LEFT + xInset + (index / (months.length - 1)) * usablePlotWidth
+  const xAt = useCallback(
+    (index: number) =>
+      months.length <= 1
+        ? PAD_LEFT + PLOT_WIDTH / 2
+        : PAD_LEFT + xInset + (index / (months.length - 1)) * usablePlotWidth,
+    [months.length, xInset, usablePlotWidth],
+  )
 
   const yAt = (value: number) => {
     const span = maxY - minY || 1
@@ -571,7 +890,7 @@ export function PurchasesStockPanel({
         width,
       }
     })
-  }, [stockoutBands, months])
+  }, [stockoutBands, months, xAt])
 
   const activeBandIndex = hoveredBandIndex ?? pinnedBandIndex
   const activeBand: (StockoutBand & { index: number; x: number; width: number }) | null =
@@ -606,7 +925,7 @@ export function PurchasesStockPanel({
           <div className="flex items-center gap-1.5">
             <span className="h-1.5 w-1.5 rounded-full bg-[#1d8cf8]" aria-hidden="true" />
             <p className="text-[9.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
-              Compras {selectedWindow}
+              Compras{windowSuffix}
             </p>
           </div>
           <div className="mt-0.5 flex items-baseline justify-between gap-1.5">
@@ -627,7 +946,7 @@ export function PurchasesStockPanel({
           <div className="flex items-center gap-1.5">
             <span className="h-1.5 w-1.5 rounded-full bg-[#10b981]" aria-hidden="true" />
             <p className="text-[9.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
-              Ventas {selectedWindow}
+              Ventas{windowSuffix}
             </p>
           </div>
           <div className="mt-0.5 flex items-baseline justify-between gap-1.5">
@@ -646,7 +965,7 @@ export function PurchasesStockPanel({
           <div className="flex items-center gap-1.5">
             <span className="h-1.5 w-1.5 rounded-full bg-[#f59e0b]" aria-hidden="true" />
             <p className="text-[9.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
-              Utilidad {selectedWindow}
+              Utilidad{windowSuffix}
             </p>
           </div>
           <div className="mt-0.5 flex items-baseline justify-between gap-1.5">
@@ -677,7 +996,7 @@ export function PurchasesStockPanel({
               {activeData
                 ? visibleTotals.stockoutEventsCount > 0
                   ? `${visibleTotals.stockoutEventsCount} período${visibleTotals.stockoutEventsCount === 1 ? '' : 's'}`
-                  : 'Sin quiebres (60d)'
+                  : 'Sin quiebres'
                 : '—'}
             </p>
             {activeData && visibleTotals.stockoutTotalDays > 0 && (
@@ -690,10 +1009,10 @@ export function PurchasesStockPanel({
 
         <div className="col-span-2 rounded-lg border border-theme-border bg-theme-surface/75 px-2.5 py-1.5 sm:col-span-1">
           <p className="text-[9.5px] font-semibold uppercase tracking-wide text-theme-text-muted">
-            Ventana ({selectedWindow})
+            Ventana{selectedWindow === 'RANGE' ? '' : ` (${selectedWindow})`}
           </p>
           <p className="mt-0.5 truncate text-[11px] font-semibold text-theme-text sm:text-xs">
-            {activeData ? `${visibleFrom} — ${visibleTo}` : `Corte ${cutoffDate}`}
+            {activeData ? `${visibleFrom} — ${visibleTo}` : `${dateFrom} — ${dateTo}`}
           </p>
           <p className="text-[9.5px] text-theme-text-muted">
             {partialMonth ? `* ${partialMonth.label} parcial al ${partialMonth.to}` : 'Meses completos'}
@@ -736,8 +1055,8 @@ export function PurchasesStockPanel({
               {selectedSku
                 ? `Detalle individual SKU ${selectedSku} · Ventas y quiebres reales (compras no disponibles por SKU)`
                 : supplierName
-                  ? `${supplierName}${supplierRut ? ` · RUT ${supplierRut}` : ''} · Consolidado empresa sin IVA`
-                  : 'Consolidado empresa sin IVA · Últimos 12 meses'}
+                  ? `${supplierName}${supplierRut ? ` · RUT ${supplierRut}` : ''} · Consolidado empresa sin IVA · ${dateFrom} — ${dateTo}`
+                  : `Consolidado empresa sin IVA · ${dateFrom} — ${dateTo}`}
             </p>
           </div>
 
@@ -748,22 +1067,17 @@ export function PurchasesStockPanel({
               aria-label="Seleccionar período trimestral"
               className="inline-flex items-center rounded-md border border-theme-border bg-theme-bg/60 p-0.5"
             >
-              {QUARTER_OPTIONS.map((opt) => {
-                const slice = allMonths.slice(opt.start, opt.end)
-                const rangeText =
-                  opt.id !== '12M' && slice.length >= 2
-                    ? `${slice[0].label}–${slice[slice.length - 1].label}`
-                    : null
-                const isActive = selectedWindow === opt.id
+              {windowButtons.map((option) => {
+                const isActive = selectedWindow === option.id
                 return (
                   <button
-                    key={opt.id}
+                    key={option.id}
                     type="button"
                     aria-pressed={isActive}
-                    title={rangeText ? `${opt.title} (${rangeText})` : opt.title}
-                    disabled={allMonths.length === 0}
+                    title={option.title}
+                    disabled={option.disabled}
                     onClick={() => {
-                      setSelectedWindow(opt.id)
+                      setSelectedWindow(option.id)
                       setHoveredIndex(null)
                       setHoveredBandIndex(null)
                       setPinnedBandIndex(null)
@@ -775,15 +1089,15 @@ export function PurchasesStockPanel({
                         : 'text-theme-text-muted hover:text-theme-text'
                     )}
                   >
-                    <span>{opt.label}</span>
-                    {rangeText && (
+                    <span>{option.label}</span>
+                    {option.rangeText && (
                       <span
                         className={cn(
                           'hidden text-[9px] font-normal md:inline',
                           isActive ? 'text-white/80' : 'text-theme-text-muted/75'
                         )}
                       >
-                        {rangeText}
+                        {option.rangeText}
                       </span>
                     )}
                   </button>
@@ -837,9 +1151,9 @@ export function PurchasesStockPanel({
             </div>
           ) : (
             <span>
-              {selectedWindow === '12M'
-                ? 'Vista general de los últimos 12 meses calendario'
-                : `Primer trimestre de la ventana (${visibleFrom} — ${visibleTo})`}
+              {selectedWindow === 'RANGE'
+                ? `Vista general del rango ${dateFrom} — ${dateTo}`
+                : `${selectedWindow} · ${visibleFrom} — ${visibleTo}`}
             </span>
           )}
           {partialMonth && (
@@ -1314,13 +1628,14 @@ export function PurchasesStockPanel({
             onSelectSku={(sku) => setSelectedSku(sku)}
             onHoverSku={handleHoverSku}
             onLeaveSku={clearSkuHoverTimer}
+            rangeLabel={`${baseWindow.from} — ${baseWindow.to}`}
           />
         </div>
 
         {/* Inferior izquierda: Stock histórico */}
         <div className="min-w-0">
           {selectedSku && activeInventoryData ? (
-            <InventoryHistoryChart sku={selectedSku} data={activeInventoryData} />
+            <InventoryHistoryChart sku={selectedSku} data={activeInventoryData} rangeNote={inventoryRangeNote} />
           ) : selectedSku && inventoryKey && !activeInventoryData && !activeInventoryError ? (
             <section className="flex h-full min-h-[160px] flex-col justify-center rounded-xl border border-theme-border bg-theme-surface/90 p-3 text-xs text-theme-text-muted">
               Cargando histórico de inventario para SKU {selectedSku}…
@@ -1349,7 +1664,7 @@ export function PurchasesStockPanel({
             <div className="min-w-0">
               <h2 className="text-sm font-bold tracking-tight text-theme-text">Períodos de quiebre</h2>
               <p className="truncate text-[10.5px] text-theme-text-muted">
-                {selectedSku ? `SKU ${selectedSku}` : 'Consolidado'} · {selectedWindow} · {visibleFrom} — {visibleTo}
+                {selectedSku ? `SKU ${selectedSku}` : 'Consolidado'} · {selectedWindow === 'RANGE' ? 'Rango' : selectedWindow} · {visibleFrom} — {visibleTo}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
@@ -1383,7 +1698,7 @@ export function PurchasesStockPanel({
           </div>
           <div className="mt-2 min-h-0 flex-1 overflow-auto rounded-lg border border-theme-border/60">
             {activeData && stockoutBands.length > 0 ? (
-              <StockoutPeriodTable key={`${requestKey}|${selectedWindow}`} bands={stockoutBands} supplierId={supplierId} cutoffDate={cutoffDate} sku={selectedSku} cacheScope={cacheScope} prefetcher={prefetcher} refreshNonce={refreshNonce} />
+              <StockoutPeriodTable key={`${requestKey}|${selectedWindow}`} bands={stockoutBands} supplierId={supplierId} dateFrom={dateFrom} dateTo={dateTo} sku={selectedSku} cacheScope={cacheScope} prefetcher={prefetcher} refreshNonce={refreshNonce} />
             ) : (
               <div className="flex h-full items-center justify-center px-3 text-center text-xs text-theme-text-muted">
                 {isLoading ? 'Cargando períodos…' : activeData ? 'No hay quiebres observados en la ventana seleccionada.' : 'Sin información disponible.'}

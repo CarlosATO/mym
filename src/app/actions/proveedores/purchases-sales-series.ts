@@ -6,11 +6,13 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { createClient } from '@/lib/supabase/server'
 import { canViewHistoricalPurchases, type PurchaseDocument } from '@/modules/proveedores/lib/historical-purchases'
 import {
-  buildLast12MonthWindows,
+  buildMonthWindows,
+  buildQuarterWindows,
   mergeStockoutIntervals,
-  validIsoDate,
+  validateProviderRange,
   type MonthlyPurchasesSalesPoint,
   type PurchasesSalesSeriesResult,
+  type RawStockoutIntervalInput,
   type StockoutBand,
 } from '@/modules/proveedores/lib/purchases-sales-series'
 import { normalizeRut } from '@/modules/proveedores/lib/territorial-sales'
@@ -117,16 +119,23 @@ function isMissingRpcError(error: { code?: string; message?: string } | null): b
 
 export async function getPurchasesSalesSeries(params: {
   supplierId: string
-  cutoffDate: string
+  from: string
+  to: string
   sku?: string
 }): Promise<GetPurchasesSalesSeriesResponse> {
   const supplierId = params.supplierId?.trim()
-  const cutoffDate = params.cutoffDate?.trim()
+  const from = params.from?.trim() ?? ''
+  const to = params.to?.trim() ?? ''
   const selectedSku = params.sku?.trim() || null
+  const rangeValidation = validateProviderRange(from, to)
 
-  if (!supplierId || !validIsoDate(cutoffDate)) {
-    return { ok: false, error: 'Proveedor o fecha de corte inválidos.' }
+  if (!supplierId) {
+    return { ok: false, error: 'Proveedor inválido.' }
   }
+  if (!rangeValidation.ok) {
+    return { ok: false, error: rangeValidation.error }
+  }
+  const cutoffDate = to
 
   const supabase = await createClient()
   const {
@@ -194,27 +203,27 @@ export async function getPurchasesSalesSeries(params: {
     )
     const internalRutList = [...internalRuts].filter((value): value is string => Boolean(value))
 
-    const window12 = buildLast12MonthWindows(cutoffDate)
+    const rangeWindow = buildMonthWindows(from, to)
     const isCaylo = companyId === CAYLO_COMPANY_ID
 
     // 1. Si no hay SKU específico, intentar vía RPC consolidada de proveedor
     if (!selectedSku) {
-      const [{ data: rpcRows, error: rpcError }, stockoutBands] = await Promise.all([
+      const [{ data: rpcRows, error: rpcError }, stockoutResult] = await Promise.all([
         admin
           .schema('public')
           .rpc('proveedores_purchases_sales_series_v1', {
             p_company_id: companyId,
             p_supplier_id: supplierId,
-            p_from: window12.from,
-            p_to: window12.to,
+            p_from: rangeWindow.from,
+            p_to: rangeWindow.to,
             p_supplier_rut: supplierRut,
             p_internal_ruts: internalRutList,
           }),
         fetchSupplierStockoutBands({
           companyId,
           supplierId,
-          from: window12.from,
-          to: window12.to,
+          from: rangeWindow.from,
+          to: rangeWindow.to,
         }),
       ])
 
@@ -224,7 +233,7 @@ export async function getPurchasesSalesSeries(params: {
           byMonth.set(row.month_key, row)
         }
 
-        const months: MonthlyPurchasesSalesPoint[] = window12.months.map((m) => {
+        const months: MonthlyPurchasesSalesPoint[] = rangeWindow.months.map((m) => {
           const row = byMonth.get(m.monthKey)
           const purchasesDocCount = Number(row?.purchases_doc_count ?? 0)
           const purchasesCovered = Boolean(row?.purchases_source_covered)
@@ -293,13 +302,14 @@ export async function getPurchasesSalesSeries(params: {
           data: buildSeriesResult({
             supplierId,
             cutoffDate,
-            from: window12.from,
-            to: window12.to,
+            from: rangeWindow.from,
+            to: rangeWindow.to,
             isCaylo,
             hasValidSupplierRut,
             selectedSku: null,
             months,
-            stockoutBands,
+            stockoutBands: stockoutResult.bands,
+            stockoutIntervals: stockoutResult.intervals,
           }),
         }
       }
@@ -311,22 +321,22 @@ export async function getPurchasesSalesSeries(params: {
 
     // 1b. Si hay SKU específico, intentar vía RPC especializada por SKU (1 round-trip)
     if (selectedSku) {
-      const [{ data: skuRpcRows, error: skuRpcError }, stockoutBands] = await Promise.all([
+      const [{ data: skuRpcRows, error: skuRpcError }, stockoutResult] = await Promise.all([
         admin
           .schema('public')
           .rpc('proveedores_sku_series_v1', {
             p_company_id: companyId,
             p_supplier_id: supplierId,
             p_sku: selectedSku,
-            p_from: window12.from,
-            p_to: window12.to,
+            p_from: rangeWindow.from,
+            p_to: rangeWindow.to,
             p_internal_ruts: internalRutList,
           }),
         fetchSupplierStockoutBands({
           companyId,
           supplierId,
-          from: window12.from,
-          to: window12.to,
+          from: rangeWindow.from,
+          to: rangeWindow.to,
           onlySku: selectedSku,
         }),
       ])
@@ -337,7 +347,7 @@ export async function getPurchasesSalesSeries(params: {
           byMonth.set(row.month_key, row)
         }
 
-        const months: MonthlyPurchasesSalesPoint[] = window12.months.map((m) => {
+        const months: MonthlyPurchasesSalesPoint[] = rangeWindow.months.map((m) => {
           const row = byMonth.get(m.monthKey)
           const salesMovementCount = Number(row?.sales_movement_count ?? 0)
           const salesNet = salesMovementCount === 0 ? null : Number(row?.sales_net ?? 0)
@@ -381,13 +391,14 @@ export async function getPurchasesSalesSeries(params: {
           data: buildSeriesResult({
             supplierId,
             cutoffDate,
-            from: window12.from,
-            to: window12.to,
+            from: rangeWindow.from,
+            to: rangeWindow.to,
             isCaylo,
             hasValidSupplierRut,
             selectedSku,
             months,
-            stockoutBands,
+            stockoutBands: stockoutResult.bands,
+            stockoutIntervals: stockoutResult.intervals,
           }),
         }
       }
@@ -398,10 +409,10 @@ export async function getPurchasesSalesSeries(params: {
     }
 
     // 2. Consulta por SKU individual (fallback) o fallback acotado de proveedor
-    const purchasesFrom = window12.from < '2026-01-01' ? '2026-01-01' : window12.from
-    const canQueryPurchases = !selectedSku && isCaylo && Boolean(supplierRut) && purchasesFrom <= window12.to
+    const purchasesFrom = rangeWindow.from < '2026-01-01' ? '2026-01-01' : rangeWindow.from
+    const canQueryPurchases = !selectedSku && isCaylo && Boolean(supplierRut) && purchasesFrom <= rangeWindow.to
 
-    const [purchaseDocs, salesResult, stockoutBands] = await Promise.all([
+    const [purchaseDocs, salesResult, stockoutResult] = await Promise.all([
       canQueryPurchases && supplierRut
         ? fetchAll<RawPurchaseRow>(
             integQuery('bsale_third_party_documents')
@@ -412,23 +423,23 @@ export async function getPurchasesSalesSeries(params: {
               .eq('issuer_rut_normalized', supplierRut)
               .in('code_sii', ['33', '34', '61'])
               .gte('emission_date', purchasesFrom)
-              .lte('emission_date', window12.to)
+              .lte('emission_date', rangeWindow.to)
               .order('bsale_document_id')
           )
         : Promise.resolve([] as RawPurchaseRow[]),
       fetchConsolidatedSalesByMonth({
         companyId,
         supplierId,
-        from: window12.from,
-        to: window12.to,
+        from: rangeWindow.from,
+        to: rangeWindow.to,
         internalRuts: new Set(internalRutList),
         onlySku: selectedSku,
       }),
       fetchSupplierStockoutBands({
         companyId,
         supplierId,
-        from: window12.from,
-        to: window12.to,
+        from: rangeWindow.from,
+        to: rangeWindow.to,
         onlySku: selectedSku,
       }),
     ])
@@ -469,7 +480,7 @@ export async function getPurchasesSalesSeries(params: {
     // Verificar cobertura real del espejo SII en los meses >= 2026-01 con 0 documentos del proveedor
     const uncoveredZeroMonths =
       !selectedSku && isCaylo && supplierRut
-        ? window12.months.filter(
+        ? rangeWindow.months.filter(
             (m) => m.to >= '2026-01-01' && (purchaseMonthAgg.get(m.monthKey)?.count ?? 0) === 0
           )
         : []
@@ -491,7 +502,7 @@ export async function getPurchasesSalesSeries(params: {
       )
     }
 
-    const months: MonthlyPurchasesSalesPoint[] = window12.months.map((m) => {
+    const months: MonthlyPurchasesSalesPoint[] = rangeWindow.months.map((m) => {
       const pAgg = purchaseMonthAgg.get(m.monthKey)
       const sAgg = salesResult.get(m.monthKey)
       const purchasesDocCount = pAgg?.count ?? 0
@@ -559,13 +570,14 @@ export async function getPurchasesSalesSeries(params: {
       data: buildSeriesResult({
         supplierId,
         cutoffDate,
-        from: window12.from,
-        to: window12.to,
+        from: rangeWindow.from,
+        to: rangeWindow.to,
         isCaylo,
         hasValidSupplierRut,
         selectedSku,
         months,
-        stockoutBands,
+        stockoutBands: stockoutResult.bands,
+        stockoutIntervals: stockoutResult.intervals,
       }),
     }
   } catch (error) {
@@ -584,6 +596,7 @@ function buildSeriesResult(args: {
   selectedSku: string | null
   months: MonthlyPurchasesSalesPoint[]
   stockoutBands: StockoutBand[]
+  stockoutIntervals: RawStockoutIntervalInput[]
 }): PurchasesSalesSeriesResult {
   const observedPurchases = args.months.filter((m) => m.purchasesNet !== null)
   const observedSales = args.months.filter((m) => m.salesNet !== null)
@@ -610,6 +623,7 @@ function buildSeriesResult(args: {
       'Quiebres confirmados desde intervalos consolidados de inventario (bsale_stock_break_intervals_12m).',
     months: args.months,
     stockoutBands: args.stockoutBands,
+    stockoutIntervals: args.stockoutIntervals,
     totals: {
       purchasesNet:
         observedPurchases.length > 0
@@ -650,7 +664,7 @@ async function fetchSupplierStockoutBands(params: {
   from: string
   to: string
   onlySku?: string | null
-}): Promise<StockoutBand[]> {
+}): Promise<{ bands: StockoutBand[]; intervals: RawStockoutIntervalInput[] }> {
   const { companyId, supplierId, from, to, onlySku } = params
 
   try {
@@ -679,7 +693,7 @@ async function fetchSupplierStockoutBands(params: {
           .filter((sku) => Boolean(sku) && (!onlySku || sku === onlySku))
       ),
     ]
-    if (skus.length === 0) return []
+    if (skus.length === 0) return { bands: [], intervals: [] }
 
     const skuByVariant = new Map<number, string>()
     for (const skuChunk of chunkArray(skus, 250)) {
@@ -698,7 +712,7 @@ async function fetchSupplierStockoutBands(params: {
     }
 
     const variantIds = [...skuByVariant.keys()]
-    if (variantIds.length === 0) return []
+    if (variantIds.length === 0) return { bands: [], intervals: [] }
 
     const rawIntervals: RawStockoutIntervalRow[] = []
     for (const variantChunk of chunkArray(variantIds, 200)) {
@@ -723,21 +737,26 @@ async function fetchSupplierStockoutBands(params: {
       rawIntervals.push(...rows)
     }
 
-    return mergeStockoutIntervals(
-      rawIntervals.map((row) => ({
-        sku: skuByVariant.get(Number(row.variant_id)) ?? `var:${row.variant_id}`,
-        startDate: row.start_date,
-        endDate: row.end_date,
-        isOpen: Boolean(row.is_open),
-        ...(row.break_type ? { breakType: row.break_type } : {}),
-      })),
-      from,
-      to,
-      true,
-    )
+    const intervals: RawStockoutIntervalInput[] = rawIntervals.map((row) => ({
+      sku: skuByVariant.get(Number(row.variant_id)) ?? `var:${row.variant_id}`,
+      startDate: row.start_date,
+      endDate: row.end_date,
+      isOpen: Boolean(row.is_open),
+      ...(row.break_type ? { breakType: row.break_type } : {}),
+    }))
+    return {
+      bands: mergeStockoutIntervals(
+        intervals,
+        from,
+        to,
+        true,
+        buildQuarterWindows(from, to),
+      ),
+      intervals,
+    }
   } catch (error) {
     console.warn('fetchSupplierStockoutBands: no se pudieron consultar intervalos de quiebre', error)
-    return []
+    return { bands: [], intervals: [] }
   }
 }
 

@@ -6,12 +6,20 @@ import { createClient } from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { validGrowthDate } from '@/modules/proveedores/lib/growth-territory'
 import { aggregatePurchaseDocuments, canViewHistoricalPurchases, type HistoricalPurchases, type PurchaseDocument } from '@/modules/proveedores/lib/historical-purchases'
+import { validateProviderRange } from '@/modules/proveedores/lib/purchases-sales-series'
 
 const CAYLO_COMPANY_ID = 'd1000000-0000-0000-0000-000000000001'
 
-export async function getHistoricalPurchases(params: { supplierId: string; dateFrom: string; dateTo: string }): Promise<{ ok: true; data: HistoricalPurchases } | { ok: false; error: string }> {
-  const { supplierId, dateFrom, dateTo } = params
-  if (!supplierId || !validGrowthDate(dateFrom) || !validGrowthDate(dateTo) || dateFrom > dateTo) return { ok: false, error: 'Proveedor o período inválidos.' }
+export async function getHistoricalPurchases(params: { supplierId: string; from: string; to: string }): Promise<{ ok: true; data: HistoricalPurchases } | { ok: false; error: string }> {
+  const { supplierId } = params
+  const from = params.from?.trim() ?? ''
+  const to = params.to?.trim() ?? ''
+  const validation = validateProviderRange(from, to)
+  if (!supplierId) return { ok: false, error: 'Proveedor inválido.' }
+  if (!validation.ok) return { ok: false, error: validation.error }
+  const dateFrom = from < '2026-01-01' ? '2026-01-01' : from
+  const dateTo = to
+  if (!validGrowthDate(dateFrom) || !validGrowthDate(dateTo) || dateFrom > dateTo) return { ok: false, error: 'La fuente tributaria disponible comienza en 2026.' }
   const supabase = await createClient()
   const { data: { user }, error: authError } = await supabase.auth.getUser()
   if (authError || !user) return { ok: false, error: 'Sesión no autenticada.' }
@@ -22,7 +30,6 @@ export async function getHistoricalPurchases(params: { supplierId: string; dateF
   if (!canViewHistoricalPurchases(codes)) return { ok: false, error: 'Permisos insuficientes para consultar indicadores de proveedores.' }
   const companyId = await getActiveCompanyId(user)
   if (!companyId || companyId !== CAYLO_COMPANY_ID) return { ok: false, error: 'Fuente tributaria de compras no disponible para esta empresa.' }
-  if (dateFrom < '2026-01-01') return { ok: false, error: 'La fuente tributaria disponible comienza en 2026.' }
   try {
     const { data: rawSupplier, error: supplierError } = await adqQuery('suppliers').select('id,rut,rut_normalized').eq('company_id', companyId).eq('id', supplierId).maybeSingle()
     if (supplierError) throw supplierError

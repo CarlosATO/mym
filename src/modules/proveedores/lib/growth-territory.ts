@@ -144,6 +144,18 @@ function previousDay(value: string): string {
   return formatCivilDate(date);
 }
 
+function nextDay(value: string): string {
+  const date = civilDate(value);
+  date.setUTCDate(date.getUTCDate() + 1);
+  return formatCivilDate(date);
+}
+
+function addCivilDays(value: string, days: number): string {
+  const date = civilDate(value);
+  date.setUTCDate(date.getUTCDate() + days);
+  return formatCivilDate(date);
+}
+
 function shiftCivilMonths(value: string, months: number): string {
   const source = civilDate(value);
   const targetMonth = new Date(
@@ -154,6 +166,53 @@ function shiftCivilMonths(value: string, months: number): string {
   ).getUTCDate();
   targetMonth.setUTCDate(Math.min(source.getUTCDate(), lastDay));
   return formatCivilDate(targetMonth);
+}
+
+/**
+ * Ventanas para el rango explícito Desde/Hasta:
+ * - primera y segunda mitad contiguas del rango seleccionado;
+ * - recientes: últimos 3 meses calendario recortados al inicio del rango.
+ */
+export function getGrowthWindowsForRange(
+  from: string,
+  to: string,
+): GrowthWindows {
+  if (!validGrowthDate(from) || !validGrowthDate(to) || from > to) {
+    throw new Error("Rango de fechas inválido.");
+  }
+  const recentStartRaw = nextDay(shiftCivilMonths(to, -3));
+  const recentFrom = recentStartRaw < from ? from : recentStartRaw;
+  const totalDays = inclusiveDays(from, to);
+  const offset = Math.max(1, Math.floor(totalDays / 2));
+  let secondFrom = addCivilDays(from, offset);
+  if (secondFrom > to) secondFrom = to;
+  let firstTo = previousDay(secondFrom);
+  if (firstTo < from) {
+    firstTo = from;
+    secondFrom = to;
+  }
+  if (firstTo >= secondFrom) {
+    firstTo = addCivilDays(to, -1);
+    if (firstTo < from) firstTo = from;
+    secondFrom = to;
+  }
+  return {
+    firstSemester: {
+      from,
+      to: firstTo,
+      days: inclusiveDays(from, firstTo),
+    },
+    secondSemester: {
+      from: secondFrom,
+      to,
+      days: inclusiveDays(secondFrom, to),
+    },
+    recent: {
+      from: recentFrom,
+      to,
+      days: inclusiveDays(recentFrom, to),
+    },
+  };
 }
 
 /** Mobile 12-month window expressed as civil dates in America/Santiago. */
@@ -201,6 +260,7 @@ function periodSummary(
   rows: GrowthMovement[],
   firstPurchaseByBuyer: Map<string, string>,
   communeKey: string,
+  recentFrom: string,
 ): GrowthComparisonPeriod {
   const inPeriod = rows.filter(
     (row) =>
@@ -223,8 +283,7 @@ function periodSummary(
       net: 0,
       units: 0,
       isRecent:
-        (firstPurchaseByBuyer.get(row.buyerKey) ?? "") >=
-        getGrowthWindows(window.to).recent.from,
+        (firstPurchaseByBuyer.get(row.buyerKey) ?? "") >= recentFrom,
       monthlyEquivalent: 0,
     };
     current.net += row.net;
@@ -275,19 +334,21 @@ export function aggregateGrowthCommuneComparison(
   }
   const first = periodSummary(
     "firstSemester",
-    "Primer semestre",
+    "Primera mitad",
     windows.firstSemester,
     movements,
     firstPurchaseByBuyer,
     communeKey,
+    windows.recent.from,
   );
   const second = periodSummary(
     "secondSemester",
-    "Segundo semestre",
+    "Segunda mitad",
     windows.secondSemester,
     movements,
     firstPurchaseByBuyer,
     communeKey,
+    windows.recent.from,
   );
   const recent = periodSummary(
     "recent",
@@ -296,6 +357,7 @@ export function aggregateGrowthCommuneComparison(
     movements,
     firstPurchaseByBuyer,
     communeKey,
+    windows.recent.from,
   );
   recent.clients = recent.clients.filter((client) => client.isRecent);
   recent.buyers = recent.clients.length;

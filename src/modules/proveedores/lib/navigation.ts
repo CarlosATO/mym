@@ -125,7 +125,7 @@ export const proveedoresNavigation: ModuleNavigation = {
           target: {
             pathname: PROVEEDORES_BASE_PATH,
             query: { seccion: 'inteligencia-comercial' },
-            preserveQuery: ['proveedor', 'periodo'],
+            preserveQuery: ['proveedor', 'desde', 'hasta'],
           },
           active: ({ pathname, searchParams }) =>
             pathname === PROVEEDORES_BASE_PATH && isComercialModuleSection(searchParams.get('seccion')),
@@ -137,7 +137,7 @@ export const proveedoresNavigation: ModuleNavigation = {
               target: {
                 pathname: PROVEEDORES_BASE_PATH,
                 query: { seccion: 'inteligencia-comercial' },
-                preserveQuery: ['proveedor', 'periodo'],
+                preserveQuery: ['proveedor', 'desde', 'hasta'],
               },
               active: ({ pathname, searchParams }) =>
                 isCommercialIntelligenceActive(pathname, searchParams) &&
@@ -149,7 +149,7 @@ export const proveedoresNavigation: ModuleNavigation = {
               target: {
                 pathname: PROVEEDORES_BASE_PATH,
                 query: { seccion: 'inteligencia-comercial', tab: 'compras-stock' },
-                preserveQuery: ['proveedor', 'periodo'],
+                preserveQuery: ['proveedor', 'desde', 'hasta'],
               },
               active: ({ pathname, searchParams }) =>
                 isCommercialIntelligenceActive(pathname, searchParams) &&
@@ -161,7 +161,7 @@ export const proveedoresNavigation: ModuleNavigation = {
               target: {
                 pathname: PROVEEDORES_BASE_PATH,
                 query: { seccion: 'ventas-zonificadas' },
-                preserveQuery: ['proveedor', 'periodo'],
+                preserveQuery: ['proveedor', 'desde', 'hasta'],
               },
               active: ({ pathname, searchParams }) =>
                 pathname === PROVEEDORES_BASE_PATH &&
@@ -173,7 +173,7 @@ export const proveedoresNavigation: ModuleNavigation = {
               target: {
                 pathname: PROVEEDORES_BASE_PATH,
                 query: { seccion: 'inventario-quiebres' },
-                preserveQuery: ['proveedor', 'periodo'],
+                preserveQuery: ['proveedor', 'desde', 'hasta'],
               },
               active: ({ pathname, searchParams }) =>
                 pathname === PROVEEDORES_BASE_PATH &&

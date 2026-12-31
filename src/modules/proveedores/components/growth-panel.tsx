@@ -4,16 +4,16 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { getGrowthTerritory } from "@/app/actions/proveedores/growth-territory";
 import { getHistoricalPurchases } from "@/app/actions/proveedores/historical-purchases";
 import {
-  getGrowthWindows,
+  getGrowthWindowsForRange,
   type GrowthCommuneComparison,
   type GrowthCustomerDetail,
   type GrowthTerritoryResult,
 } from "@/modules/proveedores/lib/growth-territory";
 import type { HistoricalPurchases } from "@/modules/proveedores/lib/historical-purchases";
 import { COMMUNE_COORDINATES } from "@/modules/proveedores/lib/commune-coordinates";
-import { cn } from "@/lib/utils";
 import {
   buildProviderCacheKey,
+  buildProviderPeriodRangeKey,
   selectAdaptiveTopCommunes,
   type GrowthPrefetchController,
 } from "@/modules/proveedores/lib/growth-prefetch";
@@ -21,7 +21,8 @@ import { GrowthCommercialCards } from "./growth-commercial-cards";
 import { GrowthTerritoryMap } from "./growth-territory-map";
 import { GrowthTotalClientList } from "./growth-total-client-list";
 
-type View = "NORTE" | "SUR" | "AMBOS";
+export type GrowthTerritoryView = "NORTE" | "SUR" | "AMBOS";
+type View = GrowthTerritoryView;
 const number = new Intl.NumberFormat("es-CL", { maximumFractionDigits: 2 });
 const money = new Intl.NumberFormat("es-CL", {
   style: "currency",
@@ -33,11 +34,17 @@ const date = new Intl.DateTimeFormat("es-CL", {
   timeZone: "America/Santiago",
 });
 
+function readPerformanceNow(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
 export function GrowthPanel({
   supplierId,
   canViewSales,
-  defaultTo,
-  cutoffDate,
+  rangeFrom,
+  rangeTo,
+  territoryView,
+  totalComparisonRequest = 0,
   hideHeader = false,
   isVisible = true,
   supplierSelector,
@@ -47,8 +54,10 @@ export function GrowthPanel({
 }: {
   supplierId: string;
   canViewSales: boolean;
-  defaultTo: string;
-  cutoffDate?: string;
+  rangeFrom: string;
+  rangeTo: string;
+  territoryView: GrowthTerritoryView;
+  totalComparisonRequest?: number;
   hideHeader?: boolean;
   isVisible?: boolean;
   supplierSelector?: ReactNode;
@@ -56,14 +65,12 @@ export function GrowthPanel({
   prefetcher: GrowthPrefetchController;
   refreshNonce?: number;
 }) {
-  const [cutoffInput, setCutoffInput] = useState(cutoffDate ?? defaultTo);
-  const [manualCutoff, setManualCutoff] = useState<string | null>(null);
-  const effectiveCutoff = manualCutoff ?? cutoffDate ?? defaultTo;
-  const period = useMemo(
-    () => getGrowthWindows(effectiveCutoff).secondSemester,
-    [effectiveCutoff],
+  const recentWindow = useMemo(
+    () => getGrowthWindowsForRange(rangeFrom, rangeTo).recent,
+    [rangeFrom, rangeTo],
   );
-  const [view, setView] = useState<View>("AMBOS");
+  const view = territoryView;
+  const handledTotalComparisonRequest = useRef(0);
   const [result, setResult] = useState<{
     key: string;
     data: Record<View, GrowthTerritoryResult> | null;
@@ -95,15 +102,15 @@ export function GrowthPanel({
 
   const key =
     canViewSales && supplierId
-      ? `${supplierId}|${period.from}|${period.to}`
+      ? `${supplierId}|${rangeFrom}|${rangeTo}`
       : "";
   const purchaseKey = supplierId
-    ? `${supplierId}|${period.from}|${period.to}`
+    ? `${supplierId}|${rangeFrom}|${rangeTo}`
     : "";
   const selectionContext = `${key}|${view}`;
   const selected = key && selection?.context === selectionContext ? selection.communeKey : null;
   const communeResultKey = selected ? `${selectionContext}|${selected}` : "";
-  const periodKey = `${period.from}|${period.to}`;
+  const periodKey = buildProviderPeriodRangeKey(rangeFrom, rangeTo);
   const growthCacheKey = useCallback((subkey: string) =>
     buildProviderCacheKey({
       cacheScope,
@@ -120,6 +127,20 @@ export function GrowthPanel({
       view: "comercial",
       subkey: "growth-overview",
     }), [cacheScope, supplierId, periodKey]);
+  const resultSameSupplier = Boolean(supplierId && result?.key.startsWith(`${supplierId}|`));
+  const currentResultData = result?.key === key ? result.data : null;
+  const previousResultData =
+    resultSameSupplier && result?.data ? result.data : null;
+  const data = (currentResultData ?? previousResultData)?.[view] ?? null;
+  const purchasesSameSupplier = Boolean(
+    supplierId && purchases?.key.startsWith(`${supplierId}|`),
+  );
+  const purchaseData =
+    purchaseKey && purchases?.key === purchaseKey
+      ? purchases.data
+      : purchasesSameSupplier && purchases
+        ? purchases.data
+        : null;
 
   function clearHoverTimer() {
     if (hoverTimerRef.current) {
@@ -131,26 +152,26 @@ export function GrowthPanel({
   const fetchCommuneAnalysisData = useCallback(async (zone: View, communeKey: string) => {
     const response = await getGrowthTerritory({
       supplierId,
-      dateFrom: period.from,
-      dateTo: period.to,
+      dateFrom: rangeFrom,
+      dateTo: rangeTo,
       zone,
       analysisCommuneKey: communeKey,
     });
     if (!response.ok) throw new Error(response.error);
     return response.communeAnalysis;
-  }, [supplierId, period.from, period.to]);
+  }, [supplierId, rangeFrom, rangeTo]);
 
   const fetchComparisonData = useCallback(async (zone: View, communeKey: string) => {
     const response = await getGrowthTerritory({
       supplierId,
-      dateFrom: period.from,
-      dateTo: period.to,
+      dateFrom: rangeFrom,
+      dateTo: rangeTo,
       communeKey,
       zone,
     });
     if (!response.ok) throw new Error(response.error);
     return response.comparison;
-  }, [supplierId, period.from, period.to]);
+  }, [supplierId, rangeFrom, rangeTo]);
 
   // Invalidar caché ante cambios de empresa, usuario, permisos o actualizaciones conocidas de datos.
   useEffect(() => {
@@ -228,8 +249,8 @@ export function GrowthPanel({
           async () => {
             const response = await getGrowthTerritory({
               supplierId,
-              dateFrom: period.from,
-              dateTo: period.to,
+              dateFrom: rangeFrom,
+              dateTo: rangeTo,
             });
             if (!response.ok) throw new Error(response.error);
             return response.data;
@@ -253,7 +274,7 @@ export function GrowthPanel({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [isVisible, key, supplierId, period.from, period.to, sharedOverviewCacheKey, prefetcher, refreshNonce]);
+  }, [isVisible, key, supplierId, rangeFrom, rangeTo, sharedOverviewCacheKey, prefetcher, refreshNonce]);
 
   // Una vez disponible la vista principal, precargar solo si la vista está visible.
   useEffect(() => {
@@ -272,21 +293,12 @@ export function GrowthPanel({
     }
   }, [isVisible, key, result, view, growthCacheKey, prefetcher, fetchCommuneAnalysisData, fetchComparisonData]);
 
-  function handleCutoffSubmit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!cutoffInput) return;
-    prefetcher.cancelPending();
-    setManualCutoff(cutoffInput);
-    setSelection(null);
-    setComparison(null);
-  }
-
   function openCommuneComparison(communeKey: string) {
     if (!supplierId || !key) return;
     const targetKey = `${key}|${view}|${communeKey}`;
     if (comparison?.key === targetKey && comparison.loading) return;
     const compCacheKey = growthCacheKey(`comparison:${view}:${communeKey}`);
-    const openedAt = performance.now();
+    const openedAt = readPerformanceNow();
     const startEpoch = prefetcher.getEpoch();
     activeComparisonKeyRef.current = targetKey;
     scrollPosition.current = window.scrollY;
@@ -294,7 +306,7 @@ export function GrowthPanel({
 
     const cached = prefetcher.getCached<GrowthCommuneComparison | null>(compCacheKey, true);
     if (cached !== undefined) {
-      prefetcher.recordModalOpen(performance.now() - openedAt);
+      prefetcher.recordModalOpen(readPerformanceNow() - openedAt);
       setComparison({
         key: targetKey,
         data: cached,
@@ -319,7 +331,7 @@ export function GrowthPanel({
         ) {
           return;
         }
-        prefetcher.recordModalOpen(performance.now() - openedAt);
+        prefetcher.recordModalOpen(readPerformanceNow() - openedAt);
         setComparison({
           key: targetKey,
           data: value,
@@ -343,36 +355,48 @@ export function GrowthPanel({
       });
   }
 
-  function openTotalComparison() {
-    if (!supplierId || !key) return;
+  const openTotalComparison = useCallback(() => {
+    if (!supplierId || !key || !data) return;
     const targetKey = `${key}|TOTAL`;
     if (comparison?.key === targetKey && comparison.loading) return;
     const totalCacheKey = growthCacheKey("total-comparison");
-    const openedAt = performance.now();
+    const openedAt = readPerformanceNow();
     const startEpoch = prefetcher.getEpoch();
     activeComparisonKeyRef.current = targetKey;
     scrollPosition.current = window.scrollY;
     setClientSearch("");
     const cached = prefetcher.getCached<GrowthCommuneComparison | null>(totalCacheKey, true);
     if (cached !== undefined) {
-      prefetcher.recordModalOpen(performance.now() - openedAt);
+      prefetcher.recordModalOpen(readPerformanceNow() - openedAt);
       setComparison({ key: targetKey, data: cached, error: null, loading: false });
       return;
     }
     setComparison({ key: targetKey, data: null, error: null, loading: true });
     void prefetcher.fetchWithReuse(totalCacheKey, async () => {
-      const response = await getGrowthTerritory({ supplierId, dateFrom: period.from, dateTo: period.to, totalComparison: true });
+      const response = await getGrowthTerritory({ supplierId, dateFrom: rangeFrom, dateTo: rangeTo, totalComparison: true });
       if (!response.ok) throw new Error(response.error);
       return response.comparison;
     }, "direct").then(({ value }) => {
       if (activeComparisonKeyRef.current !== targetKey || prefetcher.getEpoch() !== startEpoch) return;
-      prefetcher.recordModalOpen(performance.now() - openedAt);
+      prefetcher.recordModalOpen(readPerformanceNow() - openedAt);
       setComparison({ key: targetKey, data: value, error: value ? null : "Sin información para la comparación.", loading: false });
     }).catch((error: unknown) => {
       if (activeComparisonKeyRef.current !== targetKey || prefetcher.getEpoch() !== startEpoch) return;
       setComparison({ key: targetKey, data: null, error: error instanceof Error ? error.message : "No se pudo cargar la comparación total.", loading: false });
     });
-  }
+  }, [supplierId, key, data, comparison, growthCacheKey, prefetcher, rangeFrom, rangeTo]);
+
+  useEffect(() => {
+    if (
+      totalComparisonRequest <= 0 ||
+      totalComparisonRequest === handledTotalComparisonRequest.current ||
+      !data
+    ) {
+      return;
+    }
+    handledTotalComparisonRequest.current = totalComparisonRequest;
+    openTotalComparison();
+  }, [totalComparisonRequest, data, openTotalComparison]);
 
   function closeComparison() {
     activeComparisonKeyRef.current = null;
@@ -401,8 +425,8 @@ export function GrowthPanel({
         async () => {
           const response = await getGrowthTerritory({
             supplierId,
-            dateFrom: period.from,
-            dateTo: period.to,
+            dateFrom: rangeFrom,
+            dateTo: rangeTo,
             customerKey: buyerKey,
           });
           if (!response.ok) throw new Error(response.error);
@@ -450,8 +474,8 @@ export function GrowthPanel({
         async () => {
           const response = await getHistoricalPurchases({
             supplierId,
-            dateFrom: period.from,
-            dateTo: period.to,
+            from: rangeFrom,
+            to: rangeTo,
           });
           if (!response.ok) throw new Error(response.error);
           return response.data;
@@ -473,11 +497,8 @@ export function GrowthPanel({
     return () => {
       cancelled = true;
     };
-  }, [isVisible, purchaseKey, supplierId, period.from, period.to, growthCacheKey, prefetcher, refreshNonce]);
+  }, [isVisible, purchaseKey, supplierId, rangeFrom, rangeTo, growthCacheKey, prefetcher, refreshNonce]);
 
-  const data = result?.key === key ? result.data?.[view] : null;
-  const purchaseData =
-    purchaseKey && purchases?.key === purchaseKey ? purchases.data : null;
   const mapped =
     data?.communes.flatMap((commune) => {
       const coords =
@@ -514,7 +535,9 @@ export function GrowthPanel({
     : !supplierId
       ? null
       : result?.key !== key
-        ? "Cargando ventas del período…"
+        ? data
+          ? null
+          : "Cargando ventas del período…"
         : result.error;
   const communeCount =
     data?.communes.filter((c) => c.key !== "SIN_COMUNA").length ?? 0;
@@ -529,22 +552,6 @@ export function GrowthPanel({
         )
       : clients;
   };
-  const territoryControls = (
-    <div className="flex flex-wrap items-center gap-1.5">
-      <div role="group" aria-label="Territorio" className="inline-flex rounded-lg border border-theme-border bg-theme-bg/60 p-0.5">
-        {(["NORTE", "SUR", "AMBOS"] as const).map((zone) => (
-          <button key={zone} type="button" aria-pressed={view === zone}
-            onClick={() => { if (zone !== view) { setSelection(null); setView(zone); } }}
-            className={cn("rounded-md px-2.5 py-1 text-[11px] font-semibold", view === zone ? "bg-theme-accent text-white" : "text-theme-text-muted")}
-          >{zone === "NORTE" ? "Norte" : zone === "SUR" ? "Sur" : "Ambos"}</button>
-        ))}
-      </div>
-      <button type="button" onClick={openTotalComparison} disabled={!key || !data}
-        className="rounded-md border border-theme-accent/50 bg-theme-accent/10 px-2.5 py-1 text-[11px] font-semibold text-theme-accent disabled:opacity-50">
-        Total
-      </button>
-    </div>
-  );
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
       {!hideHeader && (
@@ -560,32 +567,6 @@ export function GrowthPanel({
           <div className="min-w-[210px] flex-1 xl:max-w-xs">
             {supplierSelector}
           </div>
-          {territoryControls}
-          <form
-            className="flex flex-wrap items-center gap-1.5 text-[11px] text-theme-text"
-            onSubmit={handleCutoffSubmit}
-          >
-            <label
-              className="text-[10px] font-semibold uppercase tracking-wide text-theme-text-muted"
-              htmlFor="growth-cutoff"
-            >
-              Corte
-            </label>
-            <input
-              id="growth-cutoff"
-              required
-              type="date"
-              value={cutoffInput}
-              onChange={(event) => setCutoffInput(event.target.value)}
-              className="h-8 rounded-md border border-theme-border bg-theme-bg px-1.5"
-            />
-            <button
-              className="h-8 rounded-md bg-theme-accent px-3 font-semibold text-white"
-              type="submit"
-            >
-              Aplicar
-            </button>
-          </form>
         </div>
       )}
       {status && (
@@ -747,7 +728,7 @@ export function GrowthPanel({
           <p className="mt-1 text-[10px] text-theme-text-muted">
             <span className="text-blue-600">●</span> Anteriores ·{" "}
             <span className="text-emerald-600">●</span> Primera compra observada
-            reciente{data ? ` (${data.recentFrom} — ${period.to})` : ""}.
+            reciente{data ? ` (${data.recentFrom} — ${rangeTo})` : ""}.
             Cobertura histórica posiblemente incompleta.
           </p>
           {unmapped.length > 0 && (
@@ -762,26 +743,27 @@ export function GrowthPanel({
         </section>
         <div className="flex min-h-0 min-w-0 flex-col gap-2">
       <section aria-label="Indicadores comerciales" className="rounded-lg border border-theme-border bg-theme-surface/75 px-3 py-2">
-      {hideHeader && <div className="mb-1 flex justify-end">{territoryControls}</div>}
-      <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 sm:grid-cols-4">
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 xl:flex-nowrap">
+      <div className="grid min-w-0 flex-1 grid-cols-2 gap-x-3 gap-y-1 sm:grid-cols-4 xl:grid-cols-7">
         {[
-          ["Ventas netas", data ? money.format(data.net) : "—"],
-          ["Compras netas · consolidado", purchaseData ? money.format(purchaseData.net) : "—"],
-          ["Unidades comerciales", data ? number.format(data.units) : "—"],
-          ["SKU comercializados", data ? number.format(data.skus) : "—"],
-          ["Compradores únicos", data ? number.format(data.buyers) : "—"],
-          ["Comunas atendidas", data ? number.format(communeCount) : "—"],
-          ["Incorporados", data ? `${number.format(data.recent)} · ${data.buyers ? number.format((data.recent / data.buyers) * 100) : "0"}%` : "—"],
-        ].map(([label, value]) => (
+          ["Ventas netas", "Ventas netas", data ? money.format(data.net) : "—"],
+          ["Compras netas", "Compras netas · consolidado", purchaseData ? money.format(purchaseData.net) : "—"],
+          ["Unid. comerciales", "Unidades comerciales", data ? number.format(data.units) : "—"],
+          ["SKU comercializados", "SKU comercializados", data ? number.format(data.skus) : "—"],
+          ["Compradores únicos", "Compradores únicos", data ? number.format(data.buyers) : "—"],
+          ["Comunas atendidas", "Comunas atendidas", data ? number.format(communeCount) : "—"],
+          ["Incorporados", "Incorporados", data ? `${number.format(data.recent)} · ${data.buyers ? number.format((data.recent / data.buyers) * 100) : "0"}%` : "—"],
+        ].map(([label, fullLabel, value]) => (
           <div key={label} className="min-w-0">
-            <p className="truncate text-[9px] font-semibold uppercase tracking-wide text-theme-text-muted" title={label}>{label}</p>
-            <p className="truncate text-sm font-bold leading-tight text-theme-text" title={value}>{value}</p>
+            <p className="truncate text-[9px] font-semibold uppercase tracking-normal text-theme-text-muted" title={fullLabel}>{label}</p>
+            <p className="truncate text-[13px] font-bold leading-tight text-theme-text" title={value}>{value}</p>
           </div>
         ))}
       </div>
+      </div>
       </section>
       <div className="min-h-0 flex-1">
-        <GrowthCommercialCards data={selected ? (communeResult?.key === communeResultKey ? communeResult.data : null) : data} commune={active?.name} status={selected ? (communeResult?.key === communeResultKey ? communeResult.error : "Cargando análisis de la comuna…") : null} />
+        <GrowthCommercialCards data={selected ? (communeResult?.key === communeResultKey ? communeResult.data : null) : data} commune={active?.name} rangeFrom={rangeFrom} rangeTo={rangeTo} status={selected ? (communeResult?.key === communeResultKey ? communeResult.error : "Cargando análisis de la comuna…") : null} />
       </div>
         </div>
       </div>
@@ -851,7 +833,7 @@ export function GrowthPanel({
                     </p>
                     <p className="text-[11px] text-theme-text-muted">
                       Los compradores incorporados aparecen destacados en verde
-                      en el segundo semestre y en la tarjeta de incorporación.
+                      en la segunda mitad y en la tarjeta de incorporación.
                     </p>
                     <p className="mt-1 text-[10px] text-amber-700 dark:text-amber-300">
                       {comparisonData.historyNote}
@@ -916,7 +898,7 @@ export function GrowthPanel({
                             </div>
                           </div>
                         </div>
-                        {comparison.key.endsWith("|TOTAL") ? <GrowthTotalClientList key={`${comparison.key}|${periodCard.key}`} period={periodCard} supplierId={supplierId} from={period.from} to={period.to} search={clientSearch} cacheScope={cacheScope} prefetcher={prefetcher} refreshNonce={refreshNonce} onCustomer={openCustomerDetail} /> : <div className="mt-3 min-h-0 flex-1 overflow-auto">
+                        {comparison.key.endsWith("|TOTAL") ? <GrowthTotalClientList key={`${comparison.key}|${periodCard.key}`} period={periodCard} supplierId={supplierId} from={rangeFrom} to={rangeTo} search={clientSearch} cacheScope={cacheScope} prefetcher={prefetcher} refreshNonce={refreshNonce} onCustomer={openCustomerDetail} /> : <div className="mt-3 min-h-0 flex-1 overflow-auto">
                           <table className="w-full text-left text-[10px]">
                             <thead className="sticky top-0 bg-theme-surface text-[9px] uppercase tracking-wide text-theme-text-muted">
                               <tr>
@@ -1006,7 +988,7 @@ export function GrowthPanel({
                 </h2>
                 <p className="mt-1 text-xs text-theme-text-muted">
                   {customerDetail.data?.commune ?? "Consulta bajo demanda"} ·
-                  Sep–nov es subconjunto del segundo semestre
+                  Últimos 3 meses del rango: {recentWindow.from} — {recentWindow.to}
                 </p>
               </div>
               <button

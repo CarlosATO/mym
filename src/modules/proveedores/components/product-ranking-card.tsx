@@ -18,6 +18,7 @@ interface ProductRankingCardProps {
   onSelectSku: (sku: string | null) => void
   onHoverSku?: (sku: string) => void
   onLeaveSku?: () => void
+  rangeLabel?: string
 }
 
 const money = new Intl.NumberFormat('es-CL', {
@@ -53,6 +54,7 @@ export function ProductRankingCard({
   onSelectSku,
   onHoverSku,
   onLeaveSku,
+  rangeLabel,
 }: ProductRankingCardProps) {
   const [search, setSearch] = useState('')
   const [sortKey, setSortKey] = useState<ProductRankingSortKey>('salesNet')
@@ -83,6 +85,11 @@ export function ProductRankingCard({
           <span className="rounded bg-theme-bg/70 px-1.5 py-0.5 text-[10px] font-semibold text-theme-text-muted">
             {sortedItems.length}
           </span>
+          {rangeLabel && (
+            <span className="text-[10px] text-theme-text-muted">
+              Ventana base {rangeLabel}
+            </span>
+          )}
         </div>
 
         {selectedSku && (
